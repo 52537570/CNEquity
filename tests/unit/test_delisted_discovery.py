@@ -16,6 +16,7 @@ from cnequity.steps.delisted import (
     discover_delisted,
     load_delisted_catalog,
     pending_codes,
+    publish_delisting_evidence,
 )
 
 # Codes verified against Sina during the source investigation.
@@ -136,7 +137,7 @@ def test_sweep_retries_transient_sina_rate_limit(tmp_path, monkeypatch):
         return date(2009, 12, 15)
 
     deferred: list[tuple[str, float]] = []
-    monkeypatch.setattr("cnequity.domain.rate_limit.time.sleep", sleeps.append)
+    monkeypatch.setattr("cnequity.sources.sina.time.sleep", sleeps.append)
     monkeypatch.setattr(cfg, "defer_source", lambda source, s: deferred.append((source, s)))
     result = discover_delisted(cfg, limit=1, probe=flaky)
 
@@ -182,6 +183,8 @@ def _catalog(cfg, entries: dict[str, str]):
     path = catalog_path(cfg)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"delisted": entries, "never_issued": []}))
+    # Readers take the published copy, as the delisting step leaves it.
+    publish_delisting_evidence(cfg)
 
 
 def _with_bars_through(cfg, last: date):

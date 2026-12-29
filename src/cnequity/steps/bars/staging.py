@@ -7,6 +7,8 @@ from datetime import date
 import polars as pl
 
 from cnequity.config import Config
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
+from cnequity.run_scope import backfill_of
 from cnequity.steps.bars import bar_scope
 from cnequity.steps.common import (
     list_trading_dates,
@@ -61,12 +63,39 @@ def _staged_daily_bar_partial_symbols(
     }
 
 
+def _published_daily_bar_keys(
+    config: Config, symbols: list[str], start: date, end: date
+) -> set[tuple[str, date]]:
+    """Keys the lake already holds: a re-fetch that omits one opens no hole.
+
+    TDX's range answer leaves out the sessions a thin fund did not trade,
+    while the tip answer for that day is a flat zero-volume bar. The Monday
+    deep sweep then read every published no-trade day as an interior gap and
+    left failed retry batches that no source could fill (2026-11-23: 237
+    keys; 2026-11-30: 159, all published).
+    """
+
+    if not symbols or not has_dataset(config, "daily_bars"):
+        return set()
+    try:
+        frame = scan_dataset(
+            config, "daily_bars", partition_col="trade_date", start=start, end=end, symbols=symbols
+        ).collect()
+    except (FileNotFoundError, OSError, pl.exceptions.PolarsError, ValueError):
+        return set()
+    if frame.is_empty():
+        return set()
+    return set(frame.select("symbol", "trade_date").iter_rows())
+
+
 def _staged_daily_bar_missing_keys(
     config: Config,
     run_id: str,
     symbols: list[str],
     start: date,
     end: date,
+    *,
+    no_trade_keys: set[tuple[str, date]] | None = None,
 ) -> set[tuple[str, date]]:
     """Return missing session keys for symbols that have partial evidence."""
     if start >= end or not symbols:
@@ -75,19 +104,25 @@ def _staged_daily_bar_missing_keys(
     from cnequity.storage import StagingWriter
 
     files = StagingWriter(config.staging_root).list_run_files("daily_bars", run_id)
-    if not files:
-        return set()
-    staged = (
-        pl.scan_parquet([str(f) for f in files])
-        .filter(
-            (pl.col("trade_date") >= start)
-            & (pl.col("trade_date") <= end)
-            & pl.col("symbol").is_in(symbols)
+    staged = pl.DataFrame(schema={"symbol": pl.String, "trade_date": pl.Date})
+    if files:
+        staged = (
+            pl.scan_parquet([str(f) for f in files])
+            .filter(
+                (pl.col("trade_date") >= start)
+                & (pl.col("trade_date") <= end)
+                & pl.col("symbol").is_in(symbols)
+            )
+            .select("symbol", "trade_date")
+            .unique()
+            .collect()
         )
-        .select("symbol", "trade_date")
-        .unique()
-        .collect()
-    )
+    # A quiet session is a key-level observation even if no bar was staged
+    # anywhere in the window. It says nothing about adjacent sessions.
+    if no_trade_keys:
+        requested = set(symbols)
+        answered = [(s, d) for s, d in no_trade_keys if s in requested and start <= d <= end]
+        staged = staged.vstack(pl.DataFrame(answered, schema=staged.schema, orient="row"))
     if staged.is_empty():
         return set()
 
@@ -117,12 +152,18 @@ def _staged_daily_bar_missing_keys(
         if isinstance(learned, dict) and learned.get("run_id") == run_id and learned.get("keys")
         else set()
     )
+    published = _published_daily_bar_keys(config, sorted(observed_symbols), start, end)
     observed = staged.group_by("symbol").agg(pl.col("trade_date").unique().alias("dates"))
+    # No source dates Beijing listings (359 of 360 undated in a new lake), and
+    # a backfill asks TDX for the whole window at once. What precedes the first
+    # bar is then time before the listing: 57,645 keys over 123 stocks on a
+    # three-year window, chased one symbol at a time and reported as gaps.
+    whole_window = backfill_of(config).active
     for row in observed.iter_rows(named=True):
         span = metadata.get(row["symbol"], (None, None, None))
-        list_date, delist_date = span[:2]
-        expected_start = max(start, list_date) if list_date is not None else start
-        expected_end = min(end, delist_date) if delist_date is not None else end
+        expected_start, expected_end = bar_scope._bar_window(span, start, end)
+        if whole_window and span[0] is None and row["symbol"].endswith(".BJ"):
+            expected_start = max(expected_start, min(row["dates"]))
         expected = {session for session in sessions if expected_start <= session <= expected_end}
         missing.update(
             (row["symbol"], day)
@@ -130,6 +171,7 @@ def _staged_daily_bar_missing_keys(
             if (row["symbol"], day) not in suspended
             and (row["symbol"], day) not in learned_suspensions
             and (row["symbol"], day) not in no_print
+            and (row["symbol"], day) not in published
         )
     # A symbol with no rows at all is handled by the explicit no-data/unknown
     # classifier.  This helper is specifically the interior partial-evidence

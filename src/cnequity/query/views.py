@@ -2,26 +2,33 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
 import duckdb
 import polars as pl
 
 from cnequity.config import Config
-from cnequity.domain.canonical import OFFICIAL_INDEX_SOURCES, source_rank_sql
+from cnequity.config.resources import resources_for
+from cnequity.domain.canonical import carried_evidence, merge_group, source_rank_sql
 from cnequity.domain.canonical import evidence_rank_sql as canonical_evidence_sql
-from cnequity.domain.datasets import DATASETS, DatasetSpec
-from cnequity.domain.market_profile import OTC_SCOPED_DATASETS, otc_quote_sql
-from cnequity.domain.partitions import uses_hive
+from cnequity.domain.datasets import DATASETS, EXTRA_VIEWS, DatasetSpec
 from cnequity.domain.schemas import DATASET_SCHEMAS, OPTIONAL_COLUMNS, PRIMARY_KEYS
-from cnequity.storage.atomic import replace_with_retry
+from cnequity.meta_layout import LAKE_DIR
+from cnequity.query.market import market_adjustment, market_read_scope
 from cnequity.storage.locator import layer_name, logical_root
-from cnequity.storage.revisions import resolve_committed_root
+from cnequity.storage.revisions import is_lake_meta
+from equitylake_core.catalog import DATA_DIR
+from equitylake_core.files import replace_with_retry
+from equitylake_core.partitions import uses_hive
 
 logger = logging.getLogger(__name__)
 
@@ -57,24 +64,10 @@ def _view_glob(data_root: str, spec: DatasetSpec) -> tuple[str, bool]:
     # *data_root* is always POSIX-form (see ensure_duckdb_views): DuckDB's
     # read_parquet glob accepts `/` on every platform, and backslashes would
     # either escape the SQL string or fail to match files on Windows.
-    logical = Path(data_root) / layer_name(spec) / spec.name
-    # DuckDB views are another public read path. Resolve the pointer before
-    # constructing the glob so a refresh that rewrites several partitions
-    # never leaves a view over a mixed mutable layout.
-    # Keep path-only callers (including Windows-style paths inspected on a
-    # POSIX host) purely lexical.  Resolving through RevisionStore would turn
-    # ``C:/...`` into a cwd-relative POSIX path and would also create metadata
-    # directories as a side effect when no pointer exists.
-    pointer = Path(data_root) / "meta" / "revisions" / spec.name / "current.json"
-    dataset_root = (
-        resolve_committed_root(
-            logical,
-            dataset=spec.name,
-            meta_root=Path(data_root) / "meta",
-        )
-        if pointer.is_file()
-        else logical
-    )
+    # Purely lexical (Windows-style paths stay as given). Only a folder
+    # without a catalog is read through this glob: a lake's published rows
+    # are bound from its catalog (``_catalog_table``).
+    dataset_root = Path(data_root) / layer_name(spec) / spec.name
     if spec.partition_col is None:
         return f"{dataset_root.as_posix()}/**/*.parquet", False
     # Hive parsing only for day granularity: a `trade_date=2024` directory
@@ -86,12 +79,45 @@ def _view_glob(data_root: str, spec: DatasetSpec) -> tuple[str, bool]:
     )
 
 
-def _committed_revision_id(config: Config, dataset: str) -> str | None:
-    pointer = config.data_root / "meta" / "revisions" / dataset / "current.json"
+#: The metadata root whose catalog could not be opened when this view build
+#: started. Each dataset's lookup would fail the same way, and on Windows a
+#: few hundred failed opens took longer than the whole build should.
+_UNREADABLE_CATALOG: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
+    "cne_views_unreadable_catalog", default=None
+)
+
+
+def _catalog_unreadable(meta_root: Path) -> bool:
+    from cnequity.storage.revision_records import records_for
+
     try:
-        return str(json.loads(pointer.read_text("utf-8")).get("revision_id") or "") or None
-    except (OSError, ValueError):
+        records_for(meta_root)
+    except Exception:  # noqa: BLE001 - the same failure _current_pointer would swallow
+        return True
+    return False
+
+
+def _current_pointer(meta_root: Path, dataset: str) -> dict | None:
+    """The current revision of *dataset* as the lake records it, without creating anything.
+
+    Asked of the lake's catalog; a path that names no lake has none, and stays
+    purely lexical.
+    """
+    from cnequity.storage.revisions import RevisionStore
+
+    if _UNREADABLE_CATALOG.get() == meta_root:
         return None
+    try:
+        return RevisionStore(meta_root, meta_root.parent / "curated", create=False).current_pointer(
+            dataset
+        )
+    except Exception:  # noqa: BLE001 - an unreadable record is no revision to read
+        return None
+
+
+def _committed_revision_id(config: Config, dataset: str) -> str | None:
+    pointer = _current_pointer(config.data_root / "meta", dataset)
+    return None if pointer is None else str(pointer.get("revision_id") or "") or None
 
 
 def _catalog_table(config: Config, dataset: str):
@@ -107,24 +133,17 @@ def _catalog_table(config: Config, dataset: str):
 def view_read_roots(config: Config) -> list[Path]:
     """Every directory a lake view can read, and nothing broader.
 
-    Mirrors ``_view_glob``: a dataset with a ``current.json`` is read from its
-    committed generation under ``meta/revisions/data``; only a pointer-less
-    (legacy) dataset is read from its logical ``curated/`` or ``derived/``
-    directory. Once a dataset has a pointer, that logical directory is the
-    mutable compatibility tree compact writes its *candidate* into, so a
-    sandbox that allowed the whole ``curated/`` root would let a raw
-    ``read_parquet`` see rows a publication gate has not passed, or has
-    quarantined.
+    A lake's views read only its catalog's data directory, which holds
+    published rows only (the catalog database beside it is not readable from
+    SQL). Its ``curated/`` and ``derived/`` folders are never read, so a raw
+    ``read_parquet`` there could see rows no publication gate has passed. A
+    folder without a catalog is read from each dataset's own folder.
     """
     root = config.data_root.resolve()
-    meta = root / "meta" / "revisions"
-    # The lake catalog's data directory holds published rows only; its
-    # catalog database beside it is not readable from SQL.
-    roots = [meta / "data", root / "lake" / "data"]
-    for name, spec in sorted(DATASETS.items()):
-        if (meta / name / "current.json").is_file():
-            continue
-        roots.append(root / layer_name(spec) / name)
+    roots = [root / LAKE_DIR / DATA_DIR]
+    if is_lake_meta(config.meta_root):
+        return roots
+    roots.extend(root / layer_name(spec) / name for name, spec in sorted(DATASETS.items()))
     return roots
 
 
@@ -145,7 +164,7 @@ def _canonical_order_sql(name: str, columns: set[str] | dict[str, str]) -> str:
 
     Mirrors :func:`cnequity.domain.canonical.dedupe_by_primary_key`. The
     datasets whose evidence class outranks recency take their SQL from the
-    same ``EVIDENCE_RULES`` entry as the Polars reader.
+    spec's ``evidence_rule`` as the Polars reader.
     """
     order_by: list[str] = []
     evidence = canonical_evidence_sql(name, columns)
@@ -201,7 +220,7 @@ def _view_select_sql(
     if unique_keys:
         # One row per key already: the carry-forward rules below only ever
         # move values between rows that share a key, so they have no work.
-        return _one_book_per_index_date_sql(name, f"SELECT * FROM {source}", columns)
+        return _authoritative_rows_sql(name, f"SELECT * FROM {source}", columns)
     if not primary_key or (
         columns is not None
         and (
@@ -212,30 +231,29 @@ def _view_select_sql(
         return f"SELECT * FROM {source}"
     partition_by = ", ".join(primary_key)
     order_by = _canonical_order_sql(name, columns or set())
-    payment_keys = primary_key + ["cash_dividend", "bonus_ratio", "transfer_ratio"]
-    if name == "corporate_actions" and set(
-        payment_keys + ["payment_date", "payment_source"]
-    ) <= set(columns or ()):
-        # Python carries the nearest preceding valid payment evidence within
-        # identical economic terms. Descending order reverses its ascending
-        # forward-fill, so the equivalent SQL frame looks forward. Select the
-        # winner BEFORE enrichment: adding a date must not re-rank the rows.
+    carried = carried_evidence(name)
+    carry_keys = primary_key + list(carried.terms) if carried is not None else []
+    if carried is not None and set(carry_keys + list(carried.columns)) <= set(columns or ()):
+        # Python carries the nearest preceding valid evidence within identical
+        # terms. Descending order reverses its ascending forward-fill, so the
+        # equivalent SQL frame looks forward. Select the winner BEFORE
+        # enrichment: adding a date must not re-rank the rows.
+        own = carried.columns[0]
+        replaced = ",\n                ".join(
+            f"CASE WHEN {own} IS NOT NULL THEN {c} ELSE __carried_evidence.{c} END AS {c}"
+            for c in carried.columns
+        )
+        packed = ", ".join(f"{c} := {c}" for c in carried.columns)
         return f"""
-            SELECT * EXCLUDE (__payment_evidence) REPLACE (
-                CASE WHEN payment_date IS NOT NULL THEN payment_date
-                     ELSE __payment_evidence.payment_date END AS payment_date,
-                CASE WHEN payment_date IS NOT NULL THEN payment_source
-                     ELSE __payment_evidence.payment_source END AS payment_source
+            SELECT * EXCLUDE (__carried_evidence) REPLACE (
+                {replaced}
             ) FROM (
                 SELECT *, first_value(
-                    CASE WHEN payment_date IS NOT NULL AND payment_date >= ex_date
-                         THEN struct_pack(payment_date := payment_date,
-                                          payment_source := payment_source)
-                    END IGNORE NULLS
+                    CASE WHEN {carried.valid_sql} THEN struct_pack({packed}) END IGNORE NULLS
                 ) OVER (
-                    PARTITION BY {", ".join(payment_keys)} ORDER BY {order_by}
+                    PARTITION BY {", ".join(carry_keys)} ORDER BY {order_by}
                     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-                ) AS __payment_evidence
+                ) AS __carried_evidence
                 FROM {source}
                 QUALIFY ROW_NUMBER() OVER (
                     PARTITION BY {partition_by} ORDER BY {order_by}
@@ -265,21 +283,25 @@ def _view_select_sql(
             f"PARTITION BY {partition_by} ORDER BY {order_by}"
             ") = 1"
         )
-    return _one_book_per_index_date_sql(name, canonical, columns)
+    return _authoritative_rows_sql(name, canonical, columns)
 
 
-def _one_book_per_index_date_sql(name: str, canonical: str, columns) -> str:
-    """Mirrors domain/canonical.one_book_per_index_date: an official book
-    replaces, rather than merges with, a vendor's on the same index-date."""
-    if name != "index_constituents" or not {"source", "index_symbol", "as_of_date"} <= set(
-        columns or ()
+def _authoritative_rows_sql(name: str, canonical: str, columns) -> str:
+    """Mirrors domain/canonical.authoritative_rows_only: an authoritative
+    source's rows replace, rather than merge with, the rest of their group."""
+    spec = DATASETS.get(name)
+    group = merge_group(name)
+    if (
+        spec is None
+        or not spec.canonical.authoritative_sources
+        or not {"source", *group} <= set(columns or ())
     ):
         return canonical
-    official = ", ".join(_sql_literal(item) for item in OFFICIAL_INDEX_SOURCES)
+    official = ", ".join(_sql_literal(item) for item in spec.canonical.authoritative_sources)
     return (
         f"SELECT * FROM ({canonical}) "
         f"QUALIFY source IN ({official}) OR NOT bool_or(source IN ({official})) "
-        "OVER (PARTITION BY index_symbol, as_of_date)"
+        f"OVER (PARTITION BY {', '.join(group)})"
     )
 
 
@@ -302,6 +324,22 @@ def views_connection(config: Config, *, require_data: bool = False) -> duckdb.Du
     return con
 
 
+def _sql_sources() -> list[Path]:
+    """The modules that write the views' and macros' SQL.
+
+    The adjustment macros, the PIT selection rules and the extra views are
+    written outside this module; a change to any of them must rebuild the
+    database, or it keeps serving the old SQL. All of ``domain/`` is read
+    (about 0.7 MB): a list of files would miss the next module that writes SQL.
+    """
+    package = Path(__file__).resolve().parents[1]
+    query = [
+        package / "query" / name
+        for name in ("views.py", "universe.py", "market.py", "catalog_read.py")
+    ]
+    return sorted([*query, *(package / "domain").glob("*.py")])
+
+
 def _views_inputs(config: Config, *, require_data: bool) -> dict:
     """Digests of everything the view database is derived from.
 
@@ -317,31 +355,30 @@ def _views_inputs(config: Config, *, require_data: bool) -> dict:
 
     common = hashlib.sha256()
     common.update(__version__.encode())
-    for module in ("query/views.py", "domain/datasets.py", "domain/schemas.py"):
-        source = Path(__file__).resolve().parents[1] / module
-        if source.is_file():
-            common.update(source.read_bytes())
+    for source in _sql_sources():
+        common.update(source.read_bytes())
     common.update(
         repr(
             (
                 str(config.data_root.resolve()),
-                config.duckdb_memory_limit,
-                config.duckdb_threads,
+                resources_for(config, "read"),
                 require_data,
             )
         ).encode()
     )
-    meta = config.data_root / "meta" / "revisions"
     datasets: dict[str, str] = {}
+    # A lake reads only its catalog: no folder can change its views. A folder
+    # of Parquet that is not a lake (no ``meta/storage.json``) is read as it is.
+    catalog_lake = is_lake_meta(config.meta_root)
     for name, spec in sorted(DATASETS.items()):
         digest = hashlib.sha256()
-        pointer = meta / name / "current.json"
-        if pointer.is_file():
-            digest.update(pointer.read_bytes())
+        pointer = _current_pointer(config.data_root / "meta", name)
+        if pointer is not None:
+            digest.update(json.dumps(pointer, sort_keys=True, default=str).encode())
             published = _catalog_table(config, name)
             if published is not None:
                 digest.update(repr((published.files, published.unique_keys)).encode())
-        else:
+        elif not catalog_lake:
             root = logical_root(config, spec)
             if root.is_dir():
                 for path in sorted(root.rglob("*.parquet")):
@@ -351,6 +388,37 @@ def _views_inputs(config: Config, *, require_data: bool) -> dict:
                     )
         datasets[name] = digest.hexdigest()
     return {"common": common.hexdigest(), "datasets": datasets}
+
+
+@contextlib.contextmanager
+def views_follow_publishes() -> Iterator[None]:
+    """Rebuild the on-disk views once, at the end, if anything inside published.
+
+    Around a run and around a command. Compact used to rebuild them itself,
+    which left out whatever a run derives after it: outside readers saw a
+    day's factors only once some later run compacted. The data is already
+    published here, so a rebuild that fails is reported and fails nothing.
+    """
+    try:
+        yield
+    except KeyboardInterrupt:
+        raise  # the operator is waiting; the next publish rebuilds them
+    except BaseException:
+        _rebuild_views_behind()
+        raise
+    _rebuild_views_behind()
+
+
+def _rebuild_views_behind() -> None:
+    from cnequity.storage.lake_write import take_published
+
+    for config in take_published():
+        if not isinstance(config, Config):
+            continue  # a write opened on a revision store alone
+        try:
+            ensure_duckdb_views(config)
+        except Exception as exc:  # noqa: BLE001 — a copy for other tools, not the lake
+            logger.warning("The DuckDB views for other tools were not rebuilt: %s", exc)
 
 
 def ensure_duckdb_views(config: Config, *, require_data: bool = False, force: bool = False) -> Path:
@@ -369,6 +437,23 @@ def ensure_duckdb_views(config: Config, *, require_data: bool = False, force: bo
     (see `_views_inputs`), unless *force*.
     """
     db_path = config.duckdb_path or (config.data_root / "duckdb" / "cnequity.duckdb")
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core.lock import LockLevel, file_lock, lake_read
+
+    meta_root = config.data_root / "meta"
+    with (
+        lake_read(lake_root(config)),
+        file_lock(db_path.with_suffix(".views.lock"), timeout=60, level=LockLevel.DATA),
+    ):
+        unreadable = meta_root if _catalog_unreadable(meta_root) else None
+        token = _UNREADABLE_CATALOG.set(unreadable)
+        try:
+            return _build_duckdb_views(config, db_path, require_data=require_data, force=force)
+        finally:
+            _UNREADABLE_CATALOG.reset(token)
+
+
+def _build_duckdb_views(config: Config, db_path: Path, *, require_data: bool, force: bool) -> Path:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     stamp = db_path.with_name(db_path.name + ".inputs")
     inputs = _views_inputs(config, require_data=require_data)
@@ -423,19 +508,132 @@ def ensure_duckdb_views(config: Config, *, require_data: bool = False, force: bo
     return db_path
 
 
-#: Datasets the views defined after the per-dataset loop read.
-_COMPOSITE_INPUTS = frozenset(
-    {
-        "instruments",
-        "daily_bars",
-        "adj_factors",
-        "corporate_actions",
-        "flash_news_wire",
-        "news_headlines",
-        "economic_calendar",
-        *OTC_SCOPED_DATASETS,
-    }
-)
+_ADJUSTABLE = frozenset(name for name, spec in DATASETS.items() if spec.read.adjustable)
+_ADJUST_MODES = ("qfq", "hfq", "total_return")
+_SQL_NAME = re.compile(r'"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|\b([A-Za-z_][A-Za-z0-9_]*)\b')
+
+
+def sql_referenced_datasets(sql: str) -> set[str]:
+    """Datasets a user SQL statement reads, including views and macros built on them."""
+    names = {next(group for group in match.groups() if group) for match in _SQL_NAME.finditer(sql)}
+    extra = {view.name: view.inputs for view in EXTRA_VIEWS}
+    adjustment = market_adjustment()
+    needed: set[str] = set()
+    for name in names:
+        if name in DATASETS:
+            needed.add(name)
+        elif name in extra:
+            needed.update(extra[name])
+        elif name.endswith("_legacy") and name[: -len("_legacy")] in DATASETS:
+            needed.add(name[: -len("_legacy")])
+        elif name.endswith("_adj") and name[: -len("_adj")] in _ADJUSTABLE:
+            bars = name[: -len("_adj")]
+            needed.add(bars)
+            needed.update(adjustment.inputs("qfq"))
+        else:
+            for mode in _ADJUST_MODES:
+                suffix = f"_{mode}"
+                if name.endswith(suffix) and name[: -len(suffix)] in _ADJUSTABLE:
+                    needed.add(name[: -len(suffix)])
+                    needed.update(adjustment.inputs(mode))
+                    break
+    return needed
+
+
+def single_select(sql: str) -> str:
+    """*sql* when it is exactly one SELECT, by DuckDB's own parser; :class:`ReaderError` otherwise.
+
+    ``COPY ... TO`` writes files, a lake's published Parquet included, whatever
+    the connection's access mode.
+    """
+    from cnequity.query.reader import ReaderError
+
+    text = str(sql or "").strip()
+    if not text:
+        raise ReaderError("sql must be a non-empty query")
+    try:
+        statements = duckdb.extract_statements(text)
+    except duckdb.Error as exc:
+        raise ReaderError(f"could not parse SQL: {exc}") from exc
+    if len(statements) != 1:
+        raise ReaderError(f"expected one statement, got {len(statements)}. Send a single SELECT.")
+    kind = statements[0].type
+    if kind != duckdb.StatementType.SELECT:
+        raise ReaderError(
+            f"only SELECT is allowed here, got {kind.name}. This reads the "
+            "lake; ingestion and maintenance are `cne` commands."
+        )
+    return text
+
+
+def require_published_sql(config: Config, sql: str) -> None:
+    """Refuse user SQL that reads a dataset with no published revision.
+
+    ``load()`` raises for that lake. Empty views stay for internal readers so
+    composite views still build; a published table whose filter matches nothing
+    still returns no rows.
+    """
+    from cnequity.query.parquet_scan import has_dataset
+    from cnequity.query.reader import ReaderError, _missing_dataset_message
+
+    missing = [
+        name
+        for name in sorted(sql_referenced_datasets(sql))
+        if name in DATASETS and not has_dataset(config, name)
+    ]
+    if missing:
+        raise ReaderError(_missing_dataset_message(missing[0], config.data_root, config))
+
+
+def _composite_inputs() -> frozenset[str]:
+    """Datasets the views defined after the per-dataset loop read."""
+    adjustment = market_adjustment()
+    read_scope = market_read_scope()
+    scoped = {name: read_scope.views(name) for name in DATASETS}
+    return frozenset(
+        {
+            *(name for name, views in scoped.items() if views is not None),
+            *(name for views in scoped.values() if views is not None for name in views.inputs),
+            *(name for name in _ADJUSTABLE if adjustment.views(name)),
+            *(name for mode in _ADJUST_MODES for name in adjustment.inputs(mode)),
+            *(name for name, spec in DATASETS.items() if spec.read.read_also is not None),
+            *(
+                spec.read.read_also.dataset
+                for spec in DATASETS.values()
+                if spec.read.read_also is not None
+            ),
+            *(name for view in EXTRA_VIEWS for name in view.inputs),
+        }
+    )
+
+
+_MACRO_HEADER = re.compile(r"CREATE OR REPLACE MACRO (\w+)\((.*?)\) AS TABLE", re.S)
+
+
+def _refusing_without_inputs(statement: str, adjustment, absent: set[str], config) -> str:
+    """*statement*, or a macro of the same signature that raises when its inputs are absent.
+
+    ``load(adjust=...)`` refuses a lake without the factors it reads and names
+    the command that builds them. The macro read the empty placeholder instead
+    and returned raw prices as adjusted ones, flagged only by ``adj_is_exact``.
+    """
+    from cnequity.query.reader import _missing_dataset_message
+
+    header = _MACRO_HEADER.search(statement)
+    if header is None or not absent:
+        return statement
+    macro, params = header.group(1), header.group(2)
+    mode = next(
+        (mode for mode in ("total_return", "hfq", "qfq") if macro.endswith(f"_{mode}")), None
+    )
+    missing = [name for name in adjustment.inputs(mode) if name in absent] if mode else []
+    if not missing:
+        return statement
+    message = _missing_dataset_message(missing[0], config.data_root, config)
+    return (
+        f"CREATE OR REPLACE MACRO {macro}({params}) AS TABLE "
+        f"SELECT error({_sql_literal(message)}) AS error"
+    )
 
 
 def _define_views(
@@ -453,17 +651,21 @@ def _define_views(
     # `/`, which is what the SQL literals below and DuckDB's glob both want.
     root = config.data_root.resolve().as_posix()
 
-    con.execute(f"SET memory_limit='{config.duckdb_memory_limit}'")
-    con.execute(f"SET threads={config.duckdb_threads}")
-
+    resources_for(config, "read").apply(con)
+    # On a lake, a dataset the catalog does not hold is empty, whatever a folder
+    # under curated/ or derived/ still holds. A folder that is not a lake is read.
+    catalog_lake = is_lake_meta(config.meta_root)
+    read_scope = market_read_scope()
     for name, spec in sorted(DATASETS.items()):
         if only is not None and name not in only:
             continue
-        view_name = "flash_news_wire_legacy" if name == "flash_news_wire" else name
-        if name in OTC_SCOPED_DATASETS:
-            # The public view leaves out Beijing NEEQ quotes, as load() does;
-            # it is defined below, once instruments exists to bind against.
-            view_name = f"{name}_including_otc"
+        # A dataset that also reads another keeps its own rows under
+        # <name>_legacy; its public view is defined below the loop.
+        view_name = f"{name}_legacy" if spec.read.read_also is not None else name
+        if (scoped := read_scope.views(name)) is not None:
+            # The market's default scope defines the public view below, once
+            # the datasets it binds against exist.
+            view_name = scoped.stored_as
         glob_path, hive = _view_glob(root, spec)
         published = _catalog_table(config, name)
         if published is not None:
@@ -484,7 +686,7 @@ def _define_views(
                 }
                 """
             )
-        elif _glob_has_files(glob_path) or require_data:
+        elif not catalog_lake and (_glob_has_files(glob_path) or require_data):
             source = (
                 f"read_parquet({_sql_literal(glob_path)}, "
                 f"hive_partitioning={str(hive).lower()}, union_by_name=true)"
@@ -503,265 +705,37 @@ def _define_views(
             )
         else:
             con.execute(_empty_view_sql(name).replace(f"VIEW {name} AS", f"VIEW {view_name} AS"))
+        if spec.read.as_of_sql is not None:
+            con.execute(spec.read.as_of_sql)
 
-    if only is not None and not (only & _COMPOSITE_INPUTS):
+    if only is not None and not (only & _composite_inputs()):
         # The views below bind every file of the datasets they read (~3.5 s for
         # the daily_bars family); none of their inputs changed.
         return
-    instrument_columns = {row[0] for row in con.execute("DESCRIBE instruments").fetchall()}
-    # Without listing dates the cut is the select tier's opening alone, as in load().
-    listing = (
-        "SELECT symbol, MIN(list_date) AS list_date FROM instruments GROUP BY symbol"
-        if {"symbol", "list_date"} <= instrument_columns
-        else "SELECT NULL::VARCHAR AS symbol, NULL::DATE AS list_date WHERE FALSE"
-    )
-    for name in sorted(OTC_SCOPED_DATASETS):
-        date_col = DATASETS[name].date_col or DATASETS[name].partition_col or "trade_date"
-        con.execute(
-            f"""
-            CREATE OR REPLACE VIEW {name} AS
-            SELECT b.*
-            FROM {name}_including_otc b
-            LEFT JOIN ({listing}) i ON b.symbol = i.symbol
-            WHERE NOT COALESCE({otc_quote_sql("b.symbol", f"b.{date_col}", "i.list_date")}, FALSE)
-            """
-        )
 
-    # Existing flash revisions remain readable, while every new EastMoney
-    # item is stored only in news_headlines. Keep the wire's public columns and
-    # hash contract in SQL, including the compatibility key's de-duplication.
-    con.execute(
-        """
-        CREATE OR REPLACE VIEW flash_news_wire AS
-        SELECT * FROM (
-            SELECT wire_id, wire_source, item_hash, publish_date, publish_time,
-                   title, summary, related_symbols, importance, channel,
-                   source, data_version, fetched_at
-            FROM flash_news_wire_legacy
-            UNION ALL
-            SELECT 'eastmoney:' || news_id AS wire_id,
-                   'eastmoney' AS wire_source,
-                   substr(sha256('eastmoney|' || CAST(publish_date AS VARCHAR)
-                       || 'T' || coalesce(publish_time, '00:00:00') || '|'
-                       || trim(title)), 1, 16) AS item_hash,
-                   publish_date, publish_time, trim(title) AS title, summary,
-                   related_symbols, CAST(NULL AS TINYINT) AS importance,
-                   coalesce(channel, 'fast_news') AS channel,
-                   source, data_version, fetched_at
-            FROM news_headlines
-            WHERE news_id IS NOT NULL AND trim(title) <> ''
-        )
-        QUALIFY ROW_NUMBER() OVER (
-            PARTITION BY wire_id, wire_source
-            ORDER BY fetched_at DESC NULLS LAST
-        ) = 1
-        """
-    )
+    def columns(view: str) -> set[str]:
+        return {row[0] for row in con.execute(f"DESCRIBE {view}").fetchall()}
 
-    _define_central_bank_rates(con)
+    for name in sorted(DATASETS):
+        if (scoped := read_scope.views(name)) is not None:
+            for statement in scoped.sql(columns):
+                con.execute(statement)
 
-    # Adjusted bars per ADR-0004: only hfq factors are stored.
-    #   hfq price = raw * factor
-    #   qfq price = raw * factor / anchor   (anchor = latest factor on a bar date)
-    # The static view is anchored to each symbol's latest bar in the lake.  A
-    # bounded qfq query must use the table macro below, whose anchor is scoped
-    # to its explicit [start_date, end_date] window.
-    # adj_* keeps its historical qfq meaning; adj_is_exact mirrors the Python API.
-    con.execute(
-        """
-        CREATE OR REPLACE VIEW daily_bars_adj AS
-        WITH hfq AS (
-            SELECT symbol, trade_date, factor
-            FROM adj_factors
-            WHERE adjust_type = 'hfq'
-        ),
-        bar_anchors AS (
-            SELECT symbol, MAX(trade_date) AS anchor_date
-            FROM daily_bars
-            GROUP BY symbol
-        ),
-        anchors AS (
-            SELECT h.symbol, h.factor AS hfq_anchor
-            FROM hfq h
-            JOIN bar_anchors b
-              ON h.symbol = b.symbol AND h.trade_date <= b.anchor_date
-            QUALIFY ROW_NUMBER() OVER (PARTITION BY h.symbol ORDER BY h.trade_date DESC) = 1
-        )
-        SELECT
-            b.*,
-            h.factor IS NOT NULL AS adj_is_exact,
-            b.open  * COALESCE(h.factor, 1.0) AS hfq_open,
-            b.high  * COALESCE(h.factor, 1.0) AS hfq_high,
-            b.low   * COALESCE(h.factor, 1.0) AS hfq_low,
-            b.close * COALESCE(h.factor, 1.0) AS hfq_close,
-            b.open  * COALESCE(h.factor / a.hfq_anchor, 1.0) AS qfq_open,
-            b.high  * COALESCE(h.factor / a.hfq_anchor, 1.0) AS qfq_high,
-            b.low   * COALESCE(h.factor / a.hfq_anchor, 1.0) AS qfq_low,
-            b.close * COALESCE(h.factor / a.hfq_anchor, 1.0) AS qfq_close,
-            b.close * COALESCE(h.factor / a.hfq_anchor, 1.0) AS adj_close
-        FROM daily_bars b
-        LEFT JOIN hfq h
-          ON b.symbol = h.symbol AND b.trade_date = h.trade_date
-        LEFT JOIN anchors a
-          ON b.symbol = a.symbol
-        """
-    )
-    # DuckDB views cannot see the outer query's WHERE clause, so a static
-    # qfq column cannot be correct for a historical sub-window.  This macro
-    # is the SQL equivalent of load(..., adjust='qfq', start=..., end=...).
-    con.execute(
-        """
-        CREATE OR REPLACE MACRO daily_bars_qfq(start_date, end_date) AS TABLE (
-            WITH bars AS (
-                SELECT *
-                FROM daily_bars
-                WHERE (start_date IS NULL OR trade_date >= CAST(start_date AS DATE))
-                  AND (end_date IS NULL OR trade_date <= CAST(end_date AS DATE))
-            ),
-            bar_anchors AS (
-                SELECT symbol, MAX(trade_date) AS anchor_date
-                FROM bars
-                GROUP BY symbol
-            ),
-            hfq AS (
-                SELECT f.symbol, f.trade_date, f.factor
-                FROM adj_factors f
-                JOIN bar_anchors b
-                  ON f.symbol = b.symbol AND f.trade_date <= b.anchor_date
-                WHERE f.adjust_type = 'hfq'
-            ),
-            anchors AS (
-                SELECT h.symbol, h.factor AS hfq_anchor
-                FROM hfq h
-                QUALIFY ROW_NUMBER() OVER (
-                    PARTITION BY h.symbol ORDER BY h.trade_date DESC
-                ) = 1
-            )
-            SELECT
-                b.*,
-                h.factor IS NOT NULL AS adj_is_exact,
-                b.open  * COALESCE(h.factor, 1.0) AS hfq_open,
-                b.high  * COALESCE(h.factor, 1.0) AS hfq_high,
-                b.low   * COALESCE(h.factor, 1.0) AS hfq_low,
-                b.close * COALESCE(h.factor, 1.0) AS hfq_close,
-                b.open  * COALESCE(h.factor / a.hfq_anchor, 1.0) AS qfq_open,
-                b.high  * COALESCE(h.factor / a.hfq_anchor, 1.0) AS qfq_high,
-                b.low   * COALESCE(h.factor / a.hfq_anchor, 1.0) AS qfq_low,
-                b.close * COALESCE(h.factor / a.hfq_anchor, 1.0) AS qfq_close,
-                b.close * COALESCE(h.factor / a.hfq_anchor, 1.0) AS adj_close
-            FROM bars b
-            LEFT JOIN hfq h
-              ON b.symbol = h.symbol AND b.trade_date = h.trade_date
-            LEFT JOIN anchors a
-              ON b.symbol = a.symbol
-        )
-        """
-    )
-    # SQL twin of load(..., adjust='total_return', start=..., end=...): hfq
-    # with fund cash distributions reinvested at the close before each
-    # ex-date. Stocks read as hfq. Window-scoped like daily_bars_qfq, because
-    # each fund's level is anchored on its first bar in scope.
-    con.execute(
-        """
-        CREATE OR REPLACE MACRO daily_bars_total_return(start_date, end_date) AS TABLE (
-            WITH bars AS (
-                SELECT *
-                FROM daily_bars
-                WHERE (start_date IS NULL OR trade_date >= CAST(start_date AS DATE))
-                  AND (end_date IS NULL OR trade_date <= CAST(end_date AS DATE))
-            ),
-            funds AS (
-                SELECT DISTINCT symbol FROM instruments WHERE asset_type = 'etf'
-            ),
-            payouts AS (
-                SELECT symbol, ex_date, MAX(cash_dividend) AS cash
-                FROM corporate_actions
-                WHERE action_type = 'cash_dividend'
-                  AND cash_dividend > 0
-                  AND symbol IN (SELECT symbol FROM funds)
-                  AND (start_date IS NULL OR ex_date >= CAST(start_date AS DATE))
-                  AND (end_date IS NULL OR ex_date <= CAST(end_date AS DATE))
-                GROUP BY symbol, ex_date
-            ),
-            first_payout_sessions AS (
-                SELECT p.symbol, p.ex_date, p.cash,
-                       MIN(b.trade_date) AS effective_session
-                FROM payouts p
-                JOIN bars b ON b.symbol = p.symbol AND b.trade_date >= p.ex_date
-                GROUP BY p.symbol, p.ex_date, p.cash
-            ),
-            effective_payouts AS (
-                SELECT symbol, effective_session, SUM(cash) AS cash
-                FROM first_payout_sessions
-                GROUP BY symbol, effective_session
-            ),
-            stepped AS (
-                SELECT
-                    b.*,
-                    h.factor AS _hfq,
-                    LAG(b.close) OVER (PARTITION BY b.symbol ORDER BY b.trade_date) AS _prev,
-                    p.cash AS _cash
-                FROM bars b
-                LEFT JOIN adj_factors h
-                  ON b.symbol = h.symbol AND b.trade_date = h.trade_date
-                 AND h.adjust_type = 'hfq'
-                LEFT JOIN effective_payouts p
-                  ON b.symbol = p.symbol AND b.trade_date = p.effective_session
-            ),
-            multiplied AS (
-                SELECT
-                    *,
-                    EXP(SUM(LN(
-                        CASE WHEN _cash IS NOT NULL AND _prev > _cash
-                             THEN _prev / (_prev - _cash) ELSE 1.0 END
-                    )) OVER (
-                        PARTITION BY symbol ORDER BY trade_date
-                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                    )) AS _mult
-                FROM stepped
-            )
-            SELECT
-                * EXCLUDE (_hfq, _prev, _cash, _mult),
-                _hfq IS NOT NULL AS adj_is_exact,
-                open  * COALESCE(_hfq, 1.0) * _mult AS tr_open,
-                high  * COALESCE(_hfq, 1.0) * _mult AS tr_high,
-                low   * COALESCE(_hfq, 1.0) * _mult AS tr_low,
-                close * COALESCE(_hfq, 1.0) * _mult AS tr_close,
-                close * COALESCE(_hfq, 1.0) * _mult AS adj_close
-            FROM multiplied
-        )
-        """
-    )
+    for name, spec in sorted(DATASETS.items()):
+        if spec.read.read_also is not None:
+            con.execute(f"CREATE OR REPLACE VIEW {name} AS {spec.read.read_also.view_sql}")
 
+    for view in EXTRA_VIEWS:
+        con.execute(f"CREATE OR REPLACE VIEW {view.name} AS {view.sql(columns)}")
 
-def _define_central_bank_rates(con: duckdb.DuckDBPyConnection) -> None:
-    """One row per rate decision, joined from the calendar by Jin10 series id."""
-    from cnequity.domain.central_banks import CENTRAL_BANK_RATES
-
-    series = ", ".join(
-        f"({_sql_literal(s.indicator_code)}, {_sql_literal(s.bank)}, "
-        f"{_sql_literal(s.rate)}, {str(s.policy).upper()})"
-        for s in CENTRAL_BANK_RATES
-    )
-    columns = {row[0] for row in con.execute("DESCRIBE economic_calendar").fetchall()}
-    # A lake written before indicator_code existed has no series to join.
-    extra = ", ".join(
-        f"NULL::{kind} AS {name}"
-        for name, kind in (("indicator_code", "VARCHAR"), ("withdrawn", "BOOLEAN"))
-        if name not in columns
-    )
-    calendar = f"(SELECT *, {extra} FROM economic_calendar)" if extra else "economic_calendar"
-    con.execute(
-        f"""
-        CREATE OR REPLACE VIEW central_bank_rates AS
-        SELECT s.bank, s.rate, s.policy, c.country, c.event_date, c.event_time,
-               c.forecast, c.previous, c.actual,
-               c.actual - c.previous AS change,
-               c.actual - c.forecast AS surprise,
-               c.indicator, c.indicator_code, c.event_id
-        FROM {calendar} c
-        JOIN (VALUES {series}) AS s(indicator_code, bank, rate, policy)
-          ON c.indicator_code = s.indicator_code
-        WHERE NOT coalesce(c.withdrawn, FALSE)
-        """
-    )
+    adjustment = market_adjustment()
+    absent = {
+        name
+        # load() reads absent distributions as none; only the factors are required.
+        for name in ("adj_factors",)
+        if _catalog_table(config, name) is None
+        and (catalog_lake or not _glob_has_files(_view_glob(root, DATASETS[name])[0]))
+    }
+    for name in sorted(_ADJUSTABLE):
+        for statement in adjustment.views(name):
+            con.execute(_refusing_without_inputs(statement, adjustment, absent, config))

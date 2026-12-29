@@ -13,9 +13,11 @@ from datetime import date
 
 import polars as pl
 import pytest
+from tests.catalog_seed import revision_rows
+from tests.coverage_fakes import covered
 
-from cnequity.adapters.exchange import margin_trading as em
 from cnequity.config import Config
+from cnequity.datasets.margin_trading import exchange as em
 from cnequity.run_scope import set_backfill
 from cnequity.steps.capital import _fetch_margin_via_exchange, _margin_source
 
@@ -205,27 +207,6 @@ def test_combined_result_names_the_exchange_that_published(monkeypatch):
     assert result.failures == {"sse": "no usable rows"}
 
 
-def test_combined_exchange_does_not_hide_a_gap_ledger_storage_failure(tmp_path, monkeypatch):
-    from cnequity.orchestrator.source_gaps import source_gap_scope
-    from cnequity.storage.state import StateStore
-
-    responses = iter([_Resp(_sse_payload([_SSE_ROW], total=2)), OSError("connection reset")])
-
-    def get(*args, **kwargs):
-        response = next(responses)
-        if isinstance(response, Exception):
-            raise response
-        return response
-
-    def fail_ledger(*args, **kwargs):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(em, "_client", lambda: type("C", (), {"get": staticmethod(get)}))
-    monkeypatch.setattr(StateStore, "record_missing_dates", fail_ledger)
-    with source_gap_scope(_cfg(tmp_path)), pytest.raises(OSError, match="disk full"):
-        em.fetch_exchange_margin_trading(TD)
-
-
 # --- step wiring -------------------------------------------------------------
 
 
@@ -238,7 +219,7 @@ def _cfg(tmp_path, **kw) -> Config:
 
 def test_a_half_published_session_retains_rows_and_records_the_gap(tmp_path, monkeypatch):
     """Command scope retains SH facts; strict callers reject incomplete coverage."""
-    import cnequity.adapters.exchange.margin_trading as adapter
+    import cnequity.datasets.margin_trading.exchange as adapter
     from cnequity.orchestrator.outcomes import SourceUnavailableError
     from cnequity.orchestrator.source_gaps import source_gap_scope
 
@@ -260,7 +241,7 @@ def test_a_half_published_session_retains_rows_and_records_the_gap(tmp_path, mon
 
 
 def test_a_fully_published_session_is_returned(tmp_path, monkeypatch):
-    import cnequity.adapters.exchange.margin_trading as adapter
+    import cnequity.datasets.margin_trading.exchange as adapter
 
     rows = adapter._finish(
         [
@@ -285,8 +266,7 @@ def test_partial_exchange_publishes_and_the_retry_fetches_the_missing_exchange(
     tmp_path, monkeypatch, workers, job, source
 ):
     from cnequity.orchestrator.engine import JobEngine
-    from cnequity.storage.revisions import RevisionStore
-    from cnequity.storage.state import StateStore
+    from cnequity.quality import planned_coverage
 
     cfg = _cfg(tmp_path)
     cfg.margin_trading_source = source
@@ -317,11 +297,14 @@ def test_partial_exchange_publishes_and_the_retry_fetches_the_missing_exchange(
 
     monkeypatch.setattr(em, "fetch_exchange_margin_trading", fetch)
     if source == "eastmoney":
+        # The fake below returns rows without wire pages; archiving is covered
+        # in test_margin_trading_source.py.
+        cfg.raw_archive_enabled = False
         monkeypatch.setattr(
             "cnequity.steps.capital.fetch_margin_trading", lambda day, **kwargs: fetch(day).rows
         )
         monkeypatch.setattr(
-            "cnequity.adapters.eastmoney.em_auth.EastMoneyClient",
+            "cnequity.sources.eastmoney_client.EastMoneyClient",
             lambda **kwargs: type("Client", (), {"close": lambda self: None})(),
         )
     if job == "daily":
@@ -333,21 +316,17 @@ def test_partial_exchange_publishes_and_the_retry_fetches_the_missing_exchange(
     assert first["coverage_status"] == "partial"
     assert first["publication_status"] == "partial"
     assert first["usable_result"] is True
-    assert TD in StateStore(cfg.meta_root).get_missing_dates("margin_trading")
-    state = StateStore(cfg.meta_root).get_payload("margin_trading")
-    assert state["coverage_status"] == "incomplete"
-    assert not state.get("complete_through") or state["complete_through"] < TD.isoformat()
-    root = RevisionStore(cfg.meta_root, cfg.curated_root).current_root("margin_trading")
-    assert pl.read_parquet(list(root.rglob("*.parquet"))).height == 60
+    # The day is held only in part: the planner still owes it.
+    assert TD in planned_coverage.partial_days(cfg, "margin_trading")
+    assert revision_rows(cfg, "margin_trading").height == 60
 
     again = JobEngine(cfg).run_job(
         job, TD, steps=["margin_trading", "compact"], backfill=job == "backfill"
     )
     assert len(calls) == 2
     assert again["status"] == "success", again
-    assert TD not in StateStore(cfg.meta_root).get_missing_dates("margin_trading")
-    root = RevisionStore(cfg.meta_root, cfg.curated_root).current_root("margin_trading")
-    assert pl.read_parquet(list(root.rglob("*.parquet"))).height == 120
+    assert TD not in planned_coverage.partial_days(cfg, "margin_trading")
+    assert revision_rows(cfg, "margin_trading").height == 120
 
 
 def test_the_exchange_is_the_default_owner(tmp_path):
@@ -373,7 +352,7 @@ def test_the_vendor_path_stays_selectable(tmp_path):
 
 def test_the_backfill_stamps_the_selected_source(tmp_path, monkeypatch):
     """Provenance follows the fetcher; a lake must never mislabel who wrote it."""
-    import cnequity.adapters.exchange.margin_trading as adapter
+    import cnequity.datasets.margin_trading.exchange as adapter
     from cnequity.steps.capital import _backfill_margin_trading
 
     cfg = _cfg(tmp_path)
@@ -414,11 +393,10 @@ def test_the_grace_window_follows_the_publisher(tmp_path, monkeypatch):
     errored after two would fail every Monday for no reason.
     """
     from cnequity.steps import capital as cap
-    from cnequity.storage.state import StateStore
 
     cfg = _cfg(tmp_path)
     cfg.staging_root.mkdir(parents=True, exist_ok=True)
-    StateStore(cfg.meta_root).set_date("margin_trading", date(2026, 6, 25))
+    covered(monkeypatch, "margin_trading", date(2026, 6, 25))
     monkeypatch.setattr(cap, "shanghai_now", lambda: __import__("datetime").datetime(2026, 6, 30))
     monkeypatch.setattr(cap, "_fetch_margin_via_exchange", lambda d, *, config: pl.DataFrame())
 
@@ -435,7 +413,7 @@ def test_the_grace_window_follows_the_publisher(tmp_path, monkeypatch):
 
 def test_complete_session_covers_every_exchange_the_adapter_asks(monkeypatch):
     """Completeness comes from the adapter's own exchange list, not a caller literal."""
-    import cnequity.adapters.exchange.margin_trading as adapter
+    import cnequity.datasets.margin_trading.exchange as adapter
 
     row = {"symbol": "600000.SH", "trade_date": TD, "margin_balance": 1.0}
     for exchange in adapter.EXCHANGES:

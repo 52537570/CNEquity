@@ -18,15 +18,16 @@ from typing import Any
 import polars as pl
 
 from cnequity.config import Config
-from cnequity.domain.market_profile import OTC_SCOPED_DATASETS
+from cnequity.domain.canonical import canonical_policy
+from cnequity.query.market import market_read_scope
 from cnequity.query.reader import (
     ADJUSTABLE_DATASETS,
     DATE_COLUMNS,
     PIT_DATASETS,
-    _has_listing_dates,
     _merge_revision_selection,
     _revision_for_dataset,
     load,
+    read_dependencies,
     resolve_config,
 )
 from cnequity.query.state import DatasetState, dataset_state
@@ -46,22 +47,17 @@ class ReadResult:
 
 
 def _dependencies(dataset: str, options: Mapping[str, Any], config: Config) -> set[str]:
-    dependencies = {dataset}
-    if dataset == "flash_news_wire":
-        dependencies.add("news_headlines")
-    if dataset in ADJUSTABLE_DATASETS and options.get("adjust"):
-        dependencies.add("adj_factors")
-    if options.get("adjust") == "total_return":
-        dependencies.update({"corporate_actions", "instruments"})
-    if options.get("universe") or options.get("profile") or options.get("universe_profile"):
-        dependencies.update({"instruments", "trading_status", "trading_calendar"})
-    if (
-        dataset in OTC_SCOPED_DATASETS
-        and not options.get("include_otc")
-        and _has_listing_dates(config)
-    ):
-        dependencies.add("instruments")
-    return dependencies
+    """What ``load`` with *options* reads, as the market interfaces declare it."""
+    scope = market_read_scope().resolve(
+        options.get("universe"), options.get("profile"), bool(options.get("strict_universe"))
+    )
+    return read_dependencies(
+        dataset,
+        config,
+        adjust=options.get("adjust"),
+        scope=scope,
+        include_otc=bool(options.get("include_otc")),
+    )
 
 
 def _receipt_for_revision(
@@ -76,6 +72,21 @@ def _receipt_for_revision(
             "contract_fingerprint": current.contract_fingerprint,
             "content_digest": current.content_digest,
             "revision_receipt": current.revision_receipt,
+        }
+    from cnequity.storage.revisions import RevisionStore
+
+    store = RevisionStore(config.meta_root, config.curated_root, config.derived_root, create=False)
+    recorded = store.recorded_revision(dataset, revision_id)
+    if recorded is not None:
+        relative = f"revisions/{dataset}/{recorded.revision:08d}-{revision_id}.json"
+        return {
+            "revision": recorded.revision,
+            "revision_id": revision_id,
+            "revision_at": recorded.committed_at,
+            "schema_version": recorded.schema_version,
+            "contract_fingerprint": recorded.contract_fingerprint,
+            "content_digest": recorded.content_digest,
+            "revision_receipt": relative if (config.meta_root / relative).is_file() else None,
         }
     directory = config.meta_root / "revisions" / dataset
     if directory.is_symlink():
@@ -161,10 +172,10 @@ def load_with_receipt(
     for name in sorted(dependencies):
         state = states[name]
         if name in pins:
-            root = store.current_root(name, revision=pins[name])
-            if root is None:
-                raise ReadReceiptError(f"revision generation unavailable: {name}/{pins[name]}")
-            identities[name] = _receipt_for_revision(cfg, name, root.name, state)
+            revision_id = store.revision_id(name, revision=pins[name])
+            if revision_id is None:
+                raise ReadReceiptError(f"revision unavailable: {name}/{pins[name]}")
+            identities[name] = _receipt_for_revision(cfg, name, revision_id, state)
         else:
             identities[name] = {
                 "revision": None,
@@ -191,7 +202,6 @@ def load_with_receipt(
         "adjust",
         "universe",
         "profile",
-        "universe_profile",
         "symbols",
         "items",
         "strict_adj",
@@ -208,6 +218,10 @@ def load_with_receipt(
         "dataset": dataset,
         "request": request,
         "dependencies": identities,
+        # The rule that chose each canonical row at read time. PIT datasets
+        # choose when read, not when written, so the revision alone does not
+        # fix the rows: the same revisions under the same policies do.
+        "canonical_policies": {name: canonical_policy(name) for name in sorted(dependencies)},
         "replayable": not unpinned,
         "unpinned_datasets": unpinned,
         "coverage": {
@@ -253,7 +267,7 @@ def load_with_receipt(
                 pass  # Optional diagnostics cannot invalidate a successful read.
         try:
             payload["adjustment"] = factor_read_quality(
-                cfg, frame, factor_root=context.roots["adj_factors"], factors=factors
+                cfg, frame, factor_revision=context.revisions["adj_factors"], factors=factors
             )
         except Exception as exc:  # noqa: BLE001 — diagnostics never fail a read
             logger.warning("factor diagnostics unavailable for this read: %s", exc)

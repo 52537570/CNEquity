@@ -12,7 +12,7 @@ from cnequity.config import load_config
 from cnequity.config.bootstrap import path_for_toml
 from cnequity.orchestrator.engine import JobEngine
 from cnequity.orchestrator.manifest import Manifest
-from cnequity.orchestrator.worker_pool import fetch_daily_bars_parallel
+from cnequity.steps.bars.worker_pool import fetch_daily_bars_parallel
 from cnequity.storage import StagingWriter
 from cnequity.storage.layout import init_data_layout
 
@@ -99,7 +99,7 @@ def test_thread_pool_interrupt_cancels_queued_batches(worker_config, monkeypatch
                     future.cancel()
 
     monkeypatch.setattr(
-        "cnequity.orchestrator.worker_pool.ThreadPoolExecutor",
+        "cnequity.steps.bars.worker_pool.ThreadPoolExecutor",
         _InterruptPool,
     )
 
@@ -154,7 +154,7 @@ def test_thread_pool_interrupt_during_submission_cancels_submitted_batches(
                     future.cancel()
 
     monkeypatch.setattr(
-        "cnequity.orchestrator.worker_pool.ThreadPoolExecutor",
+        "cnequity.steps.bars.worker_pool.ThreadPoolExecutor",
         _SubmissionInterruptPool,
     )
 
@@ -209,9 +209,9 @@ def test_programmatic_config_stays_in_process_with_effective_tdx_settings(tmp_pa
             }
         )
 
-    monkeypatch.setattr("cnequity.orchestrator.worker_pool.fetch_daily_bars", _fetch)
+    monkeypatch.setattr("cnequity.steps.bars.worker_pool.fetch_daily_bars", _fetch)
     monkeypatch.setattr(
-        "cnequity.orchestrator.worker_pool.ProcessPoolExecutor",
+        "cnequity.steps.bars.worker_pool.ProcessPoolExecutor",
         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("process pool used")),
     )
 
@@ -287,7 +287,7 @@ def test_worker_pool_persists_adapter_request_retries(worker_config, monkeypatch
             }
         )
 
-    monkeypatch.setattr("cnequity.orchestrator.worker_pool.fetch_daily_bars", _fetch)
+    monkeypatch.setattr("cnequity.steps.bars.worker_pool.fetch_daily_bars", _fetch)
     fetch_daily_bars_parallel(
         worker_config,
         ["600519.SH"],
@@ -355,10 +355,11 @@ def test_non_worker_retry_lineage_records_one_orchestrator_requeue(tmp_path, mon
     cfg = Config(data_root=tmp_path / "data")
     engine = JobEngine(cfg)
     run_id = engine.manifest.start_run("daily:core")
-    entry = SimpleNamespace(
-        group="core",
-        requires_workers=False,
+    from cnequity.orchestrator.registry import StepEntry
+
+    entry = StepEntry(
         fn=lambda *_args, **_kwargs: {"rows_read": 1, "rows_written": 1},
+        group="core",
     )
     monkeypatch.setattr("cnequity.orchestrator.engine.get_step", lambda _name: entry)
 
@@ -422,6 +423,7 @@ def test_dataset_results_schema_migrates_and_round_trips(tmp_path):
             )
             """
         )
+        conn.execute("PRAGMA user_version = 0")
 
     migrated = Manifest(db)
     run_id = migrated.start_run("daily")
@@ -478,6 +480,7 @@ def test_batch_request_retry_column_migrates_old_manifest(tmp_path):
             """
         )
         conn.execute("DROP TABLE ingestion_batches_new")
+        conn.execute("PRAGMA user_version = 0")
 
     migrated = Manifest(db)
     with migrated._connect() as conn:
@@ -517,7 +520,8 @@ def test_dataset_result_aggregate_distinguishes_degraded_from_core_failure(tmp_p
 
 
 def test_adj_failure_keeps_committed_daily_bars_revision(worker_config, monkeypatch):
-    from cnequity.adapters.tdx_protocol.client import _mock_bars, normalize_with_source
+    from cnequity.domain.schemas import normalize_with_source
+    from cnequity.sources.tdx_protocol.client import _mock_bars
     from cnequity.storage.revisions import RevisionStore
 
     init_data_layout(worker_config)
@@ -655,7 +659,7 @@ def test_partial_tdx_symbol_batch_keeps_valid_rows_but_stays_failed(worker_confi
             data_version="v2",
         )
 
-    monkeypatch.setattr("cnequity.orchestrator.worker_pool.fetch_daily_bars", _partial_fetch)
+    monkeypatch.setattr("cnequity.steps.bars.worker_pool.fetch_daily_bars", _partial_fetch)
     result = fetch_daily_bars_parallel(
         worker_config,
         ["600519.SH", "000001.SZ"],
@@ -704,7 +708,7 @@ def test_wrong_date_tdx_batch_is_not_staged_as_success(worker_config, monkeypatc
             data_version="v2",
         )
 
-    monkeypatch.setattr("cnequity.orchestrator.worker_pool.fetch_daily_bars", _wrong_date_fetch)
+    monkeypatch.setattr("cnequity.steps.bars.worker_pool.fetch_daily_bars", _wrong_date_fetch)
     result = fetch_daily_bars_parallel(
         worker_config,
         ["600519.SH", "000001.SZ"],
@@ -721,8 +725,19 @@ def test_wrong_date_tdx_batch_is_not_staged_as_success(worker_config, monkeypatc
     assert not list(worker_config.staging_root.glob("daily_bars/**/*.parquet"))
 
 
+def _published_symbols(config) -> set[str]:
+    """The symbols daily_bars publishes; a new lake keeps them in its catalog."""
+    from cnequity.query import catalog_read
+    from cnequity.storage.repairs.publish import scan_published
+
+    scan = scan_published(config, "daily_bars")
+    symbols = set() if scan is None else set(scan.select("symbol").collect()["symbol"])
+    catalog_read.close_all()
+    return symbols
+
+
 def test_retry_reruns_failed_symbol_batch_only(worker_config, monkeypatch):
-    from cnequity.adapters.tdx_protocol import client as tdx
+    from cnequity.sources.tdx_protocol import client as tdx
 
     calls: list[list[str]] = []
 
@@ -736,7 +751,7 @@ def test_retry_reruns_failed_symbol_batch_only(worker_config, monkeypatch):
             raise tdx.TdxSourceError("simulated failure")
         return tdx._mock_bars(symbols, start, end)
 
-    monkeypatch.setattr("cnequity.orchestrator.worker_pool.fetch_daily_bars", _fetch)
+    monkeypatch.setattr("cnequity.steps.bars.worker_pool.fetch_daily_bars", _fetch)
     monkeypatch.setattr(
         "cnequity.steps.bars.bar_scope.load_symbols", lambda _cfg: ["600519.SH", "000001.SZ"]
     )
@@ -756,6 +771,8 @@ def test_retry_reruns_failed_symbol_batch_only(worker_config, monkeypatch):
     engine = JobEngine(worker_config)
     result = engine.run_job("daily", date(2024, 6, 28), steps=["daily_bars"])
     assert result["status"] == "degraded"
+    # One of two securities lacks the day: over any fraction the tolerance allows.
+    assert result["causes"][0]["reason"] == "gap_over_tolerance"
     assert list(worker_config.staging_root.glob("daily_bars/**/*.parquet"))
     assert not list(worker_config.curated_root.glob("daily_bars/**/*.parquet"))
 
@@ -768,18 +785,15 @@ def test_retry_reruns_failed_symbol_batch_only(worker_config, monkeypatch):
     assert retry["retried"] >= 1
     assert retry["status"] == "success"
     assert calls[-1] == ["600519.SH"]
-    curated = (
-        worker_config.curated_root / "daily_bars" / "trade_date=2024-06" / "part-merged.parquet"
-    )
-    assert curated.exists()
+    assert _published_symbols(worker_config)
     steps_run = {r.get("step") for r in retry["results"]}
     assert "compact" in steps_run
     assert not steps_run & {"derive_adj_factors", "derive_industry_index", "audit"}
 
 
 def test_partial_batch_retry_scope_is_reduced_to_missing_symbols(worker_config, monkeypatch):
-    from cnequity.adapters.tdx_protocol import client as tdx
     from cnequity.derive.adj_factors import AdjFactorsResult
+    from cnequity.sources.tdx_protocol import client as tdx
 
     worker_config.batch_size = 2
     worker_config.failover_enabled = False
@@ -797,7 +811,7 @@ def test_partial_batch_retry_scope_is_reduced_to_missing_symbols(worker_config, 
             return tdx._mock_bars([symbols[1]], start, end)
         return tdx._mock_bars(symbols, start, end)
 
-    monkeypatch.setattr("cnequity.orchestrator.worker_pool.fetch_daily_bars", _fetch)
+    monkeypatch.setattr("cnequity.steps.bars.worker_pool.fetch_daily_bars", _fetch)
     monkeypatch.setattr(
         "cnequity.steps.bars.bar_scope.load_symbols", lambda _cfg: ["600519.SH", "000001.SZ"]
     )
@@ -831,16 +845,13 @@ def test_partial_batch_retry_scope_is_reduced_to_missing_symbols(worker_config, 
     )
     assert retry["status"] == "success"
     assert calls == [["600519.SH", "000001.SZ"], ["600519.SH"]]
-    import polars as pl
-
-    curated = worker_config.curated_root / "daily_bars" / "trade_date=2024-06"
-    rows = pl.concat([pl.read_parquet(path) for path in curated.glob("*.parquet")])
-    assert set(rows["symbol"].to_list()) == {"600519.SH", "000001.SZ"}
+    assert _published_symbols(worker_config) == {"600519.SH", "000001.SZ"}
 
 
 def test_retry_requeues_stale_running_batch(worker_config, monkeypatch):
-    from cnequity.adapters.tdx_protocol import client as tdx
     from cnequity.derive.adj_factors import AdjFactorsResult
+    from cnequity.domain.schemas import normalize_with_source
+    from cnequity.sources.tdx_protocol import client as tdx
 
     calls: list[list[str]] = []
     worker_config.batch_stale_seconds = 60
@@ -849,7 +860,7 @@ def test_retry_requeues_stale_running_batch(worker_config, monkeypatch):
         calls.append(list(symbols))
         return tdx._mock_bars(symbols, start, end)
 
-    monkeypatch.setattr("cnequity.orchestrator.worker_pool.fetch_daily_bars", _fetch)
+    monkeypatch.setattr("cnequity.steps.bars.worker_pool.fetch_daily_bars", _fetch)
     monkeypatch.setattr(
         "cnequity.derive.adj_factors.compute_adj_factors",
         lambda *args, **kwargs: AdjFactorsResult(0, 0, [], []),
@@ -865,7 +876,7 @@ def test_retry_requeues_stale_running_batch(worker_config, monkeypatch):
         "daily_bars",
         run_id,
         "batch-0",
-        tdx.normalize_with_source(
+        normalize_with_source(
             tdx._mock_bars(["000001.SZ"], date(2024, 6, 28), date(2024, 6, 28)),
             "tdx_protocol",
         ),
@@ -892,15 +903,13 @@ def test_retry_requeues_stale_running_batch(worker_config, monkeypatch):
     assert retry["stale_marked_failed"] == 2
     assert retry["batch_timeout"] == {"running_to_stale": 1, "stale_to_failed": 1}
     assert retry["retried"] == 1
-    assert retry["status"] == "degraded"
+    assert retry["status"] == "success"
+    assert retry["run_state"] == "ok"
     assert retry["execution_status"] == "completed"
     skipped = next(r for r in retry["results"] if r["step"] == "derive_industry_index")
     assert skipped["reason_code"] == "input_unavailable"
     assert calls == [["600519.SH"]]
-    curated = (
-        worker_config.curated_root / "daily_bars" / "trade_date=2024-06" / "part-merged.parquet"
-    )
-    assert curated.exists()
+    assert _published_symbols(worker_config)
 
 
 def test_the_plan_is_written_down_before_any_worker_starts(worker_config, monkeypatch):
@@ -943,7 +952,7 @@ def test_the_plan_is_written_down_before_any_worker_starts(worker_config, monkey
                     future.cancel()
 
     monkeypatch.setattr(
-        "cnequity.orchestrator.worker_pool.ThreadPoolExecutor",
+        "cnequity.steps.bars.worker_pool.ThreadPoolExecutor",
         _InterruptPool,
     )
 

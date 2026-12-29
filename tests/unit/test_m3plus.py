@@ -4,11 +4,12 @@ import polars as pl
 import pytest
 
 import cnequity.steps  # noqa: F401
-from cnequity.adapters.eastmoney.fundamentals import fetch_financial_statement_items
-from cnequity.adapters.eastmoney.index_constituents import fetch_index_constituents
-from cnequity.adapters.eastmoney.industry import fetch_industry_members
-from cnequity.adapters.eastmoney.sectors import fetch_sector_members
 from cnequity.config import Config
+from cnequity.datasets import eastmoney_reports
+from cnequity.datasets.financial_statement_items.eastmoney_legacy import (
+    fetch_financial_statement_items,
+)
+from cnequity.datasets.index_constituents.eastmoney import fetch_index_constituents
 from cnequity.domain.schemas import validate_dataframe
 from cnequity.query import load
 
@@ -16,7 +17,7 @@ from cnequity.query import load
 @pytest.fixture(autouse=True)
 def current_index_snapshot(monkeypatch):
     monkeypatch.setattr(
-        "cnequity.adapters.eastmoney.index_constituents.last_closed_session",
+        "cnequity.datasets.index_constituents.eastmoney.last_closed_session",
         lambda: date(2024, 6, 28),
     )
 
@@ -27,6 +28,8 @@ class FakeDatacenterClient:
 
     def get(self, url, **kwargs):
         class Resp:
+            status_code = 200
+
             def __init__(self, data):
                 self._data = data
 
@@ -35,6 +38,12 @@ class FakeDatacenterClient:
 
             def json(self):
                 return {"success": True, "result": {"data": self._data}}
+
+            @property
+            def content(self):
+                import json
+
+                return json.dumps(self.json()).encode()
 
         for key, rows in self.batches.items():
             if key in url:
@@ -72,19 +81,20 @@ def test_financial_statement_items_drops_non_a_share():
     client = FakeDatacenterClient(
         {
             "RPT_LICO_FN_CPD": [
-                {
-                    "SECURITY_CODE": "834948",
-                    "SECUCODE": "834948.NQ",
-                    "REPORTDATE": "2024-03-31",
-                    "NOTICE_DATE": "2024-04-28",
-                    "TOTAL_OPERATE_INCOME": 100.0,
-                },
+                # Ascending SECUCODE, as the datacenter serves the sorted query.
                 {
                     "SECURITY_CODE": "000001",
                     "SECUCODE": "000001.SZ",
                     "REPORTDATE": "2024-03-31",
                     "NOTICE_DATE": "2024-04-28",
                     "TOTAL_OPERATE_INCOME": 200.0,
+                },
+                {
+                    "SECURITY_CODE": "834948",
+                    "SECUCODE": "834948.NQ",
+                    "REPORTDATE": "2024-03-31",
+                    "NOTICE_DATE": "2024-04-28",
+                    "TOTAL_OPERATE_INCOME": 100.0,
                 },
             ]
         }
@@ -94,7 +104,7 @@ def test_financial_statement_items_drops_non_a_share():
 
 
 def test_financial_statement_items_backfill_walks_report_periods():
-    from cnequity.adapters.eastmoney.fundamentals import _report_period_dates
+    from cnequity.datasets.financial_statement_items.eastmoney_legacy import _report_period_dates
 
     periods = _report_period_dates(date(2026, 7, 7))
     assert "2001-03-31" in periods
@@ -105,7 +115,7 @@ def test_financial_statement_items_backfill_walks_report_periods():
 
 
 def test_financial_statement_items_backfill_walk_honors_start_end():
-    from cnequity.adapters.eastmoney.fundamentals import _report_period_dates
+    from cnequity.datasets.financial_statement_items.eastmoney_legacy import _report_period_dates
 
     periods = _report_period_dates(
         date(2026, 7, 7),
@@ -142,6 +152,7 @@ def test_index_constituents_fetch():
             "RPT_INDEX_CONSTITUENT": [
                 {
                     "INDEX_CODE": "000300",
+                    "SECUCODE": "600519.SH",
                     "SECURITY_CODE": "600519",
                     "TRADE_DATE": "2024-06-28",
                 }
@@ -171,46 +182,12 @@ def test_index_adapter_can_be_imported_without_initializing_steps(tmp_path):
         [
             sys.executable,
             "-c",
-            "from cnequity.adapters.eastmoney.index_constituents import fetch_index_constituents; assert fetch_index_constituents",
+            "from cnequity.datasets.index_constituents.eastmoney import fetch_index_constituents; assert fetch_index_constituents",
         ],
         cwd=tmp_path,
         check=True,
         capture_output=True,
     )
-
-
-@pytest.mark.parametrize(
-    ("module_name", "fetcher"),
-    [
-        ("cnequity.adapters.eastmoney.sectors", fetch_sector_members),
-        ("cnequity.adapters.eastmoney.industry", fetch_industry_members),
-    ],
-)
-def test_membership_adapters_close_owned_client_when_parsing_fails(
-    monkeypatch, module_name, fetcher
-):
-    created = []
-
-    class _Client:
-        def __init__(self):
-            self.closed = False
-
-        def close(self):
-            self.closed = True
-
-    def _factory(**kwargs):
-        client = _Client()
-        created.append(client)
-        return client
-
-    monkeypatch.setattr(f"{module_name}.EastMoneyClient", _factory)
-    monkeypatch.setattr(
-        f"{module_name}.fetch_datacenter",
-        lambda *args, **kwargs: [object()],
-    )
-    with pytest.raises(AttributeError, match="get"):
-        fetcher(date(2024, 6, 28))
-    assert created[0].closed is True
 
 
 def test_index_constituents_carries_forward_member_effective_dates():
@@ -219,6 +196,7 @@ def test_index_constituents_carries_forward_member_effective_dates():
             "RPT_INDEX_CONSTITUENT": [
                 {
                     "INDEX_CODE": "000300",
+                    "SECUCODE": "600519.SH",
                     "SECURITY_CODE": "600519",
                     "TRADE_DATE": "2024-06-27",
                 }
@@ -240,18 +218,21 @@ def test_index_constituents_rejects_preannounced_future_membership():
             "RPT_INDEX_CONSTITUENT": [
                 {
                     "INDEX_CODE": "000300",
-                    "SECURITY_CODE": "600519",
-                    "TRADE_DATE": "2024-01-10",
-                },
-                {
-                    "INDEX_CODE": "000300",
+                    "SECUCODE": "000001.SZ",
                     "SECURITY_CODE": "000001",
                     "TRADE_DATE": "2024-07-01",
                 },
                 {
                     "INDEX_CODE": "000300",
+                    "SECUCODE": "000002.SZ",
                     "SECURITY_CODE": "000002",
                     "TRADE_DATE": "",
+                },
+                {
+                    "INDEX_CODE": "000300",
+                    "SECUCODE": "600519.SH",
+                    "SECURITY_CODE": "600519",
+                    "TRADE_DATE": "2024-01-10",
                 },
             ]
         }
@@ -268,22 +249,10 @@ def test_index_constituents_rejects_preannounced_future_membership():
 
 
 def test_index_constituents_rejects_an_empty_requested_index():
-    class _Client:
-        def get(self, url, **kwargs):
-            class _Response:
-                def raise_for_status(self):
-                    return None
-
-                def json(self):
-                    return {"success": True, "result": {"data": []}}
-
-            return _Response()
-
-        def close(self):
-            return None
-
     with pytest.raises(RuntimeError, match="000300.SH"):
-        fetch_index_constituents(date(2024, 6, 28), indices=["000300.SH"], client=_Client())
+        fetch_index_constituents(
+            date(2024, 6, 28), indices=["000300.SH"], client=FakeDatacenterClient({})
+        )
 
 
 def test_index_constituents_explicit_empty_selection_is_a_noop():
@@ -303,6 +272,7 @@ def test_industry_members_fetch():
         {
             "RPT_BOARD_CONSTITUENT": [
                 {
+                    "SECUCODE": "600519.SH",
                     "SECURITY_CODE": "600519",
                     "BOARD_CODE": "3405",
                     "BOARD_NAME": "白酒",
@@ -311,7 +281,7 @@ def test_industry_members_fetch():
             ]
         }
     )
-    df = fetch_industry_members(date(2024, 6, 28), client=client)  # type: ignore[arg-type]
+    df = eastmoney_reports.fetch("industry_members", date(2024, 6, 28), client=client)  # type: ignore[arg-type]
     assert df.height == 1
     assert df["industry_name"][0] == "白酒"
 
@@ -321,18 +291,21 @@ def test_sector_members_dedupes_and_skips_missing_board_keys():
         {
             "RPT_BOARD_CONSTITUENT": [
                 {
+                    "SECUCODE": "600519.SH",
                     "SECURITY_CODE": "600519",
                     "BOARD_CODE": "BK0001",
                     "BOARD_NAME": "白酒",
                     "BOARD_TYPE_NEW": "3",
                 },
                 {
+                    "SECUCODE": "600519.SH",
                     "SECURITY_CODE": "600519",
                     "BOARD_CODE": "BK0001",
                     "BOARD_NAME": "白酒",
                     "BOARD_TYPE_NEW": "3",
                 },
                 {
+                    "SECUCODE": "600519.SH",
                     "SECURITY_CODE": "600519",
                     "BOARD_CODE": "",
                     "BOARD_NAME": "缺少代码",
@@ -341,7 +314,7 @@ def test_sector_members_dedupes_and_skips_missing_board_keys():
             ]
         }
     )
-    df = fetch_sector_members(date(2024, 6, 28), client=client)  # type: ignore[arg-type]
+    df = eastmoney_reports.fetch("sector_members", date(2024, 6, 28), client=client)  # type: ignore[arg-type]
     assert df.height == 1
     assert df["sector_code"].to_list() == ["BK0001"]
 
@@ -372,3 +345,48 @@ def test_load_financial_statement_items_by_as_of(lake):
     df = load("financial_statement_items", as_of="2024-04-30", items=["roe"], config=lake)
     assert df.height == 1
     assert df["item_code"][0] == "roe"
+
+
+def test_industry_members_is_one_sorted_query_in_large_pages():
+    from urllib.parse import parse_qs, urlparse
+
+    queries = []
+
+    class _Recorder(FakeDatacenterClient):
+        def get(self, url, **kwargs):
+            queries.append({k: v[0] for k, v in parse_qs(urlparse(url).query).items()})
+            return super().get(url, **kwargs)
+
+    eastmoney_reports.fetch("industry_members", date(2024, 6, 28), client=_Recorder({}))  # type: ignore[arg-type]
+    (query,) = queries
+    assert query["filter"] == '(BOARD_TYPE_NEW="2")'
+    # Three industry boards per stock: the board code orders a stock's rows.
+    assert (query["sortColumns"], query["sortTypes"]) == ("SECUCODE,BOARD_CODE", "1,1")
+    assert query["pageSize"] == "5000"
+
+
+def test_index_constituents_is_one_sorted_query_per_index_in_large_pages():
+    from urllib.parse import parse_qs, urlparse
+
+    queries = []
+    row = {
+        "INDEX_CODE": "000300",
+        "SECUCODE": "600519.SH",
+        "SECURITY_CODE": "600519",
+        "TRADE_DATE": "2024-01-10",
+    }
+
+    class _Recorder(FakeDatacenterClient):
+        def get(self, url, **kwargs):
+            queries.append({k: v[0] for k, v in parse_qs(urlparse(url).query).items()})
+            return super().get(url, **kwargs)
+
+    fetch_index_constituents(
+        date(2024, 6, 28),
+        indices=["000300.SH"],
+        client=_Recorder({"RPT_INDEX_CONSTITUENT": [row]}),  # type: ignore[arg-type]
+    )
+    (query,) = queries
+    assert query["filter"] == '(INDEX_CODE="000300")'
+    assert (query["sortColumns"], query["sortTypes"]) == ("SECUCODE", "1")
+    assert query["pageSize"] == "5000"

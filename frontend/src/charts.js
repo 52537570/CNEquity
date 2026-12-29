@@ -11,6 +11,7 @@ import {
 } from "echarts/components";
 import { CanvasRenderer } from "echarts/renderers";
 import { ds, dsWithCode, getLang, statusText, tr } from "./i18n.js";
+import { big } from "./realtime-model.js";
 
 echarts.use([
   BarChart,
@@ -41,6 +42,8 @@ function tokens() {
     outside: css("--cell-outside"),
     series: [1, 2, 3, 4, 5].map((i) => css(`--series-${i}`)),
     other: css("--series-other"),
+    up: css("--error"),
+    down: css("--fresh"),
   };
 }
 
@@ -96,7 +99,7 @@ const CELL_CODE = { " ": 0, "#": 1, ".": 2, "-": 4 };
  * which. Whether a hole is a fault or the dataset's shape is a question about
  * fetch semantics and cadence, and that lives in the registry, not here.
  */
-export function heatmap(el, data) {
+export function heatmap(el, data, onPick) {
   const t = tokens();
   const days = data.days;
   const rows = data.rows;
@@ -123,7 +126,7 @@ export function heatmap(el, data) {
   const windowStart = Math.max(0, 100 - (90 / Math.max(days.length, 1)) * 100);
 
   el.style.height = `${Math.max(220, rows.length * 20 + 96)}px`;
-  return mount(el, () => ({
+  const chart = mount(el, () => ({
     animation: false,
     grid: { left: compact() ? 118 : getLang() === "en" ? 210 : 168, right: compact() ? 8 : 20, top: 10, bottom: 62, containLabel: false },
     tooltip: {
@@ -193,6 +196,14 @@ export function heatmap(el, data) {
       },
     ],
   }));
+  if (onPick) {
+    chart.off("click");
+    chart.on("click", (point) => {
+      const row = rows[point.value?.[1]];
+      if (row?.dataset) onPick(row.dataset);
+    });
+  }
+  return chart;
 }
 
 // --- provenance over time ----------------------------------------------------
@@ -506,8 +517,16 @@ export function severityTimeline(el, runs) {
     return null;
   }
   // Oldest first: a timeline that reads right-to-left is a timeline nobody reads.
-  const ordered = [...runs].reverse();
-  const labels = ordered.map((r) => r.trade_date || r.run_id.slice(0, 8));
+  // Several audits can share a trade date; one bar per day keeps the labels readable.
+  const byDay = new Map();
+  for (const run of [...runs].reverse()) {
+    const day = run.trade_date || run.run_id.slice(0, 8);
+    const row = byDay.get(day) || { trade_date: day, by_severity: { error: 0, warning: 0, info: 0 } };
+    for (const name of ["error", "warning", "info"]) row.by_severity[name] += run.by_severity?.[name] || 0;
+    byDay.set(day, row);
+  }
+  const ordered = [...byDay.values()].sort((a, b) => String(a.trade_date).localeCompare(String(b.trade_date)));
+  const labels = ordered.map((r) => r.trade_date);
 
   el.style.height = "220px";
   return mount(el, () => ({
@@ -532,5 +551,72 @@ export function severityTimeline(el, runs) {
       barMaxWidth: 44,
       data: ordered.map((r) => r.by_severity[name] || 0),
     })),
+  }));
+}
+
+// --- realtime minute line ----------------------------------------------------
+
+/** One session's minute line: price and running average over the 240 bars, volume below. */
+export function intradayLine(el, rows, { prevClose } = {}) {
+  const t = tokens();
+  if (!rows.length) {
+    el.innerHTML = `<p class="muted">${tr("没有分时数据", "No minute line")}</p>`;
+    return null;
+  }
+  const minutes = rows.map((r) => String(r.minute).slice(11, 16));
+  const last = rows[rows.length - 1]?.price;
+  const priceColor = prevClose == null || last == null ? t.series[0] : last >= prevClose ? t.up : t.down;
+  el.style.height = compact() ? "220px" : "280px";
+  return mount(el, () => ({
+    animation: false,
+    tooltip: {
+      trigger: "axis",
+      backgroundColor: t.surface,
+      borderColor: t.line,
+      borderWidth: 0.5,
+      textStyle: { color: t.ink, fontSize: 12 },
+    },
+    legend: { data: [tr("价格", "Price"), tr("均价", "Average")], top: 0, textStyle: { color: t.muted, fontSize: 12 } },
+    grid: [
+      { left: compact() ? 48 : 62, right: 16, top: 28, height: "55%" },
+      { left: compact() ? 48 : 62, right: 16, top: "75%", bottom: 24 },
+    ],
+    xAxis: [0, 1].map((i) => ({
+      type: "category",
+      gridIndex: i,
+      data: minutes,
+      axisLine: { lineStyle: { color: t.line } },
+      axisTick: { show: false },
+      axisLabel: { show: i === 1, color: t.muted, fontSize: 12, hideOverlap: true },
+    })),
+    yAxis: [0, 1].map((i) => ({
+      type: "value",
+      gridIndex: i,
+      scale: true,
+      splitNumber: i === 1 ? 2 : 5,
+      splitLine: { lineStyle: { color: t.line } },
+      axisLabel: { color: t.muted, fontSize: 12, formatter: i === 1 ? big : undefined },
+    })),
+    series: [
+      {
+        name: tr("价格", "Price"),
+        type: "line",
+        showSymbol: false,
+        color: priceColor,
+        data: rows.map((r) => r.price),
+        markLine:
+          prevClose == null
+            ? undefined
+            : {
+                silent: true,
+                symbol: "none",
+                label: { formatter: tr("昨收", "Prev"), color: t.muted, fontSize: 12 },
+                lineStyle: { color: t.muted, type: "dashed", width: 1 },
+                data: [{ yAxis: prevClose }],
+              },
+      },
+      { name: tr("均价", "Average"), type: "line", showSymbol: false, color: t.series[1], data: rows.map((r) => r.avg_price) },
+      { name: tr("成交量", "Volume"), type: "bar", xAxisIndex: 1, yAxisIndex: 1, color: t.other, data: rows.map((r) => r.volume) },
+    ],
   }));
 }

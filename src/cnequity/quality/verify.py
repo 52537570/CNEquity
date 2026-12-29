@@ -44,17 +44,17 @@ from cnequity.domain.datasets import (
     is_dataset_enabled,
     staleness_counts_trading_sessions,
 )
-from cnequity.quality.freshness import is_stale
+from cnequity.quality.freshness import freshness_mark, is_stale
 from cnequity.query.parquet_scan import (
-    dataset_has_parquet,
-    list_partitions,
-    partition_dir,
-    scan_parquet_root,
-    uses_hive_partitions,
+    dataset_loose_files,
+    dataset_partition_files,
+    dataset_partitions,
+    has_dataset,
+    scan_dataset,
 )
-from cnequity.storage.locator import logical_root
-from cnequity.storage.observation import freshness_mark
 from cnequity.storage.published import catalog_published, published
+from cnequity.storage.read_cache import MISS, ReadCache
+from equitylake_core.catalog import CATALOG_FILE
 
 logger = logging.getLogger(__name__)
 
@@ -121,7 +121,7 @@ def _backfillable(spec: DatasetSpec) -> bool:
     # caller of verify_lake receives the same honest repairability flag.
     if history_mode_for(spec) == "snapshot_only":
         return False
-    return spec.fetch_semantics == "by_date" or spec.backfill_source is not None
+    return spec.fetch_semantics == "by_date" or spec.sources.backfill_source is not None
 
 
 def _effective_anchor(spec: DatasetSpec, anchor: date) -> date:
@@ -137,17 +137,14 @@ def _effective_anchor(spec: DatasetSpec, anchor: date) -> date:
     return anchor
 
 
-def _dataset_root(config: Config, spec: DatasetSpec):
-    return logical_root(config, spec)
-
-
-def _nonempty_day_partition_dates(root, partition_col: str) -> list[date]:
+def _nonempty_day_partition_dates(config: Config, spec: DatasetSpec) -> list[date]:
     """Return day partitions whose Parquet footer contains at least one row."""
     covered: list[date] = []
-    for partition in list_partitions(root, partition_col):
+    partition_col = spec.partition_col
+    for partition in dataset_partitions(config, spec.name, partition_col):
         if partition.start != partition.end:
             continue
-        files = sorted(partition_dir(root, partition_col, partition.value).rglob("*.parquet"))
+        files = dataset_partition_files(config, spec.name, partition_col, partition.value)
         has_rows = False
         for path in files:
             try:
@@ -156,9 +153,9 @@ def _nonempty_day_partition_dates(root, partition_col: str) -> list[date]:
                     break
             except (OSError, pa.ArrowException, ValueError) as exc:
                 logger.warning(
-                    "verify: skipping unreadable file %s under %s: %s",
+                    "verify: skipping unreadable file %s of %s: %s",
                     path,
-                    root,
+                    spec.name,
                     exc,
                 )
         if has_rows:
@@ -177,23 +174,21 @@ def _covered_days(config: Config, spec: DatasetSpec) -> list[date]:
     """
     if spec.partition_col is None or not _is_daily_by_date(spec):
         return []
-    root = _dataset_root(config, spec)
     if spec.name in {"market_breadth", "industry_index"}:
         return _complete_derived_days(config, spec)
-    if (
-        spec.name != "daily_bars"
-        and spec.partition_granularity == "day"
-        and catalog_published(config, spec.name) is None
-        and uses_hive_partitions(root, spec.partition_col)
-        and not list(root.glob("*.parquet"))
-    ):
-        return _nonempty_day_partition_dates(root, spec.partition_col)
-    if not dataset_has_parquet(root):
+    if spec.name != "daily_bars" and spec.partition_granularity == "day":
+        partitions = dataset_partitions(config, spec.name, spec.partition_col)
+        if partitions and not dataset_loose_files(config, spec.name):
+            if catalog_published(config, spec.name) is None:
+                return _nonempty_day_partition_dates(config, spec)
+            # Catalog partition labels are the distinct dates that hold rows.
+            return [partition.start for partition in partitions if partition.start == partition.end]
+    if not has_dataset(config, spec.name):
         return []
-    return _scanned_covered_days(config, spec, root)
+    return _scanned_covered_days(config, spec)
 
 
-def _scanned_covered_days(config: Config, spec: DatasetSpec, root) -> list[date]:
+def _scanned_covered_days(config: Config, spec: DatasetSpec) -> list[date]:
     """Dates present in a dense dataset, one partition at a time, cached.
 
     The key of every dense dataset includes its partition column, so a date's
@@ -236,10 +231,9 @@ def _scanned_covered_days(config: Config, spec: DatasetSpec, root) -> list[date]
 
 def _complete_derived_days(config: Config, spec: DatasetSpec) -> list[date]:
     """Return dates whose derived primary groups are structurally complete."""
-    root = _dataset_root(config, spec)
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, spec.name):
         return []
-    lf = scan_parquet_root(root, partition_col=spec.partition_col, hive=False)
+    lf = scan_dataset(config, spec.name, partition_col=spec.partition_col, hive=False)
     names = set(lf.collect_schema().names())
     if spec.name == "market_breadth":
         required = {"trade_date", "metric_id", "value"}
@@ -351,11 +345,10 @@ def verify_dataset(
 ) -> list[Gap]:
     """Coverage gaps for one dataset. Read-only."""
     gaps: list[Gap] = []
-    root = _dataset_root(config, spec)
     repairable = _backfillable(spec)
     anchor = _effective_anchor(spec, anchor)
 
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, spec.name):
         # An optional dataset with nothing in it is a configuration choice, not
         # a gap — minute bars are off by default and saying otherwise every run
         # is how a report gets ignored.
@@ -378,7 +371,7 @@ def verify_dataset(
             Gap(
                 dataset=spec.name,
                 kind="unreadable",
-                detail=f"curated data could not be read: {exc}",
+                detail=f"published data could not be read: {exc}",
                 repairable=False,
             )
         )
@@ -409,9 +402,14 @@ def verify_dataset(
         return gaps
 
     # --- interior holes -----------------------------------------------------
-    if _is_daily_by_date(spec) and first is not None and last is not None:
+    # Only from where the source still serves: a hole older than that is one
+    # no backfill can fill, so reporting it as repairable would be false
+    # (imported minute history sits there; see `cne import minute-bars`).
+    floor = spec.earliest_available(anchor)
+    hole_start = max(first, floor) if floor is not None and first is not None else first
+    if _is_daily_by_date(spec) and hole_start is not None and last is not None:
         present = set(days)
-        expected = _trading_days(config, first, last)
+        expected = _trading_days(config, hole_start, last)
         missing = [d for d in expected if d not in present]
         if missing:
             gaps.append(
@@ -434,7 +432,6 @@ def verify_dataset(
     # Only against what the *source* would serve. Reporting "you could have
     # 2001" for a dataset whose vendor keeps 95 sessions would be noise, and
     # `earliest_available` is exactly that limit.
-    floor = spec.earliest_available(anchor)
     if repairable and floor is not None and first is not None and first > floor:
         gaps.append(
             Gap(
@@ -459,9 +456,6 @@ def verify_lake(
     datasets: list[str] | None = None,
 ) -> list[Gap]:
     """Coverage gaps across the lake, ordered by dataset name. Read-only."""
-    from cnequity.storage.state import StateStore
-
-    state = StateStore(config.meta_root)
     names = datasets or sorted(DATASETS)
     out: list[Gap] = []
     for name in names:
@@ -472,6 +466,198 @@ def verify_lake(
         if not is_dataset_enabled(name, config):
             logger.info("verify: %s is disabled in config; skipping coverage checks", name)
             continue
-        watermark = state.get_date(name) if spec.watermark else None
+        watermark = covered_through(config, name) if spec.watermark else None
         out.extend(verify_dataset(config, spec, anchor=anchor, watermark=watermark))
     return out
+
+
+def max_published_date(config: Config, dataset: str, partition_col: str) -> date | None:
+    """Freshest date the published rows hold, for the watermark.
+
+    Reads the column rather than trusting the partition name: under month/year
+    granularity a ``trade_date=2026`` partition says nothing about how far into
+    the year the data goes, and taking the period start as the watermark would
+    rewind it by up to a year and re-fetch everything since.
+    """
+    from cnequity.query.catalog_read import column_bounds
+    from cnequity.query.parquet_scan import has_dataset, scan_dataset
+
+    if not has_dataset(config, dataset):
+        return None
+    found = column_bounds(config, dataset, partition_col)
+    if found is not None:
+        return found[1]
+    scan = scan_dataset(config, dataset)
+    if partition_col not in scan.collect_schema().names():
+        return None
+    return scan.select(pl.col(partition_col).max()).collect().item()
+
+
+def watermark_date(config: Config, dataset: str, partition_col: str) -> date | None:
+    """Freshest date that is safe to claim as covered.
+
+    For ``valuation_metrics`` a sparse tip (partial baostock refill at 20% of
+    bars) must not advance the watermark — walk back to the last dense day.
+    For session-dense datasets, also stop before the first interior trading-day
+    hole so the next incremental window retries the missing session instead of
+    starting after the raw maximum.
+    """
+    if dataset == "valuation_metrics":
+        from cnequity.quality.cross_checks import last_dense_valuation_date
+
+        dense = last_dense_valuation_date(config)
+        if dense is not None:
+            return dense
+        # Once daily bars exist, an undense valuation tip is not a safe
+        # watermark. Falling back to its raw maximum would let a partial
+        # snapshot make the next incremental run start after an unobserved
+        # valuation day. A bars-less first run has no independent universe to
+        # reconcile against, so it may still establish an initial watermark.
+
+        if has_dataset(config, "daily_bars"):
+            return None
+        # No dense day yet — fall through to raw max so a brand-new lake can
+        # still establish a watermark from its first complete EM snapshot.
+    from cnequity.domain.datasets import DATASETS
+
+    spec = DATASETS.get(dataset)
+    if spec is not None and spec.coverage_mode == "session_dense":
+        if dataset in ("index_bars", "daily_bars"):
+            # THS supplies legacy index history before the reliable TDX daily
+            # source begins. The old history contains source/calendar holes
+            # (for example 1991 Saturdays), which must remain audit findings
+            # but must not pin the live incremental watermark in 2000. Delisted
+            # recovery likewise lands lone 1990s stock histories (000508.SZ
+            # pinned daily_bars at 1993-09-16).
+            from cnequity.domain.datasets import BACKFILL_START
+
+            return last_contiguous_dense_date(config, spec, start=BACKFILL_START)
+        # A hole older than what the source serves cannot be fetched again, so
+        # it must not pin the watermark: imported minute history followed by a
+        # gap would otherwise send every run back over the whole horizon.
+        from cnequity.domain.market_time import shanghai_today
+
+        return last_contiguous_dense_date(
+            config, spec, start=spec.earliest_available(shanghai_today())
+        )
+    return max_published_date(config, dataset, partition_col)
+
+
+def last_published_day(config, dataset: str) -> date | None:
+    """The market day *dataset*'s latest revision was published on, from the catalog.
+
+    A live snapshot covers the day it was captured; this is that day without
+    ``meta/state``'s ``last_snapshot_date``.
+    """
+    from cnequity.quality.planned_coverage import MARKET_ZONE, last_written
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core.catalog_cache import reading
+
+    root = lake_root(config)
+    if not (root / CATALOG_FILE).exists():
+        return None
+    from equitylake_core import coverage as cov
+
+    with reading(root) as catalog:
+        cache_key = (str(root), catalog.snapshot(), dataset)
+        if cache_key in _PUBLISHED_DAY:
+            return _PUBLISHED_DAY[cache_key]
+        stored = _PUBLISHED_DAY_KEPT.get(root, dataset, cache_key)
+        if stored is not MISS:
+            _PUBLISHED_DAY[cache_key] = stored
+            return stored
+        # A capture that found nothing new publishes no revision but is
+        # recorded as a refresh in ``_attempts``.
+        moments = [last_written(catalog).get(dataset)]
+        moments += cov.attempted(catalog, dataset)["at"].to_list()
+    latest = max((moment for moment in moments if moment is not None), default=None)
+    value = latest.astimezone(MARKET_ZONE).date() if latest is not None else None
+    if len(_PUBLISHED_DAY) > 256:
+        _PUBLISHED_DAY.clear()
+    _PUBLISHED_DAY[cache_key] = value
+    _PUBLISHED_DAY_KEPT.put(root, dataset, cache_key, value)
+    return value
+
+
+_PUBLISHED_DAY: dict[tuple, date | None] = {}
+_PUBLISHED_DAY_KEPT = ReadCache("last_published_day")
+
+
+def covered_through(config, dataset: str) -> date | None:
+    """The freshest date that is safe to call covered for *dataset*.
+
+    The watermark, computed from the published rows; kept per process for a
+    dataset revision and calendar revision.
+    """
+    key = _covered_key(config, dataset)
+    if key is not None and key in _COVERED:
+        return _COVERED[key]
+    root = _covered_store(config) if key is not None else None
+    if root is not None:
+        stored = _COVERED_KEPT.get(root, dataset, key)
+        if stored is not MISS:
+            _COVERED[key] = stored
+            return stored
+    value = _covered_through(config, dataset)
+    if key is not None:
+        if len(_COVERED) >= 512:
+            _COVERED.pop(next(iter(_COVERED)))
+        _COVERED[key] = value
+        if root is not None:
+            _COVERED_KEPT.put(root, dataset, key, value)
+    return value
+
+
+_COVERED_KEPT = ReadCache("covered_through")
+
+
+def _covered_store(config):
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core.catalog import CATALOG_FILE
+
+    root = lake_root(config)
+    return root if (root / CATALOG_FILE).is_file() else None
+
+
+#: ``covered_through`` per (lake, dataset, its revision, the calendar's revision):
+#: the answer moves only when one of them is published again.
+_COVERED: dict[tuple, date | None] = {}
+
+
+def _covered_key(config, dataset: str) -> tuple | None:
+    from cnequity.storage.read_context import revision_store
+
+    try:
+        store = revision_store(config)
+        own = store.revision_id(dataset)
+        calendar = store.revision_id("trading_calendar")
+        bars = store.revision_id("daily_bars") if dataset == "valuation_metrics" else None
+    except (OSError, ValueError):
+        return None
+    if own is None or _is_snapshot(DATASETS.get(dataset)):
+        # A snapshot's capture also moves with a refresh that publishes nothing.
+        return None
+    return (str(config.data_root), dataset, own, calendar, bars)
+
+
+def _covered_through(config, dataset: str) -> date | None:
+    from cnequity.domain.datasets import PARTITION_COLS, WATERMARK_SKIP
+
+    spec = DATASETS.get(dataset)
+    if _is_snapshot(spec):
+        return last_published_day(config, dataset)
+    column = PARTITION_COLS.get(dataset)
+    if spec is not None and spec.layer == "derived":
+        # A derive step that keeps a watermark (``spec.watermark``) keeps it off
+        # the rows it publishes; the others never had one.
+        column = column or spec.partition_col or spec.query_date_col
+        return watermark_date(config, dataset, column) if column and spec.watermark else None
+    if column is None or dataset in WATERMARK_SKIP:
+        # Compaction never watermarked these (no partition column, or WATERMARK_SKIP):
+        # their window has always been the default one, not a date off the rows.
+        return None
+    return watermark_date(config, dataset, column)
+
+
+def _is_snapshot(spec) -> bool:
+    return spec is not None and not spec.watermark and spec.fetch_semantics == "snapshot"

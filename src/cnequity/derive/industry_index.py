@@ -35,10 +35,11 @@ from typing import TYPE_CHECKING
 
 import polars as pl
 
-from cnequity.domain.canonical import dedupe_by_primary_key, dedupe_lazy_by_primary_key
+from cnequity.domain.canonical import dedupe_by_primary_key
 from cnequity.domain.datasets import DATASETS
 from cnequity.domain.market_time import shanghai_today
-from cnequity.domain.partitions import partition_value_expr
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
+from equitylake_core.partitions import partition_value_expr
 
 if TYPE_CHECKING:
     from cnequity.config import Config
@@ -66,10 +67,8 @@ def _prior_trading_day(config: Config, day: date) -> date | None:
 def _membership(config: Config) -> pl.DataFrame:
     """申万 snapshots only — `industry_members` also carries EastMoney board rows
     under 3/4-digit codes, which are a different taxonomy entirely."""
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
-    root = config.curated_root / "industry_members"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "industry_members"):
         return pl.DataFrame(
             schema={
                 "symbol": pl.Utf8,
@@ -78,9 +77,12 @@ def _membership(config: Config) -> pl.DataFrame:
             }
         )
     df = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(root, partition_col="as_of_date", hive=False),
+        scan_dataset(
+            config,
             "industry_members",
+            partition_col="as_of_date",
+            hive=False,
+            canonical="industry_members",
         )
         .filter(pl.col("source") == "sw")
         .select("symbol", "industry_code", "as_of_date")
@@ -89,23 +91,29 @@ def _membership(config: Config) -> pl.DataFrame:
     return df.with_columns(pl.col("industry_code").cast(pl.Utf8))
 
 
-def _priced_universe(config: Config) -> set[str]:
-    """Symbols with an adjustment factor *somewhere* — see `_hfq_returns`.
+def _priced_universe(
+    config: Config, *, start: date | None = None, end: date | None = None
+) -> set[str]:
+    """Symbols with an adjustment factor in [*start*, *end*] — see `_hfq_returns`.
 
-    Coarse on purpose: this only removes names that have no hfq series at all.
-    It cannot speak for individual sessions, which is why the row-level gap is
-    handled after the load rather than here.
+    Scoping to the requested window avoids scanning decades of historical
+    factors on a daily derive while keeping the exact same priced subset.
     """
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
-    root = config.derived_root / "adj_factors"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "adj_factors"):
         return set()
     return set(
-        scan_parquet_root(root, partition_col="trade_date", hive=False)
+        scan_dataset(
+            config,
+            "adj_factors",
+            partition_col="trade_date",
+            start=start,
+            end=end,
+            hive=False,
+        )
         .select("symbol")
         .unique()
-        .collect()["symbol"]
+        .collect(engine="streaming")["symbol"]
         .to_list()
     )
 
@@ -250,16 +258,16 @@ def compute_industry_index(
         logger.warning("industry_index: no 申万 membership rows")
         return pl.DataFrame()
 
-    priced = _priced_universe(config)
+    # pct_change needs the prior close: load one trading day before *start*, then
+    # drop lookback-only rows so the emitted range stays [start, end].
+    load_start = _prior_trading_day(config, start) or start
+    priced = _priced_universe(config, start=load_start, end=end)
     symbols = sorted(set(members["symbol"].to_list()) & priced)
     logger.info(
         "industry_index: %d 申万 members, %d with an adjustment factor",
         members["symbol"].n_unique(),
         len(symbols),
     )
-    # pct_change needs the prior close: load one trading day before *start*, then
-    # drop lookback-only rows so the emitted range stays [start, end].
-    load_start = _prior_trading_day(config, start) or start
     rets = _hfq_returns(config, load_start, end, symbols)
     if rets.is_empty():
         logger.warning("industry_index: no priced bars in [%s, %s]", start, end)
@@ -305,12 +313,12 @@ def compute_industry_index(
         agg = (
             known.join(priced_agg, on=["trade_date", "industry_code"], how="left")
             .with_columns(
-                pl.col("n_members").cast(pl.UInt32),
-                pl.col("n_priced").fill_null(0).cast(pl.UInt32),
+                pl.col("n_members").cast(pl.Int64),
+                pl.col("n_priced").fill_null(0).cast(pl.Int64),
                 pl.col("amount").fill_null(0.0),
             )
             .with_columns(
-                (pl.col("n_members") - pl.col("n_priced")).cast(pl.UInt32).alias("n_excluded"),
+                (pl.col("n_members") - pl.col("n_priced")).alias("n_excluded"),
                 pl.lit(level).alias("level"),
             )
         )
@@ -345,6 +353,7 @@ def derive_industry_index(
     start: date | None = None,
     end: date | None = None,
     full: bool = False,
+    output,
 ) -> dict:
     """Compute and write ``industry_index``, partitioned by year.
 
@@ -353,30 +362,12 @@ def derive_industry_index(
     written days do not change — ``full`` is for a weighting or definition
     change, not for routine catch-up.
     """
-    from cnequity.file_lock import lake_mutation_lock
-
-    # This derive merges existing yearly partitions and must share compact's
-    # mutation lock with other curated/derived writers.
-    with lake_mutation_lock(config.meta_root, blocking=True):
-        return _derive_industry_index_locked(config, start=start, end=end, full=full)
-
-
-def _derive_industry_index_locked(
-    config: Config,
-    *,
-    start: date | None = None,
-    end: date | None = None,
-    full: bool = False,
-) -> dict:
-    """Implementation of :func:`derive_industry_index` under the mutation lock."""
     from cnequity.domain.schemas import with_provenance
-    from cnequity.quality.verify import last_contiguous_dense_date
+    from cnequity.quality.verify import covered_through
     from cnequity.storage.parquet import write_partition_rows
-    from cnequity.storage.state import StateStore
 
-    state = StateStore(config.meta_root)
     if start is None:
-        watermark = None if full else state.get_date("industry_index")
+        watermark = None if full else covered_through(config, "industry_index")
         start = (
             date(2020, 1, 1) if watermark is None else date.fromordinal(watermark.toordinal() + 1)
         )
@@ -399,7 +390,6 @@ def _derive_industry_index_locked(
     frame = with_provenance(frame, source="derived", data_version="v1")
     frame = dedupe_by_primary_key(frame, "industry_index")
 
-    root = config.derived_root / "industry_index"
     written = 0
     spec = DATASETS["industry_index"]
     for (period,), group in (
@@ -410,8 +400,7 @@ def _derive_industry_index_locked(
         .items()
     ):
         group = group.drop("_p")
-        out_dir = root / f"{spec.partition_col}={period}"
-        out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = output.partition(f"{spec.partition_col}={period}")
         stored = sorted(out_dir.glob("*.parquet"))
         if stored:
             # Keep one type per column across the partition's files: a rerun
@@ -439,13 +428,6 @@ def _derive_industry_index_locked(
             merged_name="part-000.parquet",
         )
         written += group.height
-    # This derive writes directly to the derived tree instead of going through
-    # the generic compact step. Do not advance past an interior session gap:
-    # the next incremental run starts at watermark + 1, so a raw max would make
-    # a missing day permanently invisible.
-    safe_watermark = last_contiguous_dense_date(config, DATASETS["industry_index"])
-    if safe_watermark is not None:
-        state.set_date("industry_index", safe_watermark)
     return {
         "rows": frame.height,
         "rows_on_disk": written,

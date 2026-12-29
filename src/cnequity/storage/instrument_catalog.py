@@ -4,26 +4,29 @@ from __future__ import annotations
 
 import logging
 from datetime import date
+from typing import cast
 
 import polars as pl
 
 from cnequity.config import Config
-from cnequity.query.parquet_scan import dataset_has_parquet
-from cnequity.storage.read_context import ReadContext, read_root
+from cnequity.query.parquet_scan import has_dataset
+from cnequity.storage.read_context import ReadContext
+
+_STATUS_MISS = object()
+_STATUS: dict[tuple, object] = {}
 
 
 def load_curated_instruments(
     config: Config, read_context: ReadContext | None = None
 ) -> pl.DataFrame | None:
     """Read the merge-style instrument catalog across all surviving shards."""
-    root = read_root(config, "instruments", read_context)
-    if not dataset_has_parquet(root, committed=False):
+    if not has_dataset(config, "instruments", context=read_context):
         return None
     from cnequity.domain.canonical import dedupe_by_primary_key
-    from cnequity.query.parquet_scan import collect_parquet_root
+    from cnequity.query.parquet_scan import scan_dataset
 
     try:
-        frame = collect_parquet_root(root, hive=False, committed=False)
+        frame = scan_dataset(config, "instruments", context=read_context, hive=False).collect()
     except FileNotFoundError:
         return None
     return dedupe_by_primary_key(frame, "instruments")
@@ -91,28 +94,68 @@ def load_curated_trading_status(
     ``normal``.  A corrupt or absent status root therefore returns ``None``
     and leaves the symbol in the strict unknown bucket.
     """
-    root = read_root(config, "trading_status", read_context)
-    if not dataset_has_parquet(root, committed=False):
+    cache_key = None
+    root = None
+    if read_context is None and symbols is None:
+        from cnequity.storage.catalog_bridge import lake_root
+        from cnequity.storage.read_context import revision_store
+        from equitylake_core.catalog import CATALOG_FILE
+        from equitylake_core.catalog_cache import reading
+
+        root = lake_root(config)
+        snapshot = None
+        status_rev = notice_rev = calendar_rev = None
+        if (root / CATALOG_FILE).is_file():
+            with reading(root) as catalog:
+                snapshot = catalog.snapshot()
+            try:
+                store = revision_store(config)
+                status_rev = store.revision_id("trading_status")
+                if include_announced:
+                    notice_rev = store.revision_id("announcement_index")
+                    calendar_rev = store.revision_id("trading_calendar")
+            except (OSError, ValueError):
+                status_rev = notice_rev = calendar_rev = None
+        cache_key = (
+            str(config.data_root),
+            status_rev if status_rev is not None else snapshot,
+            notice_rev,
+            calendar_rev,
+            start,
+            end,
+            include_inferred,
+            include_announced,
+        )
+        hit = _STATUS.get(cache_key)
+        if hit is _STATUS_MISS:
+            return None
+        if isinstance(hit, pl.DataFrame):
+            return hit.clone()
+
+    if not has_dataset(config, "trading_status", context=read_context):
+        if cache_key is not None:
+            _STATUS[cache_key] = _STATUS_MISS
         return None
     try:
         from cnequity.domain.canonical import dedupe_by_primary_key
-        from cnequity.query.parquet_scan import collect_parquet_root
+        from cnequity.query.parquet_scan import scan_dataset
 
-        frame = collect_parquet_root(
-            root,
+        frame = scan_dataset(
+            config,
+            "trading_status",
+            context=read_context,
             partition_col="trade_date",
             start=start,
             end=end,
             symbols=symbols,
-            committed=False,
-        )
+        ).collect()
     except (FileNotFoundError, OSError, pl.exceptions.PolarsError, ValueError) as exc:
-        logger.warning("curated trading_status scan failed; status evidence unavailable: %s", exc)
+        logger.warning("trading_status scan failed; status evidence unavailable: %s", exc)
         return None
     required = {"symbol", "trade_date", "is_trading"}
     if not required.issubset(frame.columns):
         logger.warning(
-            "curated trading_status lacks required evidence columns: %s",
+            "trading_status lacks required evidence columns: %s",
             sorted(required - set(frame.columns)),
         )
         return None
@@ -127,6 +170,16 @@ def load_curated_trading_status(
     frame = dedupe_by_primary_key(frame, "trading_status")
     if include_announced and start is not None and end is not None:
         frame = _with_announced_halts(config, frame, start, end, symbols, read_context)
+    if cache_key is not None:
+        # In this process only, for the current revision: a window can be
+        # hundreds of megabytes and is read from the lake in about a second.
+        for held in list(_STATUS):
+            if held[0] == cache_key[0] and held[1] != cache_key[1]:
+                _STATUS.pop(held, None)
+        if len(_STATUS) >= 8:
+            _STATUS.clear()
+        _STATUS[cache_key] = frame
+        return frame.clone()
     return frame
 
 
@@ -150,35 +203,61 @@ def _with_announced_halts(
         ANNOUNCEMENT_SOURCE,
         LOOKBACK_DAYS,
         announced_halt_keys,
+        carry_in_symbols,
     )
     from cnequity.domain.trading_status import trusted_evidence_expr
     from cnequity.query.calendar import list_trading_dates
-    from cnequity.query.parquet_scan import collect_parquet_root
+    from cnequity.query.parquet_scan import scan_dataset
 
-    if read_context is not None and "announcement_index" not in read_context.roots:
+    if read_context is not None and "announcement_index" not in read_context.revisions:
         # The caller pinned a read without notices; mixing in a newer one
         # would break the consistency the pin exists for.
         return status
-    root = read_root(config, "announcement_index", read_context)
-    if not dataset_has_parquet(root, committed=False):
+    if not has_dataset(config, "announcement_index", context=read_context):
         return status
+
+    def read_notices(lo, hi, names):
+        return (
+            scan_dataset(
+                config,
+                "announcement_index",
+                context=read_context,
+                partition_col="announce_date",
+                start=lo,
+                end=hi,
+                symbols=names,
+            )
+            .select("symbol", "announce_date", "title")
+            .collect()
+        )
+
     try:
-        notices = collect_parquet_root(
-            root,
-            partition_col="announce_date",
-            start=start - timedelta(days=LOOKBACK_DAYS),
-            end=end + timedelta(days=LOOKBACK_DAYS),
-            symbols=symbols,
-            committed=False,
-        )
-        sessions = list_trading_dates(
-            config, start - timedelta(days=LOOKBACK_DAYS), end + timedelta(days=LOOKBACK_DAYS)
-        )
+        step = timedelta(days=LOOKBACK_DAYS)
+        lower = start - step
+        notices = read_notices(lower, end + step, symbols)
+        if notices.is_empty():
+            return status
+        # A span closes at a notice. Asking past it can run beyond the
+        # holiday table for windows near the end of the calendar (#75).
+        last_notice = cast(date, notices["announce_date"].max())
+        sessions = list_trading_dates(config, lower, last_notice)
     except (FileNotFoundError, OSError, pl.exceptions.PolarsError, ValueError) as exc:
         logger.warning("announcement_index scan failed; announced halts unavailable: %s", exc)
         return status
-    if not {"symbol", "announce_date", "title"}.issubset(notices.columns):
-        return status
+    # A missing older partition cannot invalidate a complete local chain.
+    while pending := carry_in_symbols(notices, sessions, start):
+        upper = lower - timedelta(days=1)
+        lower -= step
+        try:
+            earlier = read_notices(lower, upper, pending)
+            if earlier.is_empty():
+                break
+            prior = list_trading_dates(config, lower, upper)
+            notices = pl.concat([earlier, notices])
+            sessions = prior + sessions
+        except (FileNotFoundError, OSError, pl.exceptions.PolarsError, ValueError) as exc:
+            logger.warning("Cannot extend announcement history to %s: %s", lower, exc)
+            break
     keys = {(s, d) for s, d in announced_halt_keys(notices, sessions) if start <= d <= end}
     if not keys:
         return status
@@ -217,21 +296,14 @@ def load_bar_universe(config: Config) -> set[str]:
     Returns an empty set when no bars exist yet; callers must treat that as
     "cannot reconcile" and skip filtering rather than dropping every row.
     """
-    bars_root = config.curated_root / "daily_bars"
     # Canonicalize the daily-bar identity before applying the volume contract.
     # Filtering each file first lets an old positive retry keep a symbol in the
     # valuation universe beside a newer zero-volume canonical row. The shared
     # scanner preserves row-based semantics for legacy files without volume.
-    from cnequity.query.parquet_scan import scan_parquet_root
+    from cnequity.query.parquet_scan import scan_dataset
 
     try:
-        scan = scan_parquet_root(
-            bars_root,
-            partition_col="trade_date",
-            traded_only=True,
-            dataset="daily_bars",
-            meta_root=config.meta_root,
-        )
+        scan = scan_dataset(config, "daily_bars", partition_col="trade_date", traded_only=True)
     except FileNotFoundError:
         return set()
     if "symbol" not in scan.collect_schema().names():

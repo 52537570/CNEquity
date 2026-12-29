@@ -26,9 +26,11 @@ A derived row's ``risk_warning`` is read, in order, from:
    when they differ (a label imposed or lifted mid-halt) or one side is
    missing, it stays null.
 
-Funds are never ST, so theirs is ``False``. Checked on the whole lake
-(2026-11-04), agreeing brackets matched the name history on 99.9% of 450k
+Checked on the whole lake (2026-11-04), agreeing brackets matched the name history on 99.9% of 450k
 halted stock-days but leave the 27k halts with a change mid-way unknown.
+
+Funds get no derived rows: a fund without a print is usually just untraded,
+so fund halts come only from first-hand readings.
 
 Only *interior* gaps are reported. Each symbol's window is clamped to its own
 first and last bar, so a session the bar feed has not delivered yet — today,
@@ -45,6 +47,7 @@ import polars as pl
 from cnequity.config import Config
 from cnequity.domain.canonical import dedupe_by_primary_key, dedupe_lazy_by_primary_key
 from cnequity.domain.schemas import with_provenance
+from cnequity.domain.security_identifiers import daily_listing_series
 from cnequity.domain.trading_status import (
     DERIVED_BAR_GAP_SOURCE,
     EVIDENCE_POINT_IN_TIME,
@@ -53,7 +56,10 @@ from cnequity.domain.trading_status import (
     evidence_rank_expr,
     risk_warning_value_expr,
 )
-from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+from cnequity.query.parquet_scan import (
+    has_dataset,
+    scan_dataset,
+)
 from cnequity.storage.parquet import StagingWriter
 
 logger = logging.getLogger(__name__)
@@ -66,13 +72,10 @@ def _suspended_pairs(
     end: date | None = None,
 ) -> pl.DataFrame:
     """(symbol, trade_date) that were trading days in a symbol's active range but have no bar."""
-    bars_root = config.curated_root / "daily_bars"
-    cal_root = config.curated_root / "trading_calendar"
-    inst_root = config.curated_root / "instruments"
     if not (
-        dataset_has_parquet(bars_root)
-        and dataset_has_parquet(cal_root)
-        and dataset_has_parquet(inst_root)
+        has_dataset(config, "daily_bars")
+        and has_dataset(config, "trading_calendar")
+        and has_dataset(config, "instruments")
     ):
         return pl.DataFrame(schema={"symbol": pl.Utf8, "trade_date": pl.Date})
 
@@ -82,8 +85,10 @@ def _suspended_pairs(
     # canonicalizes the daily-bar identity before filtering; legacy files
     # without volume retain row-based semantics when they coexist with current
     # files.
-    bars_all_lf = scan_parquet_root(bars_root, partition_col="trade_date")
-    traded_bars_lf = scan_parquet_root(bars_root, partition_col="trade_date", traded_only=True)
+    bars_all_lf = scan_dataset(config, "daily_bars", partition_col="trade_date")
+    traded_bars_lf = scan_dataset(
+        config, "daily_bars", partition_col="trade_date", traded_only=True
+    )
     traded_symbols = traded_bars_lf.select("symbol").unique()
     bars_lf = bars_all_lf.join(traded_symbols, on="symbol", how="semi")
     sym_range = (
@@ -109,27 +114,39 @@ def _suspended_pairs(
     bars = bars_lf.unique().collect()
 
     cal_lf = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(cal_root, partition_col="trade_date"),
-            "trading_calendar",
+        scan_dataset(
+            config, "trading_calendar", partition_col="trade_date", canonical="trading_calendar"
         )
         .filter(pl.col("is_trading"))
         .select("trade_date")
     )
     if start is not None:
         cal_lf = cal_lf.filter(pl.col("trade_date") >= start)
-    if end is not None:
-        cal_lf = cal_lf.filter(pl.col("trade_date") <= end)
+    # No gap can lie past the last bar, and the published calendar runs a year
+    # ahead: without this bound a full derive planned (and looked up announced
+    # halts for) sessions past the holiday table, and failed (#75).
+    last_bar = sym_range["bmax"].max()
+    cal_lf = cal_lf.filter(
+        pl.col("trade_date") <= (last_bar if end is None else min(end, last_bar))
+    )
     cal = cal_lf.collect()
     if cal.is_empty():
         return pl.DataFrame(schema={"symbol": pl.Utf8, "trade_date": pl.Date})
 
-    inst = dedupe_by_primary_key(
-        scan_parquet_root(inst_root, hive=False)
-        .select(["symbol", "list_date", "delist_date"])
-        .collect(),
-        "instruments",
-    )
+    inst_lf = scan_dataset(config, "instruments", hive=False)
+    fields = inst_lf.collect_schema().names()
+    if "asset_type" not in fields:
+        inst_lf = inst_lf.with_columns(pl.lit(None, dtype=pl.Utf8).alias("asset_type"))
+    columns = ["symbol", "list_date", "delist_date", "asset_type"]
+    if "prev_symbol" in fields:
+        columns.append("prev_symbol")
+    inst = dedupe_by_primary_key(inst_lf.select(columns).collect(), "instruments")
+    # Sparse observations under a retired code cannot bracket a separate halt.
+    inst = daily_listing_series(inst)
+    # A fund with no print was not halted: a thin LOF/ETF simply does not
+    # trade on some days (409 of 772 exchange-proven no-print fund sessions
+    # had been stored as suspended, 2026-12). Fund halts come first-hand only.
+    inst = inst.filter(pl.col("asset_type").fill_null("") != "etf").drop("asset_type")
 
     active = inst.join(sym_range, on="symbol", how="inner").with_columns(
         pl.max_horizontal(pl.col("list_date").fill_null(pl.col("bmin")), pl.col("bmin")).alias(
@@ -158,45 +175,13 @@ def _suspended_pairs(
         .select(["symbol", "trade_date"])
     )
     gaps = expected.join(bars, on=["symbol", "trade_date"], how="anti")
-    # A session the bar feed is known to have missing is a failed fetch, not
-    # a market fact: inferring halts from it would label the gap "suspended"
-    # and hide it from the refetch (2026-08-07, 223 Beijing names).
-    unfetched = _unfetched_sessions(config)
-    if unfetched:
-        gaps = gaps.filter(~pl.col("trade_date").is_in(sorted(unfetched)))
-    from cnequity.storage.state import StateStore
+    # A cell no fetch answered is a failed fetch, not a halt; one the source
+    # answered empty, or one the ledger long holds answered, is.
+    from cnequity.quality.planned_coverage import unanswered_keys
 
-    state = StateStore(config.meta_root)
-    unknown_keys = [
-        {"symbol": row["symbol"], "trade_date": date.fromisoformat(row["trade_date"])}
-        for row in state.get_outstanding_keys("daily_bars")
-    ]
-    if state.get_payload("daily_bars").get("missing_units"):
-        from cnequity.orchestrator.outcomes import InputUnavailableError
-
-        raise InputUnavailableError(
-            "daily_bars has unresolved request units; cannot infer suspensions"
-        )
-    if unknown_keys:
-        gaps = gaps.join(pl.DataFrame(unknown_keys), on=["symbol", "trade_date"], how="anti")
-    return gaps
-
-
-def _unfetched_sessions(config: Config) -> set[date]:
-    from cnequity.storage.state import StateStore
-
-    days: set[date] = set()
-    for row in StateStore(config.meta_root).get_payload("daily_bars").get("missing_ranges", []):
-        try:
-            first = date.fromisoformat(str(row["start"]))
-            last = date.fromisoformat(str(row.get("end") or row["start"]))
-        except (KeyError, ValueError):
-            continue
-        day = first
-        while day <= last:
-            days.add(day)
-            day = date.fromordinal(day.toordinal() + 1)
-    return days
+    days = cal["trade_date"]
+    unknown = unanswered_keys(config, "daily_bars", days.min(), days.max())
+    return gaps.join(unknown, on=["symbol", "trade_date"], how="anti")
 
 
 def _risk_warning_across_halts(config: Config, pairs: pl.DataFrame) -> pl.Series:
@@ -210,10 +195,8 @@ def _risk_warning_across_halts(config: Config, pairs: pl.DataFrame) -> pl.Series
     """
     unknown = pl.Series("risk_warning", [None] * pairs.height, dtype=pl.Boolean)
     keyed = pairs.with_row_index("__row").select("__row", "symbol", "trade_date")
-    asset = _asset_types(config, keyed)
-    status_root = config.curated_root / "trading_status"
     readings = (
-        _first_hand_readings(status_root, keyed) if dataset_has_parquet(status_root) else None
+        _first_hand_readings(config, keyed) if has_dataset(config, "trading_status") else None
     )
     if readings is None or readings.is_empty():
         resolved = keyed.with_columns(pl.lit(None, dtype=pl.Boolean).alias("risk_warning"))
@@ -250,13 +233,6 @@ def _risk_warning_across_halts(config: Config, pairs: pl.DataFrame) -> pl.Series
         resolved = resolved.join(named, on="__row", how="left").with_columns(
             pl.coalesce("__named", "risk_warning").alias("risk_warning")
         )
-    if asset is not None:
-        resolved = resolved.join(asset, on="symbol", how="left").with_columns(
-            pl.when(pl.col("asset_type") == "etf")
-            .then(False)
-            .otherwise(pl.col("risk_warning"))
-            .alias("risk_warning")
-        )
     if resolved.height != pairs.height:
         return unknown
     return resolved.sort("__row")["risk_warning"]
@@ -269,12 +245,11 @@ def _named_risk_warning(config: Config, keyed: pl.DataFrame) -> pl.DataFrame | N
     first recorded name, or a symbol the history does not list (a code that
     was later changed, such as 000043.SZ), is left out rather than guessed.
     """
-    root = config.curated_root / "name_history"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "name_history"):
         return None
     symbols = keyed["symbol"].unique().to_list()
     names = (
-        dedupe_lazy_by_primary_key(scan_parquet_root(root, hive=False), "name_history")
+        scan_dataset(config, "name_history", hive=False, canonical="name_history")
         .filter(pl.col("symbol").is_in(symbols) & pl.col("risk_warning").is_not_null())
         # Two names starting the same day (a same-day correction) are rare; if
         # either carries the label, the day was under a warning.
@@ -299,9 +274,9 @@ def _named_risk_warning(config: Config, keyed: pl.DataFrame) -> pl.DataFrame | N
     )
 
 
-def _first_hand_readings(status_root, keyed: pl.DataFrame) -> pl.DataFrame | None:
+def _first_hand_readings(config: Config, keyed: pl.DataFrame) -> pl.DataFrame | None:
     """Canonical first-hand ``(symbol, trade_date, risk_warning)`` for *keyed*'s symbols."""
-    lf = scan_parquet_root(status_root, partition_col="trade_date")
+    lf = scan_dataset(config, "trading_status", partition_col="trade_date")
     schema = lf.collect_schema()
     if "source" not in schema.names():
         return None
@@ -324,18 +299,6 @@ def _first_hand_readings(status_root, keyed: pl.DataFrame) -> pl.DataFrame | Non
         .sort("trade_date")
         .collect()
     )
-
-
-def _asset_types(config: Config, keyed: pl.DataFrame) -> pl.DataFrame | None:
-    inst_root = config.curated_root / "instruments"
-    lf = scan_parquet_root(inst_root, hive=False)
-    if "asset_type" not in lf.collect_schema().names():
-        return None
-    frame = dedupe_by_primary_key(
-        lf.filter(pl.col("symbol").is_in(keyed["symbol"].unique().to_list())).collect(),
-        "instruments",
-    )
-    return frame.select("symbol", "asset_type").unique("symbol", keep="last")
 
 
 def derive_suspension_history(
@@ -361,13 +324,11 @@ def derive_suspension_history(
     from cnequity.orchestrator.outcomes import InputUnavailableError
 
     for dataset in ("daily_bars", "trading_calendar", "instruments"):
-        if not dataset_has_parquet(config.curated_root / dataset):
+        if not has_dataset(config, dataset):
             raise InputUnavailableError(f"trading_status: missing {dataset} input")
     if start is not None or end is not None:
-        calendar = scan_parquet_root(
-            config.curated_root / "trading_calendar", partition_col="trade_date"
-        )
-        bars = scan_parquet_root(config.curated_root / "daily_bars", partition_col="trade_date")
+        calendar = scan_dataset(config, "trading_calendar", partition_col="trade_date")
+        bars = scan_dataset(config, "daily_bars", partition_col="trade_date")
         for bound, operator in ((start, "ge"), (end, "le")):
             if bound is not None:
                 predicate = (

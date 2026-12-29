@@ -13,9 +13,9 @@ import logging
 import polars as pl
 
 from cnequity.config import Config
-from cnequity.file_lock import lake_mutation_lock
-from cnequity.query.parquet_scan import scan_parquet_root
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 from cnequity.storage.instrument_catalog import load_bar_universe
+from cnequity.storage.lake_write import planned_on
 from cnequity.storage.repairs.publish import publish_repair
 from cnequity.storage.revisions import RevisionStore
 
@@ -34,11 +34,11 @@ def purge_valuation_orphan_symbols(config: Config) -> dict:
     """
     # This is a read-modify-write over curated partitions and must not race
     # compact, repartition, or another maintenance operation.
-    with lake_mutation_lock(config.meta_root, blocking=True):
-        return _purge_valuation_orphan_symbols_locked(config)
+    with planned_on(config):
+        return _purge_valuation_orphan_symbols_planned(config)
 
 
-def _purge_valuation_orphan_symbols_locked(config: Config) -> dict:
+def _purge_valuation_orphan_symbols_planned(config: Config) -> dict:
     """Implementation of :func:`purge_valuation_orphan_symbols` under lock."""
     nothing = {"orphan_symbols": [], "partitions_rewritten": 0, "rows_removed": 0}
     bar_universe = load_bar_universe(config)
@@ -46,25 +46,19 @@ def _purge_valuation_orphan_symbols_locked(config: Config) -> dict:
         return {**nothing, "note": "no daily_bars; skipped"}
 
     store = RevisionStore(config.meta_root, config.curated_root, config.derived_root)
-    # Read the published generation: editing the mutable tree in place is
-    # invisible to readers and undone by the next compact's materialize.
-    base = store.repair_base(_DATASET, register=False)
-    if base is None:
+    if not has_dataset(config, _DATASET):
         return nothing
-    scan = scan_parquet_root(base, partition_col=_PARTITION_COL)
+    scan = scan_dataset(config, _DATASET, partition_col=_PARTITION_COL)
     val_syms = set(scan.select("symbol").unique().collect()["symbol"].to_list())
     orphans = sorted(val_syms - bar_universe)
     if not orphans:
         return nothing
     removed = scan.filter(pl.col("symbol").is_in(orphans)).select(pl.len()).collect().item()
 
-    base = store.repair_base(_DATASET, register=True)
     published = publish_repair(
         config,
         store,
         _DATASET,
-        _PARTITION_COL,
-        base,
         keep=lambda frame: frame.filter(~pl.col("symbol").is_in(orphans)),
         reason="valuation_orphan_purge",
         metadata={"orphan_symbols": len(orphans)},

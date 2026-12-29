@@ -18,12 +18,6 @@ import cnequity.steps  # noqa: F401 — registers the steps used below
 from cnequity.config import Config, WaveConfig
 from cnequity.config.loader import ScheduleGroup, validate_config
 from cnequity.orchestrator.engine import JobEngine
-from cnequity.orchestrator.run_lock import (
-    DAILY_INGESTION_LOCK,
-    EVENTS_INGESTION_LOCK,
-    RunLockError,
-    run_lock,
-)
 from cnequity.storage.layout import init_data_layout
 
 SUNDAY = date(2024, 6, 30)
@@ -71,33 +65,27 @@ def test_a_daily_job_is_still_gated_on_the_trading_calendar(tmp_path, monkeypatc
         waves=[WaveConfig(name="group:capital", parallel=True, steps=["fund_flow"])],
     )
 
-    assert result["status"] == "skipped_non_trading_day"
+    assert (result["status"], result["reason_code"]) == ("skipped", "non_trading_day")
     assert ran == []
 
 
-def test_the_evening_batch_does_not_block_an_event_sweep(tmp_path, monkeypatch):
-    engine = _engine(tmp_path)
-    _stub_steps(engine, monkeypatch)
-
-    with run_lock(engine.config.meta_root, DAILY_INGESTION_LOCK):
-        result = engine.run_job("events:disclosures", SUNDAY, waves=[DISCLOSURES])
-
-    assert result["status"] == "success"
-
-
 def test_two_event_sweeps_do_not_overlap_each_other(tmp_path, monkeypatch):
+    """A daily update's own sweep may meet an events job the queue let run beside it."""
+    from cnequity.orchestrator.run_lock import EVENTS_SWEEP_LOCK
+    from equitylake_core.runs import RunLockError, run_lock
+
     engine = _engine(tmp_path)
     _stub_steps(engine, monkeypatch)
 
-    with run_lock(engine.config.meta_root, EVENTS_INGESTION_LOCK):
-        with pytest.raises(RunLockError, match="Another events group is still running"):
+    with run_lock(engine.config.meta_root, EVENTS_SWEEP_LOCK):
+        with pytest.raises(RunLockError, match="Another event sweep is still running"):
             engine.run_job("events:disclosures", SUNDAY, waves=[DISCLOSURES])
 
 
 def test_a_session_dataset_cannot_be_scheduled_as_an_event_stream(tmp_path):
     cfg = Config(data_root=tmp_path / "data")
     cfg.daily_waves = [WaveConfig(name="reference", parallel=True, steps=["instruments"])]
-    cfg.events_groups = {"bad": ScheduleGroup(at="20:00", steps=["daily_bars", "compact"])}
+    cfg.events_groups = {"bad": ScheduleGroup(steps=["daily_bars", "compact"])}
 
     errors = [e for e in validate_config(cfg) if "events group" in e]
 
@@ -109,12 +97,8 @@ def test_a_feed_cannot_be_scheduled_in_both_jobs(tmp_path):
     """Different locks, so both jobs could ingest it into the same run window."""
     cfg = Config(data_root=tmp_path / "data")
     cfg.daily_waves = [WaveConfig(name="reference", parallel=True, steps=["instruments"])]
-    cfg.schedule_groups = {
-        "capital": ScheduleGroup(at="17:00", steps=["announcement_index", "compact"])
-    }
-    cfg.events_groups = {
-        "disclosures": ScheduleGroup(at="20:00", steps=["announcement_index", "compact"])
-    }
+    cfg.schedule_groups = {"capital": ScheduleGroup(steps=["announcement_index", "compact"])}
+    cfg.events_groups = {"disclosures": ScheduleGroup(steps=["announcement_index", "compact"])}
 
     errors = [e for e in validate_config(cfg) if "events group" in e]
 

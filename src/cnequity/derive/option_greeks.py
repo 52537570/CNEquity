@@ -28,190 +28,15 @@ every exchange, so values can be compared.
 
 from __future__ import annotations
 
-import math
 from datetime import date
 
-import numpy as np
 import polars as pl
 
 from cnequity.domain.datasets import DATASETS
-from cnequity.domain.option_pricing import greeks, implied_vol
-
-FALLBACK_RATE = 0.02
-RATE_INDICATOR = "shibor_3m"
-PARITY_STRIKES = 3
+from cnequity.domain.option_greeks import RATE_INDICATOR, compute_option_greeks
+from cnequity.storage.read_cache import MISS, ReadCache
 
 __all__ = ["compute_option_greeks", "derive_option_greeks"]
-
-
-#: Index and ETF options settle on no traded future; their forward comes from
-#: put-call parity (CFFEX index options, SSE/SZSE ETF options).
-_PARITY_EXCHANGES = ["CFE", "SH", "SZ"]
-
-
-def _parity_forwards(frame: pl.DataFrame) -> dict[tuple[str, date], float]:
-    """Forward per (series, session) from put-call parity on settlements."""
-    out: dict[tuple[str, date], float] = {}
-    calls = frame.filter(pl.col("option_type") == "C").select(
-        "series", "trade_date", "strike", pl.col("settle").alias("c"), "rate", "t"
-    )
-    puts = frame.filter(pl.col("option_type") == "P").select(
-        "series", "trade_date", "strike", pl.col("settle").alias("p")
-    )
-    pairs = calls.join(puts, on=["series", "trade_date", "strike"], how="inner").drop_nulls(
-        ["c", "p"]
-    )
-    for (series, day), group in pairs.group_by(["series", "trade_date"]):
-        nearest = group.with_columns((pl.col("c") - pl.col("p")).abs().alias("_gap")).sort("_gap")
-        near = nearest.head(PARITY_STRIKES)
-        forwards = [
-            row["strike"] + math.exp(row["rate"] * row["t"]) * (row["c"] - row["p"])
-            for row in near.iter_rows(named=True)
-        ]
-        out[(series, day)] = float(np.median(forwards))
-    return out
-
-
-def compute_option_greeks(
-    options: pl.DataFrame,
-    *,
-    contracts: pl.DataFrame,
-    futures: pl.DataFrame,
-    rates: pl.DataFrame | None = None,
-) -> pl.DataFrame:
-    """One row per option row with a settlement: IV and Greeks, or a status."""
-    if options.is_empty():
-        return pl.DataFrame()
-    frame = options.select(
-        "symbol", "trade_date", "exchange", "underlying_symbol", "option_type", "strike", "settle"
-    ).join(
-        contracts.with_columns(
-            pl.when(pl.col("dates_basis") == "exchange")
-            .then(pl.col("expiry_date"))
-            .otherwise(None)
-            .alias("expiry_date")
-        ).select("symbol", "expiry_date", "exercise_style", "expiry_month")
-        if "dates_basis" in contracts.columns
-        else contracts.select("symbol", "expiry_date", "exercise_style", "expiry_month"),
-        on="symbol",
-        how="left",
-    )
-    frame = frame.with_columns(
-        # Use the actual expiry, not the underlying delivery month, for parity.
-        (pl.col("underlying_symbol") + "@" + pl.col("expiry_date").cast(pl.Utf8)).alias("series"),
-        (pl.col("expiry_date") - pl.col("trade_date")).dt.total_days().alias("_days"),
-        ((pl.col("expiry_date") - pl.col("trade_date")).dt.total_days())
-        .clip(lower_bound=1)
-        .truediv(365.0)
-        .alias("t"),
-    )
-    if rates is not None and not rates.is_empty():
-        frame = (
-            frame.sort("trade_date")
-            .join_asof(
-                rates.select(
-                    pl.col("obs_date").alias("trade_date"), (pl.col("value") / 100).alias("rate")
-                ).sort("trade_date"),
-                on="trade_date",
-                strategy="backward",
-            )
-            .with_columns(
-                pl.when(pl.col("rate").is_null())
-                .then(pl.lit("fallback_constant"))
-                .otherwise(pl.lit(RATE_INDICATOR))
-                .alias("rate_source"),
-                pl.col("rate").fill_null(FALLBACK_RATE),
-            )
-        )
-    else:
-        frame = frame.with_columns(
-            pl.lit(FALLBACK_RATE).alias("rate"), pl.lit("fallback_constant").alias("rate_source")
-        )
-    settles = futures.select(
-        pl.col("symbol").alias("underlying_symbol"), "trade_date", pl.col("settle").alias("_fut")
-    )
-    frame = frame.join(settles, on=["underlying_symbol", "trade_date"], how="left")
-    forwards = _parity_forwards(
-        frame.filter(pl.col("exchange").is_in(_PARITY_EXCHANGES) & pl.col("t").is_not_null())
-    )
-    if forwards:
-        frame = frame.join(
-            pl.DataFrame(
-                {
-                    "series": [key[0] for key in forwards],
-                    "trade_date": [key[1] for key in forwards],
-                    "_parity": list(forwards.values()),
-                }
-            ),
-            on=["series", "trade_date"],
-            how="left",
-        )
-    else:
-        frame = frame.with_columns(pl.lit(None, dtype=pl.Float64).alias("_parity"))
-    frame = frame.with_columns(
-        pl.when(pl.col("exchange").is_in(_PARITY_EXCHANGES))
-        .then(pl.col("_parity"))
-        .otherwise(pl.col("_fut"))
-        .alias("underlying_price"),
-        pl.when(pl.col("exchange").is_in(_PARITY_EXCHANGES))
-        .then(pl.lit("parity"))
-        .otherwise(pl.lit("future_settle"))
-        .alias("forward_source"),
-        pl.when(pl.col("exercise_style") == "european")
-        .then(pl.lit("black76"))
-        .when(pl.col("exercise_style") == "american")
-        .then(pl.lit("baw"))
-        .otherwise(pl.lit("unknown"))
-        .alias("model"),
-    )
-    parts = []
-    for (model,), group in frame.group_by(["model"]):
-        parts.append(_solve(group, model))
-    return pl.concat(parts, how="diagonal_relaxed").sort("trade_date", "symbol")
-
-
-def _solve(group: pl.DataFrame, model: str) -> pl.DataFrame:
-    n = group.height
-    status = np.full(n, "ok", dtype=object)
-    price = group["settle"].to_numpy(allow_copy=True).astype(float)
-    f = group["underlying_price"].to_numpy(allow_copy=True).astype(float)
-    k = group["strike"].to_numpy(allow_copy=True).astype(float)
-    t = group["t"].to_numpy(allow_copy=True).astype(float)
-    r = group["rate"].to_numpy(allow_copy=True).astype(float)
-    is_call = (group["option_type"] == "C").to_numpy()
-    days = group["_days"].to_numpy(allow_copy=True).astype(float)
-    status[np.isnan(t)] = "no_expiry"
-    # The expiry session prices exercise, not time: settlements sit at
-    # intrinsic value (zero out of the money), so there is no IV to solve for.
-    status[(days <= 0) & (status == "ok")] = "expiry_day"
-    status[np.isnan(f) & (status == "ok")] = "no_underlying"
-    status[(np.isnan(price) | (price <= 0)) & (status == "ok")] = "no_price"
-    if model == "unknown":
-        status[status == "ok"] = "no_exercise_style"
-    usable = status == "ok"
-    iv = np.full(n, np.nan)
-    out = {name: np.full(n, np.nan) for name in ("delta", "gamma", "vega", "theta", "rho")}
-    if usable.any():
-        sigma, solved = implied_vol(
-            model, price[usable], f[usable], k[usable], t[usable], r[usable], is_call[usable]
-        )
-        status[usable] = solved
-        iv[usable] = sigma
-        ok = usable.copy()
-        ok[usable] = solved == "ok"
-        if ok.any():
-            values = greeks(model, f[ok], k[ok], t[ok], r[ok], iv[ok], is_call[ok])
-            for name, array in values.items():
-                out[name][ok] = array
-    return group.select(
-        "symbol", "trade_date", "underlying_symbol", "underlying_price", "forward_source",
-        pl.col("t").alias("time_to_expiry"), "rate", "rate_source", "model",
-    ).with_columns(
-        # NaN is "no answer"; the lake stores that as null, never as NaN.
-        pl.Series("iv", iv, nan_to_null=True),
-        *[pl.Series(name, array, nan_to_null=True) for name, array in out.items()],
-        pl.Series("status", status.astype(str)),
-    )  # fmt: skip
 
 
 #: The inputs a derive reads, pinned once so its receipts name exactly the
@@ -253,6 +78,11 @@ def _dependency_identity(config) -> dict:
     return {"model": MODEL_VERSION, "derivation": DERIVATION_VERSION}
 
 
+#: Session dependencies keyed by the revisions they were read from.
+_DEPENDENCIES: dict[tuple, dict[date, dict]] = {}
+_DEPENDENCIES_KEPT = ReadCache("greeks_dependencies")
+
+
 def _session_dependencies(config, context) -> dict[date, dict]:
     """Per session: the contract terms it trades and the rate it applies.
 
@@ -262,7 +92,27 @@ def _session_dependencies(config, context) -> dict[date, dict]:
     Greeks read only its own contracts' terms and the last rate on or before
     it, so those are what its receipt records.
     """
+    from cnequity.storage.catalog_bridge import lake_root
     from cnequity.storage.published import published
+    from cnequity.storage.read_context import revision_store
+
+    cache_key = None
+    if context is None:
+        store = revision_store(config)
+        cache_key = (
+            str(config.data_root),
+            store.revision_id("option_bars"),
+            store.revision_id("option_contracts"),
+            store.revision_id("macro_indicators"),
+            tuple(sorted(_dependency_identity(config).items())),
+        )
+        hit = _DEPENDENCIES.get(cache_key)
+        if hit is not None:
+            return hit
+        stored = _DEPENDENCIES_KEPT.get(lake_root(config), "sessions", cache_key)
+        if stored is not MISS:
+            _DEPENDENCIES[cache_key] = stored
+            return stored
 
     options = published(config, "option_bars", context).scan()
     if options is None:
@@ -293,7 +143,7 @@ def _session_dependencies(config, context) -> dict[date, dict]:
             pl.lit(None, dtype=pl.Float64).alias("value"),
         )
     shared = _dependency_identity(config)
-    return {
+    found = {
         row["trade_date"]: {
             **shared,
             "terms": [int(row["terms"]), int(row["n"])],
@@ -303,14 +153,22 @@ def _session_dependencies(config, context) -> dict[date, dict]:
         }
         for row in terms.iter_rows(named=True)
     }
+    if cache_key is not None:
+        if len(_DEPENDENCIES) > 8:
+            _DEPENDENCIES.clear()
+        _DEPENDENCIES[cache_key] = found
+        _DEPENDENCIES_KEPT.put(lake_root(config), "sessions", cache_key, found)
+    return found
 
 
 def _receipt(config, day):
     return config.meta_root / "derivatives" / "greeks_dependencies" / f"{day}.json"
 
 
-#: Receipts carrying content digests. Older ones lack the key.
-RECEIPT_FORMAT = 2
+#: A session's receipt names the futures bars of that session. Format 2 named
+#: the month's, so each new session put its whole month out of date; it still
+#: counts where it matches (``_matches``), so no history is recomputed for it.
+RECEIPT_FORMAT = 3
 
 
 def _input_digests(config, context=None) -> dict:
@@ -324,15 +182,23 @@ def _input_digests(config, context=None) -> dict:
     }
 
 
-def _futures_month(digests: dict, day: date) -> str | None:
-    """The digest of the futures bars a session prices against: its whole month's."""
+def _futures_months(digests: dict) -> dict[str, str | None]:
+    """Per futures-bar month, the digest a format 2 receipt recorded for its sessions."""
     from cnequity.storage.published import period_digest
 
-    month = DATASETS["futures_bars"].partition_dir_name(day)
-    days = [
-        d for d in digests["futures"] if DATASETS["futures_bars"].partition_dir_name(d) == month
-    ]
-    return period_digest(digests["futures"], days)
+    spec = DATASETS["futures_bars"]
+    by_month: dict[str, list[date]] = {}
+    for day in digests["futures"]:
+        by_month.setdefault(spec.partition_for(day), []).append(day)
+    return {month: period_digest(digests["futures"], days) for month, days in by_month.items()}
+
+
+def _matches(receipt, expected: dict, day: date, futures_months: dict[str, str | None]) -> bool:
+    """Whether *receipt* records the inputs and output in *expected*."""
+    if isinstance(receipt, dict) and receipt.get("format") == 2:
+        month = futures_months.get(DATASETS["futures_bars"].partition_for(day))
+        expected = {**expected, "format": 2, "futures": month}
+    return receipt == expected
 
 
 def _receipt_for(dependencies: dict, digests: dict, day: date, output: str | None) -> dict:
@@ -340,7 +206,7 @@ def _receipt_for(dependencies: dict, digests: dict, day: date, output: str | Non
         "format": RECEIPT_FORMAT,
         "dependencies": dependencies.get(day),
         "options": digests["options"].get(day),
-        "futures": _futures_month(digests, day),
+        "futures": digests["futures"].get(day),
         "output": output,
     }
 
@@ -348,36 +214,104 @@ def _receipt_for(dependencies: dict, digests: dict, day: date, output: str | Non
 def stale_sessions(config, context=None) -> list[date]:
     """Sessions whose Greeks are missing or were built from other rows than the lake holds.
 
-    An option session reads its own ``option_bars`` day and the month's
-    ``futures_bars`` (futures are stored by month). Either changing after
+    An option session reads its own day of ``option_bars`` and of
+    ``futures_bars``. Either changing after
     the Greeks were built — a backfill of an earlier window, a refilled
     exchange day — makes the session stale, and so does a model change. A
     watermark alone misses exactly those: it only ever moves forward.
     """
     from cnequity.storage.derivative_evidence import read_json
 
+    cache_key = None
+    if context is None:
+        cache_key = _stale_key(config)
+        stored = _load_stale(config, cache_key)
+        if stored is not None:
+            return stored
+
     digests = _input_digests(config, context)
     dependencies = _session_dependencies(config, context)
+    futures_months = _futures_months(digests)
     stale: list[date] = []
     for day in digests["options"]:
         receipt = read_json(_receipt(config, day))
-        expected = _receipt_for(dependencies, digests, day, digests["output"].get(day))
-        if digests["output"].get(day) is None or receipt != expected:
+        output = digests["output"].get(day)
+        expected = _receipt_for(dependencies, digests, day, output)
+        if output is None or not _matches(receipt, expected, day, futures_months):
             stale.append(day)
-    return sorted(stale)
+    found = sorted(stale)
+    if cache_key is not None:
+        _save_stale(config, cache_key, found)
+    return found
+
+
+def _stale_key(config) -> tuple:
+    from cnequity.storage.derivative_evidence import receipt_stamp
+    from cnequity.storage.read_context import revision_store
+
+    store = revision_store(config)
+    return (
+        str(config.data_root),
+        store.revision_id("option_bars"),
+        store.revision_id("futures_bars"),
+        store.revision_id("option_greeks"),
+        store.revision_id("option_contracts"),
+        store.revision_id("macro_indicators"),
+        tuple(sorted(_dependency_identity(config).items())),
+        receipt_stamp(config.meta_root / "derivatives" / "greeks_dependencies"),
+    )
+
+
+def _load_stale(config, cache_key: tuple) -> list[date] | None:
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core import snapshot_store
+
+    stored = snapshot_store.load_any(lake_root(config), "greeks_stale")
+    if (
+        snapshot_store.is_miss(stored)
+        or not isinstance(stored, dict)
+        or stored.get("version") != 2
+        or stored.get("key") != cache_key
+    ):
+        return None
+    days = stored.get("days")
+    if not isinstance(days, list):
+        return None
+    return [date.fromisoformat(day) if isinstance(day, str) else day for day in days]
+
+
+def _save_stale(config, cache_key: tuple, days: list[date]) -> None:
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core import snapshot_store
+
+    snapshot_store.save_any(
+        lake_root(config),
+        "greeks_stale",
+        {"version": 2, "key": cache_key, "days": [day.isoformat() for day in days]},
+    )
 
 
 def derive_option_greeks(
-    config, *, start: date | None = None, end: date | None = None, full: bool = False
+    config,
+    *,
+    start: date | None = None,
+    end: date | None = None,
+    full: bool = False,
+    output,
 ) -> dict:
     # Not under the lake lock: the inputs are pinned generations, and only the
     # write section mutates the lake. Holding the lock for the whole compute
     # stalled every other job's compact for ~50 minutes a day.
-    return _derive_option_greeks(config, start=start, end=end, full=full)
+    return _derive_option_greeks(config, start=start, end=end, full=full, output=output)
 
 
 def _derive_option_greeks(
-    config, *, start: date | None = None, end: date | None = None, full: bool = False
+    config,
+    *,
+    start: date | None = None,
+    end: date | None = None,
+    full: bool = False,
+    output,
 ) -> dict:
     """Compute and write ``option_greeks``.
 
@@ -388,11 +322,7 @@ def _derive_option_greeks(
     """
     from cnequity.domain.market_time import shanghai_today
     from cnequity.domain.schemas import validate_dataframe, with_provenance
-    from cnequity.file_lock import lake_mutation_lock
-    from cnequity.storage.parquet import CuratedWriter
-    from cnequity.storage.state import StateStore
 
-    state = StateStore(config.meta_root)
     context = _pin_inputs(config)
     sessions: list[date] | None = None
     if start is None and not full:
@@ -430,25 +360,25 @@ def _derive_option_greeks(
     frame = validate_dataframe(
         with_provenance(frame, source="derived", data_version="v1"), "option_greeks"
     )
-    from cnequity.storage.atomic import write_json_atomic
     from cnequity.storage.published import frame_day_digests
+    from equitylake_core.files import write_json_atomic
 
-    writer = CuratedWriter(config.derived_root)
-    with lake_mutation_lock(config.meta_root, blocking=True):
-        for (day,), group in frame.partition_by("trade_date", as_dict=True).items():
-            writer.write_partition(
-                "option_greeks", "trade_date", day.isoformat(), group, "part-000.parquet"
-            )
-            write_json_atomic(
-                _receipt(config, day),
-                _receipt_for(
-                    dependencies, digests, day, frame_day_digests(group, "option_greeks").get(day)
-                ),
-            )
-        # Rewriting an earlier window must not pull the watermark back.
-        latest = frame["trade_date"].max()
-        previous = state.get_date("option_greeks")
-        state.set_date("option_greeks", latest if previous is None else max(previous, latest))
+    for (day,), group in frame.partition_by("trade_date", as_dict=True).items():
+        label = f"trade_date={day.isoformat()}"
+        # An unchanged partition keeps its published rows and their fetched_at;
+        # a receipt of the new frame then never matched the lake, so every
+        # session read as stale and the whole history was recomputed daily.
+        applied = output.write(label, group, "part-000.parquet")
+        stored = group if applied else output.rows(label)
+        write_json_atomic(
+            _receipt(config, day),
+            _receipt_for(
+                dependencies,
+                digests,
+                day,
+                frame_day_digests(stored, "option_greeks").get(day),
+            ),
+        )
     counts = frame["status"].value_counts().sort("status")
     return {
         "rows": frame.height,

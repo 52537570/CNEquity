@@ -13,14 +13,14 @@ import httpx
 import polars as pl
 
 from cnequity._lazy import lazy_module
-from cnequity.adapters.cni.index_announcements import (
+from cnequity.datasets.index_constituents.cni_announcements import (
     parse_announcement,
     parse_change_workbook,
     parse_named_merger,
     parse_reviewed_legacy_table,
     reconstruct_membership,
 )
-from cnequity.adapters.exchange.index_notices import (
+from cnequity.datasets.index_constituents.index_notices import (
     parse_star50_adjustment,
     parse_star50_attachment,
     parse_star50_effective_date,
@@ -28,17 +28,14 @@ from cnequity.adapters.exchange.index_notices import (
     parse_star50_no_change_date,
     parse_star50_opening,
 )
-from cnequity.domain.contracts import contract_fingerprint, dataset_contract
 from cnequity.domain.datasets import granularity_for_dataset
-from cnequity.domain.http_policy import record_http_response
-from cnequity.domain.partitions import partition_value
-from cnequity.domain.rate_limit import source_request
 from cnequity.domain.schemas import data_version_for, with_provenance
-from cnequity.file_lock import lake_mutation_lock
-from cnequity.quality.publication import check_repair_publication
-from cnequity.storage.parquet import CuratedWriter
+from cnequity.sources import leased
+from cnequity.storage.lake_write import planned_on
 from cnequity.storage.raw_archive import RawPayloadArchive
+from cnequity.storage.repairs.publish import PartitionRewrite
 from cnequity.storage.revisions import RevisionStore
+from equitylake_core.partitions import partition_value
 
 pd = lazy_module("pandas")
 
@@ -46,14 +43,15 @@ DATASET = "index_constituents"
 
 
 def _catalog(index_symbol="399001.SZ"):
-    supported = {"399001.SZ": ("cni", 500), "000688.SH": ("exchange", 50)}
+    supported = {
+        "399001.SZ": ("cnequity.datasets.index_constituents", 500),
+        "000688.SH": ("cnequity.datasets.index_constituents", 50),
+    }
     if index_symbol not in supported:
         raise ValueError("unsupported reviewed index")
     package, size = supported[index_symbol]
     catalog = json.loads(
-        resources.files(f"cnequity.adapters.{package}")
-        .joinpath(f"seeds/{index_symbol[:6]}-history.json")
-        .read_text()
+        resources.files(package).joinpath(f"seeds/{index_symbol[:6]}-history.json").read_text()
     )
     if (
         catalog.get("schema_version") != 1
@@ -75,10 +73,9 @@ def _matches(record, spec):
 
 
 def _payload(config, archive, client, spec, *, refresh, run_id):
-    directory = config.meta_root / "raw" / DATASET / f"source={spec['source']}"
-    for path in sorted(directory.glob(f"captured_date=*/{spec['sha256']}*.json"), reverse=True):
+    observations = archive.sidecars(DATASET, spec["source"], name_glob=f"{spec['sha256']}*.json")
+    for _path, record in reversed(observations):
         try:
-            record = json.loads(path.read_text())
             if _matches(record, spec):
                 payload = archive.read(record)
                 datetime.fromisoformat(record["captured_at"])
@@ -88,9 +85,9 @@ def _payload(config, archive, client, spec, *, refresh, run_id):
     if refresh:
         if not config.sources.get(spec["source"], True):
             raise ValueError(f"{spec['source']} source disabled")
-        with source_request(config, spec["source"]):
-            response = client.get(spec["url"], params=spec["request_params"])
-            record_http_response(config, spec["source"], response)
+        response = leased.ask(
+            config, spec["source"], lambda: client.get(spec["url"], params=spec["request_params"])
+        )
         response.raise_for_status()
         payload = response.content
         # Archive changed responses too; they are evidence of a source change,
@@ -309,80 +306,53 @@ def repair_index_history(config, *, index_symbol="399001.SZ", apply=False, refre
         "source_receipts": receipts,
         "failures": [],
     }
-    with lake_mutation_lock(config.meta_root) if apply else nullcontext():
+    with planned_on(config) if apply else nullcontext():
         store = RevisionStore(config.meta_root, config.curated_root, config.derived_root)
-        if apply:
-            store.ensure_current(DATASET)
-        base = store.current_root(DATASET)
-        files = list(base.rglob("*.parquet")) if base is not None and base.exists() else []
-        before = (
-            pl.concat([pl.read_parquet(path) for path in files], how="diagonal_relaxed")
-            if files
-            else rows.clear()
-        )
-        try:
-            merged, removed, weighted = _replacement(
-                before, rows, symbol=catalog["index_symbol"], start=start, end=end
+        with PartitionRewrite(config, store, DATASET, run_id=run_id, apply=apply) as rewrite:
+            # Each partition as it is stored. An old generation file may hold
+            # rows of another month, so the stored content is compared, not
+            # the logical date slice: skipping its write would leave removed
+            # members behind and duplicate retained rows.
+            physical = {}
+            for label in rewrite.labels():
+                if not label.startswith("as_of_date="):
+                    raise ValueError("index history requires the registered partition layout")
+                stored = rewrite.rows(label)
+                if stored is not None:
+                    physical[label.removeprefix("as_of_date=")] = stored
+            before = (
+                pl.concat(list(physical.values()), how="diagonal_relaxed")
+                if physical
+                else rows.clear()
             )
-        except ValueError as exc:
-            report["failures"].append({"error": str(exc)})
-            return report
-        report.update(replaced_range_rows=removed, retained_weighted_rows=weighted)
-        fields = ["index_symbol", "symbol", "as_of_date", "weight", "source", "data_version"]
-        if before.select(fields).sort(fields).equals(merged.select(fields).sort(fields)):
-            report["note"] = "reviewed history already present"
-            return report
-        if not apply:
-            return report
-        store.materialize_current(DATASET)
-        writer = CuratedWriter(config.curated_root)
-        granularity = granularity_for_dataset(DATASET)
-        staged = merged.with_columns(
-            pl.col("as_of_date")
-            .map_elements(lambda day: partition_value(day, granularity), return_dtype=pl.String)
-            .alias("_partition")
-        )
-        physical = {}
-        for path in files:
-            directory = path.relative_to(base).parts[0]
-            if not directory.startswith("as_of_date="):
-                raise ValueError("index history requires the registered partition layout")
-            value = directory.removeprefix("as_of_date=")
-            physical.setdefault(value, []).append(pl.read_parquet(path))
-        # Compare physical contents, not just their logical date slice. An old
-        # file may contain rows belonging to another month; skipping its write
-        # would leave removed members behind and duplicate retained rows.
-        affected = sorted(set(physical) | set(staged["_partition"]))
-        changed = []
-        for value in affected:
-            partition = staged.filter(pl.col("_partition") == value).drop("_partition")
-            old = (
-                pl.concat(physical[value], how="diagonal_relaxed")
-                if value in physical
-                else before.clear()
-            )
-            if old.select(fields).sort(fields).equals(partition.select(fields).sort(fields)):
-                continue
-            changed.append(
-                writer.write_partition(
-                    DATASET, "as_of_date", value, partition, "part-merged.parquet"
+            try:
+                merged, removed, weighted = _replacement(
+                    before, rows, symbol=catalog["index_symbol"], start=start, end=end
                 )
+            except ValueError as exc:
+                report["failures"].append({"error": str(exc)})
+                return report
+            report.update(replaced_range_rows=removed, retained_weighted_rows=weighted)
+            fields = ["index_symbol", "symbol", "as_of_date", "weight", "source", "data_version"]
+            if before.select(fields).sort(fields).equals(merged.select(fields).sort(fields)):
+                report["note"] = "reviewed history already present"
+                return report
+            if not apply:
+                return report
+            granularity = granularity_for_dataset(DATASET)
+            staged = merged.with_columns(
+                pl.col("as_of_date")
+                .map_elements(lambda day: partition_value(day, granularity), return_dtype=pl.String)
+                .alias("_partition")
             )
-        publication = check_repair_publication(config, DATASET, run_id, changed)
-        contract = dataset_contract(DATASET)
-        revision = store.commit(
-            DATASET,
-            run_id=run_id,
-            changed_files=changed,
-            schema_version=int(contract["schema_version"]),
-            contract_fingerprint=contract_fingerprint(contract),
-            metadata={
-                "reason": "reviewed_official_index_history",
-                **report,
-                "publication_audit": publication["report_path"],
-            },
-        )
-        if revision is None:
+            for value in sorted(set(physical) | set(staged["_partition"])):
+                partition = staged.filter(pl.col("_partition") == value).drop("_partition")
+                old = physical.get(value, before.clear())
+                if old.select(fields).sort(fields).equals(partition.select(fields).sort(fields)):
+                    continue
+                rewrite.replace(f"as_of_date={value}", partition)
+            published = rewrite.publish({"reason": "reviewed_official_index_history", **report})
+        if published is None:
             raise RuntimeError("index history repair produced no revision")
-        report.update(applied=True, revision=revision.revision)
+        report.update(applied=True, revision=published["revision"])
         return report

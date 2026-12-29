@@ -14,7 +14,8 @@ import duckdb
 import polars as pl
 import pytest
 
-from cnequity.domain.canonical import EVIDENCE_RULES, dedupe_by_primary_key
+from cnequity.domain.canonical import dedupe_by_primary_key
+from cnequity.domain.datasets import DATASETS
 from cnequity.domain.schemas import DATASET_SCHEMAS, PRIMARY_KEYS, validate_dataframe
 from cnequity.query.views import _view_select_sql
 
@@ -117,6 +118,16 @@ def test_unranked_sources_tie_break_by_name(tmp_path):
     )
 
 
+# Rows written before financial_statement_items schema v2: evidence follows the source.
+_PRE_V2_FSI = {
+    "statement_type": "income",
+    "item_code": "revenue",
+    "consolidation": None,
+    "vintage_kind": None,
+    "evidence": None,
+}
+
+
 def test_issuer_original_outranks_a_later_backfill(tmp_path):
     _assert_same(
         tmp_path,
@@ -124,13 +135,38 @@ def test_issuer_original_outranks_a_later_backfill(tmp_path):
         [
             {
                 "symbol": "600519.SH",
+                **_PRE_V2_FSI,
                 "item_value": 1.0,
                 "source": "cninfo_original",
                 "fetched_at": T1,
             },
-            {"symbol": "600519.SH", "item_value": 2.0, "source": "em_backfill", "fetched_at": T2},
+            {
+                "symbol": "600519.SH",
+                **_PRE_V2_FSI,
+                "item_value": 2.0,
+                "source": "em_backfill",
+                "fetched_at": T2,
+            },
         ],
         source=["cninfo_original"],
+    )
+
+
+def test_stated_evidence_outranks_the_source_name(tmp_path):
+    _assert_same(
+        tmp_path,
+        "financial_statement_items",
+        [
+            {**_PRE_V2_FSI, "item_value": 1.0, "source": "eastmoney", "fetched_at": T2},
+            {
+                **_PRE_V2_FSI,
+                "item_value": 2.0,
+                "source": "eastmoney",
+                "evidence": 3,
+                "fetched_at": T1,
+            },
+        ],
+        item_value=[2.0],
     )
 
 
@@ -197,9 +233,11 @@ def test_a_winners_own_previous_close_is_kept(tmp_path):
     )
 
 
-@pytest.mark.parametrize("dataset", sorted(EVIDENCE_RULES))
+@pytest.mark.parametrize(
+    "dataset", sorted(n for n, s in DATASETS.items() if s.canonical.evidence_rule)
+)
 def test_every_evidence_rule_has_both_forms(dataset):
     """A rule present in one read path only would be a silent divergence."""
-    rule = EVIDENCE_RULES[dataset]
+    rule = DATASETS[dataset].canonical.evidence_rule
     schema = pl.Schema(DATASET_SCHEMAS[dataset])
     assert (rule.polars(schema) is None) == (rule.sql(schema.names()) is None)

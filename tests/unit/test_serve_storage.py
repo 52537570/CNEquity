@@ -1,35 +1,38 @@
 """Browser approvals and deletion safety on isolated, tiny local lakes."""
 
 import json
+import shutil
 import time
+from datetime import date
 
-import polars as pl
 import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
+from tests.catalog_seed import publish_rows
+from tests.unit.test_lake_write import _bars
 
 from cnequity.cli.main import cli
 from cnequity.config import Config
 from cnequity.serve.app import create_app
 from cnequity.storage.lifecycle import LifecycleStore, digest
-from cnequity.storage.revisions import RevisionStore
+
+DAY = date(2024, 6, 18)
+
+
+@pytest.fixture(scope="module")
+def _web_template(tmp_path_factory):
+    root = tmp_path_factory.mktemp("serve-storage-template") / "lake"
+    cfg = Config(data_root=root)
+    for i in range(7):
+        publish_rows(cfg, "daily_bars", _bars(DAY, {"600000.SH": float(i)}), run_id=str(i))
+    return root
 
 
 @pytest.fixture
-def web(tmp_path, monkeypatch):
-    cfg = Config(data_root=tmp_path / "lake")
-    writer = RevisionStore(cfg.meta_root, cfg.curated_root)
-    source = cfg.curated_root / "daily_bars/part.parquet"
-    source.parent.mkdir(parents=True)
-    for i in range(7):
-        pl.DataFrame({"close": [float(i)]}).write_parquet(source)
-        writer.commit(
-            "daily_bars",
-            run_id=str(i),
-            changed_files=[source],
-            schema_version=1,
-            contract_fingerprint="test",
-        )
+def web(tmp_path, monkeypatch, _web_template):
+    lake_root = tmp_path / "lake"
+    shutil.copytree(_web_template, lake_root)
+    cfg = Config(data_root=lake_root)
     store = LifecycleStore(cfg.meta_root)
     store.import_manifest(
         {
@@ -41,7 +44,16 @@ def web(tmp_path, monkeypatch):
         }
     )
     client = TestClient(create_app(cfg), base_url="http://127.0.0.1")
-    return client, cfg, store, writer
+    return client, cfg, store
+
+
+def serving(cfg) -> tuple[str, list[float]]:
+    """The current revision of daily_bars, and the closes a reader sees."""
+    from cnequity.query import catalog_read, load
+
+    current = next(o for o in LifecycleStore(cfg.meta_root).inventory() if o["current"])
+    catalog_read.close_all()
+    return current["object_id"], load("daily_bars", config=cfg)["close"].to_list()
 
 
 def headers(client):
@@ -59,6 +71,12 @@ def wait(client, response):
         assert time.monotonic() < deadline, job
         time.sleep(0.01)
         job = client.get(f"/api/storage/jobs/{job['job_id']}").json()
+    return job
+
+
+def completed(job):
+    """*job*, finished; a failure shows the job's own error, not just its status."""
+    assert job["status"] == "complete", job.get("error") or job
     return job
 
 
@@ -93,57 +111,52 @@ def confirm(client, job, **changes):
 
 
 def test_reading_and_review_never_delete_then_explicit_confirmation_does(web):
-    client, cfg, store, writer = web
-    current = writer.current_root("daily_bars")
-    contents = (current / "part.parquet").read_bytes()
+    client, cfg, store = web
+    before = serving(cfg)
     original = store.registry()
     for _ in range(2):
         summary = client.get("/api/storage").json()
         assert summary["keep"] == 5 and summary["automatic_retention"] is True
         assert sum(o["status"] == "scheduled" for o in summary["objects"]) == 2
-        assert sum(o["status"] == "protected" for o in summary["objects"]) == 6
+        assert sum(o["status"] == "protected" for o in summary["objects"]) == 5
         in_use = [o for o in summary["objects"] if o["current"]]
         assert len(in_use) == 1
         assert in_use[0]["kind"] == "revisions"
         assert "current_generation" in in_use[0]["reasons"]
-        assert sum(o["kind"] == "revisions" and not o["current"] for o in summary["objects"]) == 7
+        assert sum(o["kind"] == "revisions" and not o["current"] for o in summary["objects"]) == 6
     assert store.registry() == original
     job = review(client)
     assert len(job["objects"]) == 2
-    assert len(store.inspect()["objects"]) == 8
+    assert len(store.inspect()["objects"]) == 7
     assert confirm(client, job, confirmed=False).status_code == 409
     assert confirm(client, job, maintenance_confirmed=False).status_code == 409
     assert confirm(client, job, confirmation_token="wrong").status_code == 409
     assert confirm(client, job, confirmed="true").status_code == 422
     result = wait(client, confirm(client, job))
     assert result["status"] == "complete", result
-    assert len(store.inspect()["objects"]) == 6
-    assert (current / "part.parquet").read_bytes() == contents
-    assert writer.current_root("daily_bars") == current
+    assert len(store.inspect()["objects"]) == 5
+    assert serving(cfg) == before
     assert confirm(client, job).status_code == 409
     assert not client.app.state.storage_maintenance.gate.closed
 
 
 def test_operator_can_delete_selected_history_and_the_result_reports_space(web):
-    client, _, store, writer = web
-    current = writer.current_root("daily_bars")
-    contents = (current / "part.parquet").read_bytes()
+    client, cfg, store = web
+    before = serving(cfg)
     summary = client.get("/api/storage").json()
     recent = [
         o for o in summary["objects"] if not o["current"] and o["reasons"] == ["recent_generation"]
     ]
     assert len(recent) >= 2
     live = next(o for o in summary["objects"] if o["current"])
-    legacy = next(o for o in summary["objects"] if "unreceipted_generation" in o["reasons"])
     assert review(client, object_ids=[live["object_id"]])["status"] == "error"
-    assert review(client, object_ids=[legacy["object_id"]])["status"] == "error"
     mark = {"kind": "revisions", "phase": "mark", "object_ids": [recent[0]["object_id"]]}
     assert (
         client.post("/api/storage/reviews", headers=headers(client), json=mark).status_code == 422
     )
     store.hold(recent[0]["object_id"], "audit")
     assert review(client, object_ids=[recent[0]["object_id"]])["status"] == "error"
-    assert len(store.inspect()["objects"]) == 8
+    assert len(store.inspect()["objects"]) == 7
 
     job = review(client, object_ids=[recent[1]["object_id"]])
     assert job["status"] == "ready", job
@@ -155,9 +168,8 @@ def test_operator_can_delete_selected_history_and_the_result_reports_space(web):
     assert journal["logical_bytes_deleted"] == recent[1]["logical_bytes"]
     assert isinstance(journal["filesystem_free_bytes_before"], int)
     assert isinstance(journal["filesystem_free_bytes_after"], int)
-    assert len(store.inspect()["objects"]) == 7
-    assert (current / "part.parquet").read_bytes() == contents
-    assert writer.current_root("daily_bars") == current
+    assert len(store.inspect()["objects"]) == 6
+    assert serving(cfg) == before
 
     summary = client.get("/api/storage").json()
     unmarked = next(o for o in summary["objects"] if o["status"] == "scheduled" and can_pick(o))
@@ -167,7 +179,7 @@ def test_operator_can_delete_selected_history_and_the_result_reports_space(web):
     assert result["status"] == "complete", result
     assert result["result"]["logical_bytes_deleted"] == unmarked["logical_bytes"]
     assert unmarked["object_id"] not in {o["object_id"] for o in store.inspect()["objects"]}
-    assert (current / "part.parquet").read_bytes() == contents
+    assert serving(cfg) == before
 
 
 def can_pick(obj):
@@ -191,8 +203,8 @@ def staged_run(cfg, *, incomplete=False):
 
 
 def test_staging_browser_confirmation_is_selected_and_leaves_incomplete_batches(web):
-    client, cfg, _, writer = web
-    current = writer.current_root("daily_bars")
+    client, cfg, _ = web
+    before = serving(cfg)
     selected, path = staged_run(cfg)
     other, other_path = staged_run(cfg)
     incomplete, unfinished_path = staged_run(cfg, incomplete=True)
@@ -216,7 +228,7 @@ def test_staging_browser_confirmation_is_selected_and_leaves_incomplete_batches(
     assert result["result"]["logical_bytes_deleted"] == len(b"retained staging bytes")
     assert result["result"]["items"] == {f"daily_bars/run_id={selected}": "deleted"}
     assert not path.exists() and other_path.exists() and unfinished_path.exists()
-    assert writer.current_root("daily_bars") == current
+    assert serving(cfg) == before
     assert f"staging/{other}" in {
         o["object_id"] for o in client.get("/api/storage").json()["objects"]
     }
@@ -232,15 +244,14 @@ def test_staging_browser_confirmation_is_selected_and_leaves_incomplete_batches(
         "resume",
         "run_lock",
         "symlink",
-        "reference",
         "lake_identity",
     ],
 )
 def test_staging_rechecks_all_selected_objects_before_deletion(web, change):
-    from cnequity.file_lock import exclusive_lock
     from cnequity.orchestrator.manifest import Manifest
+    from equitylake_core.lock import LockLevel, exclusive_lock
 
-    client, cfg, store, _ = web
+    client, cfg, store = web
     first, first_path = staged_run(cfg)
     second, path = staged_run(cfg)
     job = review(client, kind="staging", object_ids=[f"staging/{first}", f"staging/{second}"])
@@ -256,19 +267,12 @@ def test_staging_rechecks_all_selected_objects_before_deletion(web, change):
         Manifest(cfg.manifest_path).resume_run(second)
     elif change == "symlink":
         (path / "link").symlink_to(first_path, target_is_directory=True)
-    elif change == "reference":
-        registered = cfg.data_root / "research"
-        registered.mkdir()
-        registry = store.registry()
-        registry["reference_roots"] = [{"path": str(registered), "exclude": []}]
-        store._save(registry)
-        (registered / "new-reference.json").write_text("{}")
     elif change == "lake_identity":
         registry = store.registry()
         registry["lake_id"] = "another-lake"
         store._save(registry)
     else:
-        lock = exclusive_lock(cfg.meta_root / "locks" / f"{second}.lock")
+        lock = exclusive_lock(cfg.meta_root / "locks" / f"{second}.lock", level=LockLevel.JOB)
         lock.__enter__()
     try:
         result = wait(client, confirm(client, job))
@@ -282,7 +286,7 @@ def test_staging_rechecks_all_selected_objects_before_deletion(web, change):
 def test_staging_interrupted_deletion_requires_fresh_browser_review_and_resumes(web, monkeypatch):
     from cnequity.storage.lifecycle.staging import StagingRetirement
 
-    client, cfg, _, _ = web
+    client, cfg, _ = web
     run_id, path = staged_run(cfg)
     (path / "other.parquet").write_bytes(b"more bytes")
     job = review(client, kind="staging", object_ids=[f"staging/{run_id}"])
@@ -315,7 +319,7 @@ def test_staging_interrupted_deletion_requires_fresh_browser_review_and_resumes(
 
 
 def test_staging_orphans_and_linked_content_are_not_browser_deletable(web):
-    client, cfg, _, _ = web
+    client, cfg, _ = web
     orphan = cfg.staging_root / "daily_bars/run_id=orphan"
     orphan.mkdir(parents=True)
     (orphan / "part").write_bytes(b"keep")
@@ -332,7 +336,7 @@ def test_staging_purge_requires_import_and_rejects_paths_outside_selected_run(we
     from cnequity.storage.lifecycle import LifecycleError
     from cnequity.storage.lifecycle.staging import StagingRetirement
 
-    _, cfg, store, _ = web
+    _, cfg, store = web
     _, path = staged_run(cfg)
     retirement = StagingRetirement(cfg)
     plan = retirement.plan()
@@ -359,16 +363,16 @@ def test_staging_purge_requires_import_and_rejects_paths_outside_selected_run(we
     ],
 )
 def test_origin_and_csrf_required(web, bad):
-    client, _, store, _ = web
+    client, _, store = web
     supplied = {} if not bad else headers(client) | bad
     response = client.post("/api/storage/reviews", headers=supplied, json={"kind": "revisions"})
     assert response.status_code == 403
     assert not client.app.state.storage_maintenance.jobs
-    assert len(store.inspect()["objects"]) == 8
+    assert len(store.inspect()["objects"]) == 7
 
 
 def test_dns_rebinding_and_remote_auth(web):
-    client, cfg, _, _ = web
+    client, cfg, _ = web
     assert client.get("/api/storage", headers={"Host": "evil.example"}).status_code == 403
     remote = TestClient(create_app(cfg, token="secret"), base_url="http://remote.example")
     assert remote.get("/api/storage").status_code == 401
@@ -376,27 +380,27 @@ def test_dns_rebinding_and_remote_auth(web):
 
 
 def test_stale_review_fails_without_deletion(web):
-    client, _, store, _ = web
+    client, _, store = web
     job = review(client)
     store.hold(job["objects"][0]["object_id"], "new dependency")
     result = wait(client, confirm(client, job))
     assert result["status"] == "error"
-    assert len(store.inspect()["objects"]) == 8
+    assert len(store.inspect()["objects"]) == 7
     assert not client.app.state.storage_maintenance.gate.closed
 
 
 def test_expired_confirmation_and_restart_are_rejected(web):
-    client, cfg, store, _ = web
+    client, cfg, store = web
     job = review(client)
     client.app.state.storage_maintenance.jobs[job["job_id"]]["_expires"] = 0
     assert confirm(client, job).status_code == 409
     restarted = TestClient(create_app(cfg), base_url="http://127.0.0.1")
     assert confirm(restarted, job).status_code == 409
-    assert len(store.inspect()["objects"]) == 8
+    assert len(store.inspect()["objects"]) == 7
 
 
 def test_execution_drains_reads_and_blocks_new_ones_but_keeps_shell_available(web):
-    client, _, _, _ = web
+    client, _, _ = web
     assert client.get("/api/storage").status_code == 200
     job = review(client)
     gate = client.app.state.storage_maintenance.gate
@@ -419,12 +423,28 @@ def test_execution_drains_reads_and_blocks_new_ones_but_keeps_shell_available(we
         )
     finally:
         gate.leave()
-    assert wait(client, response)["status"] == "complete"
+    completed(wait(client, response))
+
+
+def test_an_outcome_shows_only_once_the_service_is_free_again(web, monkeypatch):
+    """A page that saw "ready" too early was told another operation was running."""
+    client, _, _ = web
+    service = client.app.state.storage_maintenance
+    reopen = service.gate.reopen
+    shown = []
+
+    def recorded():
+        shown.append([job["status"] for job in service.jobs.values()])
+        reopen()
+
+    monkeypatch.setattr(service.gate, "reopen", recorded)
+    completed(wait(client, confirm(client, review(client))))
+    assert shown == [["checking"], ["ready", "executing"]]
 
 
 def test_there_is_no_mark_phase_and_a_review_needs_a_selection(web):
     """The seven-day mark phase was retired: deletion is always of chosen versions."""
-    client, _, store, _ = web
+    client, _, store = web
     for body in ({"kind": "revisions", "phase": "mark"}, {"kind": "revisions"}):
         response = client.post("/api/storage/reviews", headers=headers(client), json=body)
         if response.status_code == 202:
@@ -432,11 +452,11 @@ def test_there_is_no_mark_phase_and_a_review_needs_a_selection(web):
         else:
             assert response.status_code == 422
     assert "pending" not in store.registry()
-    assert len(store.inspect()["objects"]) == 8
+    assert len(store.inspect()["objects"]) == 7
 
 
 def test_marks_from_the_retired_phase_are_dropped(web):
-    client, _, store, _ = web
+    client, _, store = web
     value = store.registry()
     value["pending"] = {"revision/daily_bars/gone": {"not_before": "2026-10-05T00:00:00+00:00"}}
     store._save(value)
@@ -448,7 +468,7 @@ def test_marks_from_the_retired_phase_are_dropped(web):
 def test_registered_experiments_from_older_versions_are_left_alone(web, tmp_path):
     """Experiment retirement is gone; a registry that still lists one must load,
     show no experiment row and offer no way to delete its directory."""
-    client, _, store, _ = web
+    client, _, store = web
     source = tmp_path / "cne-old"
     source.mkdir()
     value = store.registry()
@@ -483,7 +503,7 @@ def test_registered_experiments_from_older_versions_are_left_alone(web, tmp_path
 
 
 def test_failed_review_does_not_leave_service_busy(web, monkeypatch):
-    client, _, _, _ = web
+    client, _, _ = web
     service = client.app.state.storage_maintenance
 
     def fail(**kwargs):
@@ -495,7 +515,7 @@ def test_failed_review_does_not_leave_service_busy(web, monkeypatch):
 
 
 def test_clean_without_dry_run_never_requests_deletion(web, monkeypatch):
-    client, cfg, _, _ = web
+    client, cfg, _ = web
     import cnequity.cli.maintain_cmds as commands
 
     monkeypatch.setattr(commands, "_cfg", lambda _: cfg)
@@ -516,7 +536,7 @@ def test_clean_without_dry_run_never_requests_deletion(web, monkeypatch):
 
 
 def test_dashboard_cannot_be_framed_for_clickjacking(web):
-    client, _, _, _ = web
+    client, _, _ = web
     response = client.get("/")
     assert response.headers["content-security-policy"] == "frame-ancestors 'none'"
     assert response.headers["x-frame-options"] == "DENY"
@@ -524,18 +544,23 @@ def test_dashboard_cannot_be_framed_for_clickjacking(web):
 
 
 def test_partial_failure_needs_another_web_review_and_confirmation(web, monkeypatch):
-    import cnequity.storage.lifecycle.purge as purge
+    from equitylake_core.catalog import Catalog
 
-    client, _, store, _ = web
+    client, _, store = web
     job = review(client)
+    execute = Catalog.execute
 
-    def fail(path):
-        next(path.rglob("*.parquet")).unlink()
-        raise OSError("injected partial deletion")
+    def fail(self, sql, *args, **kwargs):
+        if "ducklake_expire_snapshots" in sql:
+            raise OSError("injected failure")
+        return execute(self, sql, *args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(purge.shutil, "rmtree", fail)
-        assert wait(client, confirm(client, job))["status"] == "error"
+        patch.setattr(Catalog, "execute", fail)
+        failed = wait(client, confirm(client, job))
+    assert failed["status"] == "error"
+    assert "injected failure" in failed["error"]
+    assert len(store.inspect()["objects"]) == 7
     summary = client.get("/api/storage").json()
     assert summary["unfinished"] == [{"kind": "revisions", "plan_id": job["plan_id"]}]
     assert review(client)["status"] == "error"
@@ -543,15 +568,15 @@ def test_partial_failure_needs_another_web_review_and_confirmation(web, monkeypa
     assert retry["status"] == "ready" and retry["resuming"]
     assert retry["objects"] == job["objects"]
     assert confirm(client, retry, confirmed=False).status_code == 409
-    assert wait(client, confirm(client, retry))["status"] == "complete"
-    assert len(store.inspect()["objects"]) == 6
+    completed(wait(client, confirm(client, retry)))
+    assert len(store.inspect()["objects"]) == 5
 
 
 def test_background_scan_holds_the_same_maintenance_gate(web, monkeypatch):
     from threading import Event
     from types import SimpleNamespace
 
-    client, _, _, _ = web
+    client, _, _ = web
     view = client.app.state.view
     gate = client.app.state.storage_maintenance.gate
     entered, release, finished = Event(), Event(), Event()

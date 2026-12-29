@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import sys
 from datetime import date
 
 import polars as pl
 import pytest
 
-from cnequity.orchestrator.worker_pool import _hms
 from cnequity.run_scope import set_backfill
+from cnequity.steps.bars.worker_pool import _hms
 
 
 def _one_bar() -> pl.DataFrame:
@@ -31,7 +32,7 @@ def test_durations_read_as_durations():
 def test_progress_is_logged_per_batch(caplog, config, monkeypatch):
     """One line per batch, from the parent, so serial and pooled runs read the
     same way."""
-    from cnequity.orchestrator import worker_pool
+    from cnequity.steps.bars import worker_pool
 
     monkeypatch.setattr(
         worker_pool,
@@ -45,7 +46,7 @@ def test_progress_is_logged_per_batch(caplog, config, monkeypatch):
 
     config.workers = 1
     config.batch_size = 1
-    with caplog.at_level(logging.INFO, logger="cnequity.orchestrator.worker_pool"):
+    with caplog.at_level(logging.INFO, logger="cnequity.steps.bars.worker_pool"):
         worker_pool.fetch_daily_bars_parallel(
             config,
             ["600519.SH", "000001.SZ", "300750.SZ"],
@@ -64,7 +65,7 @@ def test_progress_is_logged_per_batch(caplog, config, monkeypatch):
 
 def test_a_failed_batch_still_advances_the_counter(caplog, config, monkeypatch):
     """Otherwise a run with failures looks stalled at 4/54 forever."""
-    from cnequity.orchestrator import worker_pool
+    from cnequity.steps.bars import worker_pool
 
     def _boom(*a, **k):
         raise ConnectionError("source down")
@@ -72,7 +73,7 @@ def test_a_failed_batch_still_advances_the_counter(caplog, config, monkeypatch):
     monkeypatch.setattr(worker_pool, "fetch_daily_bars", _boom)
     config.workers = 1
     config.batch_size = 1
-    with caplog.at_level(logging.INFO, logger="cnequity.orchestrator.worker_pool"):
+    with caplog.at_level(logging.INFO, logger="cnequity.steps.bars.worker_pool"):
         out = worker_pool.fetch_daily_bars_parallel(
             config,
             ["600519.SH", "000001.SZ"],
@@ -113,7 +114,7 @@ def test_scale_is_announced_before_the_first_batch_lands(caplog, config, monkeyp
     per-symbol sweep, which is the surprise behind every one-day backfill that
     ran for half an hour.
     """
-    from cnequity.orchestrator import worker_pool
+    from cnequity.steps.bars import worker_pool
 
     monkeypatch.setattr(worker_pool, "fetch_daily_bars", lambda *a, **k: _one_bar())
     monkeypatch.setattr(worker_pool, "normalize_with_source", lambda df, *a, **k: df)
@@ -121,7 +122,7 @@ def test_scale_is_announced_before_the_first_batch_lands(caplog, config, monkeyp
 
     config.workers = 1
     config.batch_size = 2
-    with caplog.at_level(logging.INFO, logger="cnequity.orchestrator.worker_pool"):
+    with caplog.at_level(logging.INFO, logger="cnequity.steps.bars.worker_pool"):
         worker_pool.fetch_daily_bars_parallel(
             config,
             ["600519.SH", "000001.SZ", "300750.SZ"],
@@ -194,7 +195,7 @@ def test_heartbeat_adds_what_a_step_says_it_is_waiting_on(caplog):
 
 def test_daily_bars_heartbeat_names_the_quietest_batch(config):
     from cnequity.orchestrator.manifest import Manifest
-    from cnequity.orchestrator.worker_pool import _describe_in_flight
+    from cnequity.steps.bars.worker_pool import _describe_in_flight
     from cnequity.storage.layout import init_data_layout
 
     init_data_layout(config)
@@ -257,16 +258,169 @@ def test_sigusr1_dumps_the_stack_of_a_blocked_run():
     assert "stuck_in_this_frame" in stderr
 
 
+_BUSY = """
+import json, re, sys, threading, time
+from cnequity.progress import enable_stack_dumps
+def deep(n, **k):
+    return json.dumps({"a": [n] * 5}) if n <= 0 else deep(n - 1, **k)
+def gen(n):
+    for i in range(n):
+        yield re.sub("a", "b", "aaa" * 3)
+def work():
+    while True:
+        deep(40, x=1); list(gen(50)); [deep(5) for _ in range(5)]
+assert enable_stack_dumps()
+for _ in range(6):
+    threading.Thread(target=work, daemon=True).start()
+print("ready", flush=True)
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no SIGUSR1")
+def test_a_busy_run_survives_being_asked_where_it_is():
+    """The C handler of ``faulthandler.register`` read running frames and crashed the run.
+
+    Every one of six busy processes died within three signals (2026-12-25).
+    """
+    import signal
+    import subprocess
+    import time
+
+    code = _BUSY + "threading.Event().wait(60)\n"
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        assert proc.stdout.readline().strip() == "ready"
+        for _ in range(20):
+            proc.send_signal(signal.SIGUSR1)
+            time.sleep(0.05)
+        assert proc.poll() is None
+    finally:
+        proc.kill()
+        _, stderr = proc.communicate(timeout=10)
+    assert "in work" in stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no SIGUSR1")
+@pytest.mark.parametrize(
+    "hold",
+    [
+        # A C call that returns to no bytecode until it is over.
+        "import hashlib; hashlib.pbkdf2_hmac('sha256', b'a', b'b', 50_000_000)",
+        # An event loop takes the wakeup descriptor over.
+        "import asyncio; asyncio.run(asyncio.sleep(2))",
+    ],
+    ids=["inside C code", "inside an event loop"],
+)
+def test_stacks_are_dumped_whatever_holds_the_main_thread(hold):
+    import signal
+    import subprocess
+    import time
+
+    code = (
+        "from cnequity.progress import enable_stack_dumps\n"
+        "assert enable_stack_dumps()\n"
+        "def stuck_in_this_frame():\n"
+        "    print('ready', flush=True)\n"
+        f"    {hold}\n"
+        "stuck_in_this_frame()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        assert proc.stdout.readline().strip() == "ready"
+        time.sleep(0.5)
+        proc.send_signal(signal.SIGUSR1)
+        time.sleep(0.5)
+        assert proc.poll() is None
+    finally:
+        proc.kill()
+        _, stderr = proc.communicate(timeout=10)
+    assert stderr.count("stuck_in_this_frame") == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows names the trigger file, not SIGUSR1")
 def test_heartbeat_says_how_to_dump_stacks_once(caplog, monkeypatch):
     from cnequity import progress
 
     monkeypatch.setattr(progress, "_stack_dumps", True)
     monkeypatch.setattr(progress, "_hinted", False)
+    monkeypatch.setattr(progress, "_STACK_HINT_AFTER_SECONDS", 0.0)
     with caplog.at_level(logging.INFO, logger="cnequity.progress"):
         with progress.step_scope("daily_bars"):
             progress._beat_once(interval_seconds=0.0)
             progress._beat_once(interval_seconds=0.0)
     assert sum("kill -USR1" in r.message for r in caplog.records) == 1
+
+
+def test_heartbeat_keeps_the_stack_hint_for_a_step_that_runs_long(caplog, monkeypatch):
+    from cnequity import progress
+
+    monkeypatch.setattr(progress, "_stack_dumps", True)
+    monkeypatch.setattr(progress, "_hinted", False)
+    with caplog.at_level(logging.INFO, logger="cnequity.progress"):
+        with progress.step_scope("cne init"):
+            assert progress._beat_once(interval_seconds=0.0)
+    assert any("still working" in r.message for r in caplog.records)
+    assert not progress._hinted
+
+
+def test_trigger_file_dumps_the_stacks_once(tmp_path):
+    """Windows has no SIGUSR1; creating the trigger file asks for the same dump."""
+    from cnequity import progress
+
+    trigger, out = tmp_path / "cne-stack-1", tmp_path / "stderr"
+    with out.open("w") as stream:
+        assert progress.dump_if_triggered(str(trigger), stream) is False
+        trigger.touch()
+        assert progress.dump_if_triggered(str(trigger), stream) is True
+    assert not trigger.exists()
+    assert "test_trigger_file_dumps_the_stacks_once" in out.read_text()
+
+
+def test_windows_heartbeat_names_the_trigger_file(caplog, monkeypatch):
+    from cnequity import progress
+
+    monkeypatch.setattr(progress.sys, "platform", "win32")
+    monkeypatch.setattr(progress, "_stack_dumps", True)
+    monkeypatch.setattr(progress, "_hinted", False)
+    monkeypatch.setattr(progress, "_STACK_HINT_AFTER_SECONDS", 0.0)
+    with caplog.at_level(logging.INFO, logger="cnequity.progress"):
+        with progress.step_scope("daily_bars"):
+            progress._beat_once(interval_seconds=0.0)
+    assert any(progress.stack_trigger_path() in r.message for r in caplog.records)
+    assert not any("kill -USR1" in r.message for r in caplog.records)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the Windows trigger watcher")
+def test_windows_trigger_file_dumps_the_stack_of_a_blocked_run(tmp_path):
+    import subprocess
+    import time
+
+    code = (
+        "import threading\n"
+        "from cnequity.progress import enable_stack_dumps\n"
+        "assert enable_stack_dumps()\n"
+        "def stuck_in_this_frame():\n"
+        "    print('ready', flush=True)\n"
+        "    threading.Event().wait(30)\n"
+        "stuck_in_this_frame()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        assert proc.stdout.readline().strip() == "ready"
+        from cnequity.progress import stack_trigger_path
+
+        open(stack_trigger_path(proc.pid), "w").close()
+        time.sleep(5)
+    finally:
+        proc.kill()
+    _, stderr = proc.communicate(timeout=10)
+    assert "stuck_in_this_frame" in stderr
 
 
 def test_heartbeat_stays_quiet_when_nothing_is_running(caplog):
@@ -307,7 +461,11 @@ def test_the_heartbeat_thread_never_calls_time_sleep():
     real_sleep = time.sleep
     progress.start_heartbeat(interval_seconds=0.05)
     try:
-        time.sleep = calls.append  # type: ignore[assignment]
+        # Only the heartbeat's own calls: a thread an earlier test left in this
+        # worker may legitimately sleep, and counting it flaked this test.
+        time.sleep = lambda seconds: (  # type: ignore[assignment]
+            calls.append(seconds) if threading.current_thread().name == "cne-heartbeat" else None
+        )
         # Several poll intervals: a sleep-throttled loop would be spinning by
         # now, and even one honest call would show up here.
         real_sleep(0.3)
@@ -341,7 +499,7 @@ def test_stop_heartbeat_lets_a_later_start_begin_again():
 
 def test_a_partial_batch_failure_reports_the_scope_not_the_batch(caplog, config, monkeypatch):
     """One missing symbol out of a hundred is not a hundred missing symbols."""
-    from cnequity.orchestrator import worker_pool
+    from cnequity.steps.bars import worker_pool
 
     def _partial(symbols, *a, **k):
         raise worker_pool.DailyBarCoverageError(
@@ -352,7 +510,7 @@ def test_a_partial_batch_failure_reports_the_scope_not_the_batch(caplog, config,
     monkeypatch.setattr(worker_pool, "fetch_daily_bars", _partial)
     config.workers = 1
     config.batch_size = 3
-    with caplog.at_level(logging.INFO, logger="cnequity.orchestrator.worker_pool"):
+    with caplog.at_level(logging.INFO, logger="cnequity.steps.bars.worker_pool"):
         out = worker_pool.fetch_daily_bars_parallel(
             config,
             ["600519.SH", "000001.SZ", "300750.SZ"],
@@ -377,7 +535,7 @@ def test_eta_waits_for_a_full_round_of_lanes(caplog, config, monkeypatch):
     """
     import itertools
 
-    from cnequity.orchestrator import worker_pool
+    from cnequity.steps.bars import worker_pool
 
     ticks = itertools.count(start=1000.0, step=0.5)
     monkeypatch.setattr(worker_pool.time, "monotonic", lambda: next(ticks))
@@ -388,7 +546,7 @@ def test_eta_waits_for_a_full_round_of_lanes(caplog, config, monkeypatch):
     monkeypatch.setattr(config, "tdx_daily_executor", lambda: "thread")
 
     config.batch_size = 1
-    with caplog.at_level(logging.INFO, logger="cnequity.orchestrator.worker_pool"):
+    with caplog.at_level(logging.INFO, logger="cnequity.steps.bars.worker_pool"):
         worker_pool.fetch_daily_bars_parallel(
             config,
             [f"60000{i}.SH" for i in range(6)],
@@ -520,7 +678,7 @@ def test_an_unresolved_key_failure_says_what_to_do(tmp_path):
 def test_a_one_session_backfill_is_told_the_window_is_free(caplog, config, monkeypatch):
     """One request returns up to 800 bars, so a month filled a day at a time
     pays for thirty sweeps and receives what one would have returned."""
-    from cnequity.orchestrator import worker_pool
+    from cnequity.steps.bars import worker_pool
 
     monkeypatch.setattr(worker_pool, "fetch_daily_bars", lambda *a, **k: _one_bar())
     monkeypatch.setattr(worker_pool, "normalize_with_source", lambda df, *a, **k: df)
@@ -528,7 +686,7 @@ def test_a_one_session_backfill_is_told_the_window_is_free(caplog, config, monke
 
     config.batch_size = 2
     set_backfill(config, active=True)
-    with caplog.at_level(logging.INFO, logger="cnequity.orchestrator.worker_pool"):
+    with caplog.at_level(logging.INFO, logger="cnequity.steps.bars.worker_pool"):
         worker_pool.fetch_daily_bars_parallel(
             config, ["600519.SH", "000001.SZ"], date(2026, 7, 31), date(2026, 7, 31), "run-8"
         )
@@ -537,7 +695,7 @@ def test_a_one_session_backfill_is_told_the_window_is_free(caplog, config, monke
 
 def test_the_daily_job_is_not_nagged_about_its_one_session(caplog, config, monkeypatch):
     """A one-session window is the daily job's whole point."""
-    from cnequity.orchestrator import worker_pool
+    from cnequity.steps.bars import worker_pool
 
     monkeypatch.setattr(worker_pool, "fetch_daily_bars", lambda *a, **k: _one_bar())
     monkeypatch.setattr(worker_pool, "normalize_with_source", lambda df, *a, **k: df)
@@ -545,7 +703,7 @@ def test_the_daily_job_is_not_nagged_about_its_one_session(caplog, config, monke
 
     config.batch_size = 2
     set_backfill(config, active=False)
-    with caplog.at_level(logging.INFO, logger="cnequity.orchestrator.worker_pool"):
+    with caplog.at_level(logging.INFO, logger="cnequity.steps.bars.worker_pool"):
         worker_pool.fetch_daily_bars_parallel(
             config, ["600519.SH", "000001.SZ"], date(2026, 7, 31), date(2026, 7, 31), "run-9"
         )
@@ -607,7 +765,7 @@ def test_fetching_commands_persist_job_logs(tmp_path, monkeypatch, command):
         ),
         "ths-official resource-sectors": (
             [],
-            "cnequity.steps.rotation.resource_sector_bars_ths_official",
+            "cnequity.steps.sector_bars.resource_sector_bars_ths_official",
         ),
     }
     argv, target = scenarios[command]
@@ -671,7 +829,7 @@ def test_a_job_log_keeps_info_under_a_host_root_at_warning(tmp_path, monkeypatch
     root.setLevel(logging.WARNING)
     package.setLevel(logging.NOTSET)
     try:
-        path = attach_log_file(Config(data_root=tmp_path), "offline", quiet=True)
+        path = attach_log_file(Config(data_root=tmp_path), "offline")
         logging.getLogger("cnequity.test_job").warning("kept")
         attach_log_file(Config(data_root=tmp_path), "offline-info")
         logging.getLogger("cnequity.test_job").info("progress line")
@@ -690,6 +848,66 @@ def test_a_job_log_keeps_info_under_a_host_root_at_warning(tmp_path, monkeypatch
         root.handlers = prior[0]
         root.setLevel(prior[1])
         package.setLevel(prior[2])
+
+
+def test_command_log_records_waits_and_keeps_stdout_and_invocations_isolated(tmp_path, monkeypatch):
+    import json
+    import threading
+    from pathlib import Path
+
+    from click.testing import CliRunner
+
+    from cnequity import progress
+    from cnequity.cli.main import cli
+    from cnequity.storage.staging_cleanup import StagingCleanupResult
+
+    config = Path(_lake_config(tmp_path))
+    with config.open("a", encoding="utf-8") as stream:
+        stream.write(
+            '\n[logging]\nconsole_level = "ERROR"\nfile_level = "DEBUG"\n'
+            "heartbeat_seconds = 1\nretention_days = 0\n"
+        )
+    monkeypatch.delenv("CNE_LOG_DIR", raising=False)
+    monkeypatch.setenv("TUSHARE_TOKEN", "fixture-secret-value")
+    monkeypatch.setenv("CNE_LAUNCH_ID", "a" * 32)
+    handlers = list(logging.getLogger().handlers)
+    messages = iter(("first invocation", "second invocation"))
+
+    def preview(cfg, **kwargs):
+        logger = logging.getLogger("cnequity.test_logging")
+        logger.debug("%s using fixture-secret-value", next(messages))
+        with progress.wait_scope("test storage lock", lambda: "lock holder pid 892"):
+            assert progress._beat_once(interval_seconds=0)
+        return StagingCleanupResult([], [], 0, [])
+
+    def preview_logs(root, *, retention_days, dry_run):
+        from cnequity.storage.staging_cleanup import LogCleanupResult
+
+        assert retention_days == 0 and dry_run
+        return LogCleanupResult([], 0, 0)
+
+    monkeypatch.setattr("cnequity.cli.maintain_cmds.preview_staging_cleanup", preview)
+    monkeypatch.setattr("cnequity.cli.maintain_cmds.clean_run_logs", preview_logs)
+
+    for expected in ("first invocation", "second invocation"):
+        result = CliRunner().invoke(cli, ["run", "clean", "--config", str(config), "--dry-run"])
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["dry_run"]
+        assert expected not in result.stderr
+        assert logging.getLogger().handlers == handlers
+        assert all(thread.name != "cne-heartbeat" for thread in threading.enumerate())
+
+    first, second = [
+        path.read_text(encoding="utf-8")
+        for path in sorted((tmp_path / "lake" / "logs").glob("cne-run-clean-*.log"))
+    ]
+    assert "first invocation" in first and "second invocation" not in first
+    assert "second invocation" in second and "first invocation" not in second
+    for log in (first, second):
+        assert "fixture-secret-value" not in log
+        assert "DEBUG cnequity.test_logging" in log
+        assert "waiting for test storage lock" in log and "lock holder pid 892" in log
+        assert f"task={'a' * 32}" in log and "finished (exit=0" in log
 
 
 @pytest.mark.usefixtures("chinese_output")
@@ -751,7 +969,7 @@ def test_every_command_gets_process_logging(caplog):
 
     # Root-level wiring leaves the pipeline's own INFO records reaching a handler.
     logging.getLogger().handlers.clear()
-    cli.__class__._wire_process_logging(cli, click.Context(cli))
+    cli.wire_logging(click.Context(cli))
     assert logging.getLogger().handlers, "no handler installed for the pipeline's records"
     assert logging.getLogger().level <= logging.INFO
 
@@ -1018,3 +1236,34 @@ def test_a_click_failure_is_not_printed_twice(tmp_path):
 
     assert proc.returncode != 0
     assert proc.stderr.count("No config found") == 1, proc.stderr
+
+
+def test_a_setting_the_operator_must_change_is_one_line_not_a_traceback(
+    caplog, tmp_path, monkeypatch
+):
+    """The message already says which setting and how; frames bury it."""
+    from cnequity.config import Config
+    from cnequity.orchestrator.engine import JobEngine
+    from cnequity.orchestrator.registry import StepEntry
+    from cnequity.steps.ticks import TradeTicksScopeError
+    from cnequity.storage.layout import init_data_layout
+
+    def step(*args):
+        raise TradeTicksScopeError("set [trade_ticks].scope = 'watchlist'")
+
+    cfg = Config(data_root=tmp_path / "data")
+    init_data_layout(cfg)
+    engine = JobEngine(cfg)
+    run_id = engine.manifest.start_run("daily")
+    monkeypatch.setattr(
+        "cnequity.orchestrator.engine.get_step",
+        lambda name: StepEntry(fn=step, group="test", requires_workers=False),
+    )
+
+    with caplog.at_level(logging.INFO, logger="cnequity.orchestrator.engine"):
+        result = engine._run_step("trade_ticks", date(2026, 7, 31), run_id, {})
+
+    assert result["status"] == "failed"
+    [failure] = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert "set [trade_ticks].scope = 'watchlist'" in failure.getMessage()
+    assert failure.exc_info is None

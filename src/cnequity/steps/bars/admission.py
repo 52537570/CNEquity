@@ -13,6 +13,7 @@ from cnequity.domain.symbols import (
     in_ingest_universe,
     parse_symbol,
 )
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 from cnequity.steps.bars import bar_scope
 from cnequity.steps.bars._base import logger
 from cnequity.steps.common import (
@@ -22,10 +23,10 @@ from cnequity.steps.common import (
     list_trading_dates,
     load_curated_trading_status,
     load_negative_evidence,
+    owe_keys,
     record_negative_evidence,
 )
 from cnequity.storage.fund_no_print import approved_no_print_keys
-from cnequity.storage.state import StateStore
 
 
 def _owed_keys_for_symbols(
@@ -42,9 +43,7 @@ def _owed_keys_for_symbols(
     sessions = list_trading_dates(config, start, end)
     owed: set[tuple[str, date]] = set()
     for symbol in symbols:
-        listed, delisted, _asset = spans.get(symbol, (None, None, None))
-        first = max(start, listed) if listed else start
-        last = min(end, delisted) if delisted else end
+        first, last = bar_scope._bar_window(spans.get(symbol, (None, None)), start, end)
         owed |= {(symbol, day) for day in sessions if first <= day <= last}
     return owed
 
@@ -81,10 +80,8 @@ def _record_late_admissions(config: Config, run_id: str, symbols: Iterable[str],
     Bounded to a year of listings so the scan stays proportional to what can
     plausibly still be owed.
     """
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
-    root = config.curated_root / "daily_bars"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "daily_bars"):
         return 0
     horizon = end - timedelta(days=_LATE_ADMISSION_LOOKBACK_DAYS)
     spans = bar_scope._instrument_spans(config)
@@ -103,7 +100,7 @@ def _record_late_admissions(config: Config, run_id: str, symbols: Iterable[str],
     if not recent:
         return 0
     first_bar = (
-        scan_parquet_root(root, partition_col="trade_date", start=horizon, end=end)
+        scan_dataset(config, "daily_bars", partition_col="trade_date", start=horizon, end=end)
         .filter(pl.col("symbol").is_in(list(recent)))
         .group_by("symbol")
         .agg(pl.col("trade_date").min().alias("first_bar"))
@@ -120,9 +117,7 @@ def _record_late_admissions(config: Config, run_id: str, symbols: Iterable[str],
         owed |= _owed_keys_for_symbols(config, [symbol], listed, cutoff - timedelta(days=1))
     if not owed:
         return 0
-    recorded = StateStore(config.meta_root).record_outstanding_keys(
-        "daily_bars", owed, run_id=run_id, reason="late_admission"
-    )
+    recorded = owe_keys(config, "daily_bars", owed, run_id=run_id, reason="late_admission")
     logger.warning(
         "%d securit(y/ies) listed before the universe carried them owe %d session(s) "
         "(`cne backfill daily_bars --outstanding`)",

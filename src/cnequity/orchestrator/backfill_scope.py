@@ -16,6 +16,7 @@ _REPAIR_FLAGS = {
     "tdx_amount_repair": "tdx_amount_repair",
     "turnover_repair": "turnover_repair",
     "turnover_peer_review": "turnover_peer_review",
+    "ths_bar_repair": "ths_bar_repair",
 }
 _SETTINGS = (
     "ingest_universe",
@@ -29,10 +30,6 @@ _SETTINGS = (
     "futures_enabled",
     "futures_exchanges",
     "futures_options",
-    "futures_minute_enabled",
-    "futures_minute_products",
-    "futures_minute_contracts",
-    "futures_minute_max_contracts",
 )
 #: Stored under its old attribute name so runs recorded before the backfill
 #: window became one value restore the same way.
@@ -63,6 +60,11 @@ def capture_backfill_scope(config: Config) -> dict:
         "start": window.start.isoformat() if window.start else None,
         "end": window.end.isoformat() if window.end else None,
         "symbols": window.symbol_list(),
+        **(
+            {"owed_bar_keys": [list(key) for key in window.owed_bar_keys]}
+            if window.owed_bar_keys is not None
+            else {}
+        ),
         "minute_bars_scope": config.minute_bars_scope,
         "minute_bars_symbols": list(config.minute_bars_symbols),
         **{key: bool(getattr(flags, field)) for key, field in _REPAIR_FLAGS.items()},
@@ -84,6 +86,7 @@ def restore_backfill_scope(config: Config, scope: dict) -> None:
         "start": date.fromisoformat(start) if start else None,
         "end": date.fromisoformat(end) if end else None,
         "symbols": deepcopy(scope.get("symbols")),
+        "owed_bar_keys": scope.get("owed_bar_keys"),
     }
     if _WORKERS_KEY in settings:
         window["workers"] = settings[_WORKERS_KEY]

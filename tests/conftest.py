@@ -1,6 +1,9 @@
+import importlib.util
 import os
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -17,6 +20,17 @@ from cnequity.config.bootstrap import path_for_toml
 from cnequity.orchestrator.registry import STEP_REGISTRY as _LIVE_STEP_REGISTRY  # noqa: E402
 
 PRISTINE_STEP_NAMES = frozenset(_LIVE_STEP_REGISTRY)
+
+# Before any test opens DuckDB. An xdist worker otherwise inherits the engine
+# default, about 80% of RAM and one thread per core, and several of those
+# running together are what the OS kills during pre-push.
+_bounds_path = Path(__file__).parent / "_subprocess_guard" / "duckdb_bounds.py"
+_bounds_spec = importlib.util.spec_from_file_location("_cne_duckdb_bounds", _bounds_path)
+if _bounds_spec is None or _bounds_spec.loader is None:
+    raise RuntimeError(f"cannot load {_bounds_path}")
+_bounds = importlib.util.module_from_spec(_bounds_spec)
+_bounds_spec.loader.exec_module(_bounds)
+_bounds.install()
 
 
 def _arm_subprocess_network_guard() -> None:
@@ -39,6 +53,15 @@ def _arm_subprocess_network_guard() -> None:
     os.environ["CNE_TEST_NO_NETWORK"] = "1"
     # `cne init` tests must not hold the developer's machine awake.
     os.environ["CNE_ALLOW_SLEEP"] = "1"
+    # A lake's job executor waits ten idle minutes before exiting; a test lake's
+    # should not outlive its test by long.
+    os.environ["CNE_EXECUTOR_IDLE_SECONDS"] = "3"
+    # Commands run in-process without taking a turn in the lake's job queue;
+    # the tests of that queue switch it back on.
+    os.environ["CNE_RUN_DIRECT"] = "1"
+    # A command must not look the network up, or wait for one, under test;
+    # `test_network_outage.py` switches the wait back on.
+    os.environ["CNE_OFFLINE_WAIT_SECONDS"] = "0"
 
 
 _arm_subprocess_network_guard()
@@ -56,6 +79,9 @@ os.environ["CNE_LANG"] = "en"
 _USER_CONFIG_HOME = tempfile.mkdtemp(prefix="cne-test-config-")
 os.environ["XDG_CONFIG_HOME"] = _USER_CONFIG_HOME
 os.environ["APPDATA"] = _USER_CONFIG_HOME
+# The dashboard and the reference fingerprint keep caches in the user's cache
+# directory; tests must never read or write the developer's.
+os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="cne-test-cache-")
 os.environ.pop("CNE_CONFIG", None)
 # Credentials in the developer's shell would outrank the config under test
 # (environment first, see `config.loader._credential`).
@@ -64,7 +90,7 @@ for _credential_env in ("TUSHARE_TOKEN", "HITHINK_FINANCE_API_KEY"):
 
 
 def pytest_configure(config):
-    """Keep Windows ProcessPoolExecutor teardown from aborting the suite.
+    """Arm strict lease checks; keep Windows pool teardown from aborting the suite.
 
     A spawned worker that exits on Windows can inject ``CTRL_C_EVENT`` into
     the parent's console group. pytest then raises ``KeyboardInterrupt``
@@ -72,11 +98,47 @@ def pytest_configure(config):
     tests, with every earlier test already green. Ignoring the console
     signal is the usual workaround (CPython issue 33725).
     """
+    from tests import lease_guard
+
+    lease_guard.install()
     if sys.platform != "win32":
         return
     import ctypes
 
     ctypes.windll.kernel32.SetConsoleCtrlHandler(None, True)
+
+
+def pytest_collection_modifyitems(config, items):
+    """Narrow the suite for pre-push and for CI shards.
+
+    ``CNE_SKIP_SLOW=1`` leaves out the tests in ``tests/slow_tests.txt``
+    (``scripts/dev/slow_tests.py`` writes it); CI always runs them.
+
+    ``CNE_TEST_SHARD=i/n`` keeps one shard's share, round-robin over
+    collection order, so a slow module is spread across the shards instead of
+    landing on one. Collection order is the same on every runner, so the
+    shards together run every test exactly once.
+    """
+    if os.environ.get("CNE_SKIP_SLOW") == "1":
+        listed = Path(__file__).with_name("slow_tests.txt")
+        slow = {
+            line.strip()
+            for line in listed.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.startswith("#")
+        }
+        config.hook.pytest_deselected(items=[item for item in items if item.nodeid in slow])
+        items[:] = [item for item in items if item.nodeid not in slow]
+    spec = os.environ.get("CNE_TEST_SHARD")
+    if not spec:
+        return
+    index, total = (int(part) for part in spec.split("/"))
+    if not 1 <= index <= total:
+        raise pytest.UsageError(f"CNE_TEST_SHARD={spec!r}: expected i/n with 1 <= i <= n")
+    keep = [item for position, item in enumerate(items) if position % total == index - 1]
+    config.hook.pytest_deselected(
+        items=[item for position, item in enumerate(items) if position % total != index - 1]
+    )
+    items[:] = keep
 
 
 @pytest.hookimpl(hookwrapper=True, trylast=True)
@@ -88,6 +150,10 @@ def pytest_sessionfinish(session, exitstatus):
     status. Wait for the terminal summary, then skip those handlers.
     """
     yield
+    # Only the controlling process: an xdist worker that exits here never
+    # reports back, and the controller counts it as crashed.
+    if hasattr(session.config, "workerinput"):
+        return
     if sys.platform == "win32" and os.environ.get("CI") == "true" and int(exitstatus or 0) == 0:
         sys.stdout.flush()
         sys.stderr.flush()
@@ -126,6 +192,10 @@ def _no_outbound_network(request, monkeypatch):
         return
 
     import socket
+
+    # Whether the developer's machine is online must not decide a test.
+    monkeypatch.setattr("cnequity.sources.network.offline", lambda: False)
+    monkeypatch.setattr("cnequity.sources.network._has_route", lambda: True)
 
     connect = socket.socket.connect
     connect_ex = socket.socket.connect_ex
@@ -184,6 +254,58 @@ def _no_outbound_network(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_retry_backoff(request, monkeypatch):
+    """Skip the seconds a source waits before it is asked again.
+
+    A failed TDX connect or fetch backed off for seconds, and request pacing
+    spaced the attempts; nothing in the test depends on how long. The slowest
+    unit tests spent nearly all of their 30 to 60 seconds there. The attempts
+    themselves still happen. A test about backoff or pacing is marked
+    `real_backoff`.
+    """
+    if request.node.get_closest_marker("real_backoff"):
+        yield
+        return
+    from cnequity.datasets.instruments import tdx as instruments_tdx
+    from cnequity.sources import exchange_boards
+    from cnequity.sources.tdx_protocol import client as tdx_client
+    from equitylake_core import rate_limit as core_rate_limit
+    from equitylake_core import source as core_source
+
+    monkeypatch.setattr(tdx_client, "_CONNECT_RETRY_BACKOFF_SEC", 0.0)
+    monkeypatch.setattr(instruments_tdx, "_CONNECT_RETRY_BACKOFF_SEC", 0.0)
+    monkeypatch.setattr(exchange_boards, "_sleep", lambda _seconds: None)
+    init = core_source.Fetcher.__init__
+
+    def without_backoff(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        if kwargs.get("sleep") is None and self._sleep is time.sleep:
+            self._sleep = lambda _seconds: None
+
+    monkeypatch.setattr(core_source.Fetcher, "__init__", without_backoff)
+    # Request pacing between attempts: with the backoff gone, a source the test
+    # never stubbed spent the same seconds here instead.
+    monkeypatch.setattr(core_rate_limit.RateLimiter, "wait", lambda self: None)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _plenty_of_disk_space(monkeypatch):
+    """Tests see an ample disk, so [storage.free_space] never depends on the machine.
+
+    Below warn_gb retention would keep one day, and below
+    stop_gb every write would be refused, on a nearly full laptop or CI runner.
+    tests/unit/test_free_space.py sets the free space it tests.
+    """
+    from collections import namedtuple
+
+    from cnequity.storage import free_space
+
+    usage = namedtuple("usage", "total used free")(10**13, 0, 10**13)
+    monkeypatch.setattr(free_space, "_disk_usage", lambda _path: usage)
+
+
+@pytest.fixture(autouse=True)
 def _private_user_config_home(tmp_path_factory, monkeypatch):
     """A fresh per-user config directory for every test.
 
@@ -194,6 +316,35 @@ def _private_user_config_home(tmp_path_factory, monkeypatch):
     home = str(tmp_path_factory.mktemp("user-config"))
     monkeypatch.setenv("XDG_CONFIG_HOME", home)
     monkeypatch.setenv("APPDATA", home)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path_factory.mktemp("user-cache")))
+
+
+@pytest.fixture(autouse=True)
+def _no_real_timer_pin(monkeypatch):
+    """Scheduling from this checkout would `uv tool install` its commit; tests keep this python."""
+    import os
+    import sys
+
+    monkeypatch.setattr(
+        "cnequity.ops.scheduler_backend.scheduled_python",
+        lambda: os.path.abspath(sys.executable),
+    )
+
+
+@pytest.fixture(autouse=True)
+def _stop_test_executor():
+    """Wait out an in-process executor before the next test starts.
+
+    ``executor_in_thread`` leaves a daemon thread that keeps polling the
+    previous lake's manifest until it has been idle. The next test can patch
+    ``sqlite3.connect`` and count those polls as its own.
+    """
+    yield
+    for thread in threading.enumerate():
+        if thread.name == "test-executor":
+            thread.join(timeout=5)
+            if thread.is_alive():
+                raise RuntimeError("in-process test executor did not stop")
 
 
 @pytest.fixture(autouse=True)
@@ -216,6 +367,22 @@ def _no_leaked_heartbeat():
 
     yield
     stop_heartbeat()
+
+
+@pytest.fixture(autouse=True)
+def _close_cached_catalog_reads():
+    """Start every test without the catalogs an earlier test left open in the read caches.
+
+    ``catalog_read`` and ``revision_records`` keep a few lake catalogs open
+    (bounded, see ``equitylake_core.catalog_cache``); a test should not see
+    records cached from another test's lake.
+    """
+    yield
+    from cnequity.query import catalog_read
+    from cnequity.storage import revision_records
+
+    catalog_read.close_all()
+    revision_records.forget()
 
 
 @pytest.fixture

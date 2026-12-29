@@ -1,42 +1,58 @@
 #!/usr/bin/env bash
-# Pre-push gate: the unit suite on the repo venv and on Python 3.10, in parallel.
+# Pre-push gate: the fast part of the unit suite on this checkout's interpreter.
 #
-# CI runs 3.10 through 3.14 on three platforms, but a clone usually has one
-# interpreter, so 3.11+-only APIs (datetime.UTC, tomllib) went red only after
-# the push. The 3.10 run uses uv and a cached `.venv-py310`; without uv it is
-# skipped with a warning. Bypass once with `git push --no-verify`.
+# The tests listed in tests/slow_tests.txt are left to CI, which also covers
+# Python 3.11 and 3.14, Windows and macOS. Skipping them cuts the local run
+# from about 12 minutes to a couple. Regenerate the list with
+# scripts/dev/slow_tests.py when the suite's slow end moves.
+# Run everything with `CNE_SKIP_SLOW=0 git push`; bypass once with
+# `git push --no-verify`.
 set -uo pipefail
 
 cd "$(git rev-parse --show-toplevel)" || exit 1
-logs="$(mktemp -d)"
-trap 'rm -rf "$logs"' EXIT
 
 py="${CNE_PYTHON:-.venv/bin/python}"
 if [ ! -x "$py" ]; then
   py="$(command -v python3)"
 fi
 
-"$py" -m pytest tests/unit -q -x -p no:cacheprovider >"$logs/main.txt" 2>&1 &
-main_pid=$!
+# scripts/dev/pre_push_workers.py sizes the workers from the machine's memory.
+workers="$("$py" scripts/dev/pre_push_workers.py)" || exit 1
+case "$workers" in
+  ''|*[!0-9]*)
+    echo "pre-push: bad worker count: $workers" >&2
+    exit 1
+    ;;
+esac
 
-py310_pid=""
-if command -v uv >/dev/null 2>&1; then
-  UV_PROJECT_ENVIRONMENT=.venv-py310 uv run --frozen --quiet --python 3.10 --group dev \
-    python -m pytest tests/unit -q -x -p no:cacheprovider >"$logs/py310.txt" 2>&1 &
-  py310_pid=$!
+echo "pre-push: fast unit tests, $workers workers ($("$py" -V 2>&1))" >&2
+log="$(mktemp)"
+trap 'rm -f "$log"' EXIT
+if ! CNE_SKIP_SLOW="${CNE_SKIP_SLOW:-1}" \
+  "$py" -m pytest tests/unit src/equitylake_core/tests -q -x -n "$workers" -p no:cacheprovider >"$log" 2>&1; then
+  echo "pre-push: unit tests failed" >&2
+  tail -n 40 "$log" >&2
+  exit 1
+fi
+tail -n 1 "$log" >&2
+
+# main and cnequity tags may move only after the pinned engine is on PyPI.
+# dev is CI-only and may carry an unpublished engine; a core-v* tag is how that
+# engine gets published, so both are exempt.
+need_published=0
+if [ -t 0 ]; then
+  need_published=1
 else
-  echo "pre-push: uv not found, skipping the Python 3.10 run" >&2
+  while read -r _local_ref _local_sha remote_ref _remote_sha; do
+    case "$remote_ref" in
+      refs/heads/main|refs/tags/v*) need_published=1 ;;
+    esac
+  done
 fi
-
-status=0
-if ! wait "$main_pid"; then
-  echo "pre-push: unit tests failed on $("$py" -V 2>&1)" >&2
-  tail -n 40 "$logs/main.txt" >&2
-  status=1
+if [ "$need_published" -eq 1 ]; then
+  echo "pre-push: pinned equitylake-core must already be on PyPI" >&2
+  if ! "$py" scripts/dev/check_core_release.py --tree --require-published; then
+    echo "pre-push: publish the engine first with tag core-vX.Y.Z, without updating main" >&2
+    exit 1
+  fi
 fi
-if [ -n "$py310_pid" ] && ! wait "$py310_pid"; then
-  echo "pre-push: unit tests failed on Python 3.10" >&2
-  tail -n 40 "$logs/py310.txt" >&2
-  status=1
-fi
-exit "$status"

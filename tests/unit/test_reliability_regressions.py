@@ -27,9 +27,9 @@ import pytest
 
 from cnequity.config import Config
 from cnequity.run_scope import set_backfill
-from cnequity.storage import atomic as atomic_mod
-from cnequity.storage.atomic import write_json_atomic, write_parquet_atomic
 from cnequity.storage.state import StateStore
+from equitylake_core import files as atomic_mod
+from equitylake_core.files import write_json_atomic, write_parquet_atomic
 
 
 def _ok_login():
@@ -58,7 +58,7 @@ class _ResetOnRelogin:
 
 
 def test_d1_periodic_relogin_connection_reset_keeps_rows_already_fetched(monkeypatch):
-    from cnequity.adapters.baostock import _session as sess
+    from cnequity.sources.baostock import session as sess
 
     monkeypatch.setattr(sess, "_RELOGIN_EVERY", 2)
 
@@ -79,7 +79,7 @@ def test_d1_periodic_relogin_connection_reset_keeps_rows_already_fetched(monkeyp
 
 
 def test_d1_retry_relogin_connection_reset_keeps_rows_already_fetched(monkeypatch):
-    from cnequity.adapters.baostock import _session as sess
+    from cnequity.sources.baostock import session as sess
 
     def fetch(_bs, symbol, _s, _e):
         if symbol == "C.SH":
@@ -148,7 +148,14 @@ def test_d2_a_dns_failure_mid_backfill_keeps_fetched_days_and_owes_only_that_day
 
     assert result["status"] == "warning"
     assert result["failed_days"] == 1
-    assert StateStore(cfg.meta_root).get_missing_dates("market_breadth") == {poison}
+    # A failed day is not an answer: it stays a gap the planner asks again.
+    answered = {
+        date.fromisoformat(day)
+        for item in result.get("context_updates", {}).get("audit_findings", [])
+        if item.get("check") == "planner_empty_answer"
+        for day in item.get("periods", [])
+    }
+    assert poison not in answered
     staged = {
         d
         for path in (cfg.staging_root / "market_breadth").rglob("*.parquet")

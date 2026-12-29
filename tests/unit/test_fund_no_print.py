@@ -6,7 +6,8 @@ import pandas as pd
 import polars as pl
 import pytest
 
-from cnequity.adapters.exchange.fund_quotes import (
+from cnequity.config import Config
+from cnequity.datasets.daily_bars.fund_quotes import (
     SSE_SQL_ID,
     SSE_URL,
     URL,
@@ -15,13 +16,12 @@ from cnequity.adapters.exchange.fund_quotes import (
     sse_no_print_symbols,
     sse_parameters,
 )
-from cnequity.config import Config
 from cnequity.steps.common import classify_daily_bar_ownership
-from cnequity.storage.atomic import write_json_atomic
-from cnequity.storage.fund_no_print import approved_no_print_keys, reconcile_no_print_coverage
+from cnequity.storage.fund_no_print import approved_no_print_keys
 from cnequity.storage.raw_archive import RawPayloadArchive
+from cnequity.storage.repairs import fund_no_print as repair_module
 from cnequity.storage.repairs.fund_no_print import repair_fund_no_print
-from cnequity.storage.state import StateStore
+from equitylake_core.files import write_json_atomic
 
 DAY = date(2026, 9, 28)
 SYMBOL = "160515.SZ"
@@ -139,16 +139,13 @@ def test_sse_rejects_misrouted_identity(changes):
 
 def test_sse_owed_key_application_is_replayable_and_retains_sz_proof(lake, monkeypatch):
     cfg, _ = lake
-    monkeypatch.setattr("cnequity.steps.finalize._update_watermarks", lambda *args: None)
     repair_fund_no_print(cfg, apply=True)
     catalog = cfg.curated_root / "instruments" / "part.parquet"
     original = pl.read_parquet(catalog)
     pl.concat([original, original.with_columns(pl.lit(SH_SYMBOL).alias("symbol"))]).write_parquet(
         catalog
     )
-    StateStore(cfg.meta_root).record_outstanding_keys(
-        "daily_bars", [(SH_SYMBOL, DAY)], run_id="sh-fixture", reason="interior_gap"
-    )
+    _OWED.append((SH_SYMBOL, DAY))
     archive = RawPayloadArchive(cfg.meta_root, enabled=True, datasets=["daily_bars"])
     record = archive.archive(
         "daily_bars",
@@ -167,12 +164,36 @@ def test_sse_owed_key_application_is_replayable_and_retains_sz_proof(lake, monke
     assert repair_fund_no_print(cfg, apply=True)["remaining_keys"] == 0
     assert approved_no_print_keys(cfg) == {(SYMBOL, DAY), (SH_SYMBOL, DAY)}
     cfg.meta_root.joinpath(record.payload_path).unlink()
-    reconcile_no_print_coverage(cfg)
-    assert StateStore(cfg.meta_root).get_outstanding_keys("daily_bars")[0]["symbol"] == SH_SYMBOL
+    assert owed(cfg) == [(SH_SYMBOL, DAY)]
+
+
+def owed(cfg) -> list[tuple[str, date]]:
+    """What the coverage planner owes: the cells without a bar, less those a proof excuses."""
+    return [(row["symbol"], date.fromisoformat(row["trade_date"])) for row in _planned(cfg)]
+
+
+_OWED: list[tuple[str, date]] = []
+
+
+def _planned(cfg) -> list[dict]:
+    root = cfg.curated_root / "daily_bars"
+    stored = (
+        set(pl.read_parquet(sorted(root.rglob("*.parquet"))).select("symbol", "trade_date").rows())
+        if any(root.rglob("*.parquet"))
+        else set()
+    )
+    excused = approved_no_print_keys(cfg)
+    return [
+        {"symbol": symbol, "trade_date": day.isoformat()}
+        for symbol, day in _OWED
+        if (symbol, day) not in stored and (symbol, day) not in excused
+    ]
 
 
 @pytest.fixture
-def lake(tmp_path):
+def lake(tmp_path, monkeypatch):
+    _OWED[:] = [(SYMBOL, DAY)]
+    monkeypatch.setattr(repair_module, "_owed_fund_sessions", _planned)
     cfg = Config(data_root=tmp_path / "lake")
     root = cfg.curated_root / "instruments"
     root.mkdir(parents=True)
@@ -181,9 +202,6 @@ def lake(tmp_path):
         schema_overrides={"delist_date": pl.Date},
     ).write_parquet(root / "part.parquet")
     cfg.curated_root.joinpath("daily_bars").mkdir()
-    StateStore(cfg.meta_root).record_outstanding_keys(
-        "daily_bars", [(SYMBOL, DAY)], run_id="fixture", reason="interior_gap"
-    )
     archive = RawPayloadArchive(cfg.meta_root, enabled=True, datasets=["daily_bars"])
     record = archive.archive(
         "daily_bars",
@@ -202,10 +220,9 @@ def lake(tmp_path):
 
 def test_preview_does_not_certify_and_apply_is_replayable(lake, monkeypatch):
     cfg, record = lake
-    monkeypatch.setattr("cnequity.steps.finalize._update_watermarks", lambda *args: None)
     assert repair_fund_no_print(cfg)["proved_keys"] == 1
     assert not approved_no_print_keys(cfg)
-    assert len(StateStore(cfg.meta_root).get_outstanding_keys("daily_bars")) == 1
+    assert owed(cfg) == [(SYMBOL, DAY)]
     assert repair_fund_no_print(cfg, apply=True)["remaining_keys"] == 0
     assert approved_no_print_keys(cfg) == {(SYMBOL, DAY)}
     assert not cfg.curated_root.joinpath("trading_status").exists()
@@ -214,13 +231,11 @@ def test_preview_does_not_certify_and_apply_is_replayable(lake, monkeypatch):
     # Missing retained bytes revoke coverage and reopen the exact obligation.
     cfg.meta_root.joinpath(record.payload_path).unlink()
     assert not approved_no_print_keys(cfg)
-    assert reconcile_no_print_coverage(cfg)["invalidated_keys"] == 1
-    assert len(StateStore(cfg.meta_root).get_outstanding_keys("daily_bars")) == 1
+    assert owed(cfg) == [(SYMBOL, DAY)]
 
 
 def test_actual_trade_and_catalog_changes_override_no_print(lake, monkeypatch):
     cfg, _ = lake
-    monkeypatch.setattr("cnequity.steps.finalize._update_watermarks", lambda *args: None)
     repair_fund_no_print(cfg, apply=True)
     root = cfg.curated_root / "daily_bars" / f"trade_date={DAY}"
     root.mkdir()
@@ -228,8 +243,8 @@ def test_actual_trade_and_catalog_changes_override_no_print(lake, monkeypatch):
         {"symbol": [SYMBOL], "trade_date": [DAY], "volume": [1], "amount": [1]}
     ).write_parquet(root / "part.parquet")
     assert not approved_no_print_keys(cfg)
-    reconcile_no_print_coverage(cfg)
-    assert not StateStore(cfg.meta_root).get_outstanding_keys("daily_bars")
+    # The stored bar covers the session.
+    assert owed(cfg) == []
     root.joinpath("part.parquet").unlink()
     catalog = cfg.curated_root / "instruments" / "part.parquet"
     pl.read_parquet(catalog).with_columns(
@@ -240,7 +255,6 @@ def test_actual_trade_and_catalog_changes_override_no_print(lake, monkeypatch):
 
 def test_positive_amount_also_overrides_absence_even_with_bad_zero_volume(lake, monkeypatch):
     cfg, _ = lake
-    monkeypatch.setattr("cnequity.steps.finalize._update_watermarks", lambda *args: None)
     repair_fund_no_print(cfg, apply=True)
     root = cfg.curated_root / "daily_bars" / f"trade_date={DAY}"
     root.mkdir()
@@ -248,14 +262,12 @@ def test_positive_amount_also_overrides_absence_even_with_bad_zero_volume(lake, 
         {"symbol": [SYMBOL], "trade_date": [DAY], "volume": [0], "amount": [10.0]}
     ).write_parquet(root / "part.parquet")
     assert not approved_no_print_keys(cfg)
-    reconcile_no_print_coverage(cfg)
     # A stored bar resolves coverage; its bad quantity remains a quality issue.
-    assert not StateStore(cfg.meta_root).get_payload("daily_bars")["verified_no_print_keys"]
+    assert owed(cfg) == []
 
 
 def test_second_apply_retains_existing_selections(lake, monkeypatch):
     cfg, _ = lake
-    monkeypatch.setattr("cnequity.steps.finalize._update_watermarks", lambda *args: None)
     repair_fund_no_print(cfg, apply=True)
     another = "160516.SZ"
     catalog = cfg.curated_root / "instruments" / "part.parquet"
@@ -279,16 +291,13 @@ def test_second_apply_retains_existing_selections(lake, monkeypatch):
     write_json_atomic(
         cfg.meta_root / "source_cache" / "fund_no_print" / f"{DAY}.json", record.to_dict()
     )
-    StateStore(cfg.meta_root).record_outstanding_keys(
-        "daily_bars", [(another, DAY)], run_id="fixture-second", reason="interior_gap"
-    )
+    _OWED.append((another, DAY))
     repair_fund_no_print(cfg, apply=True)
     assert approved_no_print_keys(cfg) == {(SYMBOL, DAY), (another, DAY)}
 
 
 def test_bad_workbook_revokes_proof_and_reopens_debt(lake, monkeypatch):
     cfg, _ = lake
-    monkeypatch.setattr("cnequity.steps.finalize._update_watermarks", lambda *args: None)
     repair_fund_no_print(cfg, apply=True)
     archive = RawPayloadArchive(cfg.meta_root, enabled=True, datasets=["daily_bars"])
     record = archive.archive(
@@ -310,8 +319,7 @@ def test_bad_workbook_revokes_proof_and_reopens_debt(lake, monkeypatch):
         },
     )
     assert not approved_no_print_keys(cfg)
-    assert reconcile_no_print_coverage(cfg)["invalidated_keys"] == 1
-    assert len(StateStore(cfg.meta_root).get_outstanding_keys("daily_bars")) == 1
+    assert owed(cfg) == [(SYMBOL, DAY)]
 
 
 def test_normal_tradability_is_compatible_with_no_print_but_not_stock_exemption():
@@ -321,3 +329,101 @@ def test_normal_tradability_is_compatible_with_no_print_but_not_stock_exemption(
     assert fund.no_data_reasons[SYMBOL] == "exchange_fund_no_print"
     stock = classify_daily_bar_ownership([SYMBOL], {SYMBOL: (DAY, None, "stock")}, DAY, DAY, **args)
     assert not stock.expected_no_data
+
+
+def test_a_fund_zero_volume_row_answers_its_session_and_a_stock_s_does_not(tmp_path):
+    from cnequity.storage.fund_no_print import quiet_fund_keys
+
+    cfg = Config(data_root=tmp_path / "lake")
+    root = cfg.curated_root / "instruments"
+    root.mkdir(parents=True)
+    pl.DataFrame(
+        {
+            "symbol": [SYMBOL, "600000.SH", "161834.SZ"],
+            "asset_type": ["lof", "stock", "lof"],
+            "list_date": [DAY, DAY, DAY.replace(day=29)],
+            "delist_date": [None, None, None],
+        },
+        schema_overrides={"delist_date": pl.Date},
+    ).write_parquet(root / "part.parquet")
+    bars = cfg.curated_root / "daily_bars" / f"trade_date={DAY}"
+    bars.mkdir(parents=True)
+    pl.DataFrame(
+        {
+            # A quiet fund, a quiet stock, and a fund before it listed.
+            "symbol": [SYMBOL, "600000.SH", "161834.SZ"],
+            "trade_date": [DAY] * 3,
+            "volume": [0, 0, 0],
+            "amount": [0.0, 0.0, 0.0],
+        }
+    ).write_parquet(bars / "part.parquet")
+    assert quiet_fund_keys(cfg) == {(SYMBOL, DAY)}
+    # A row that printed is a trade, not a quiet session.
+    pl.DataFrame(
+        {"symbol": [SYMBOL], "trade_date": [DAY], "volume": [0], "amount": [12.5]}
+    ).write_parquet(bars / "part.parquet")
+    assert quiet_fund_keys(cfg) == set()
+
+
+def test_no_trade_repair_answers_only_what_both_sources_leave_out(tmp_path, monkeypatch):
+    from cnequity.datasets.daily_bars import exchange_history, tdx
+    from cnequity.datasets.daily_bars.exchange_history import FundDayK
+    from cnequity.quality.planned_coverage import answered_cells
+
+    cfg = Config(data_root=tmp_path / "lake")
+    days = [date(2026, 9, d) for d in (21, 22, 23, 24, 25)]
+    owed = {
+        "160515.SZ": days,
+        "501071.SH": days[:2],
+        "159001.SZ": days[:1],
+        "160516.SZ": days[1:3],
+    }
+    monkeypatch.setattr(
+        repair_module,
+        "_owed_listed_fund_sessions",
+        lambda config: [{"symbol": s, "trade_date": str(d)} for s, ds in owed.items() for d in ds],
+    )
+    monkeypatch.setattr(repair_module, "_owed_fund_sessions", lambda config: [])
+
+    def tdx_bars(symbols, start, end, *, backfill, config):
+        # 159001.SZ: TDX gave nothing, so its absence says nothing.
+        rows = {"160515.SZ": [days[1]], "501071.SH": [date(2026, 9, 18)], "160516.SZ": [days[0]]}
+        return pl.DataFrame(
+            [(s, d, 100, 100.0) for s in symbols for d in rows.get(s, [])],
+            schema={
+                "symbol": pl.String,
+                "trade_date": pl.Date,
+                "volume": pl.Int64,
+                "amount": pl.Float64,
+            },
+            orient="row",
+        )
+
+    dayk = {
+        # 160515.SZ traded 09-23 (sub-lot: TDX could not say); listed through 09-24.
+        "160515.SZ": FundDayK(pl.DataFrame(), frozenset({days[1], days[2]}), days[3]),
+        "501071.SH": FundDayK(pl.DataFrame(), frozenset({date(2026, 9, 18)}), date(2026, 9, 30)),
+        "159001.SZ": FundDayK(pl.DataFrame(), frozenset(), date(2026, 9, 30)),
+        # Misses 09-21, which TDX shows traded: incomplete, so it answers nothing.
+        "160516.SZ": FundDayK(pl.DataFrame(), frozenset(), date(2026, 9, 30)),
+    }
+    monkeypatch.setattr(tdx, "fetch_daily_bars", tdx_bars)
+    monkeypatch.setattr(
+        exchange_history, "fetch_fund_dayk_answer", lambda s, *, client, config: dayk[s]
+    )
+
+    preview = repair_module.repair_fund_no_trade(cfg)
+    assert preview["no_trade_sessions"] == 4 and not preview["applied"]
+    assert preview["traded_sessions"] == 2 and preview["tdx_unanswered"] == ["159001.SZ"]
+    assert preview["dayk_incomplete"] == ["160516.SZ"]
+    assert not (tmp_path / "lake").exists() or not answered_cells(cfg, "daily_bars")
+
+    applied = repair_module.repair_fund_no_trade(cfg, apply=True)
+    assert applied["applied"]
+    # 09-25 is past 160515.SZ's last listed session: not answered yet.
+    assert answered_cells(cfg, "daily_bars") == {
+        ("2026-09-21", "160515.SZ"),
+        ("2026-09-24", "160515.SZ"),
+        ("2026-09-21", "501071.SH"),
+        ("2026-09-22", "501071.SH"),
+    }

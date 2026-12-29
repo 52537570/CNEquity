@@ -1,109 +1,42 @@
 # Fields and units
 
-This page is for looking up columns, types and units. For what each dataset is for, see the [catalog](catalog.md); for how to read data, see the [query guide](query-guide.md); for compatibility and versioning, see the [data contract](contract.md). Column names and types are synced by `scripts/dev/sync_docs.py`; the explanatory text is maintained by hand.
+Look up column names, types, units, and data semantics. Use `cne contract show <dataset>` for keys, versions, partition fields, and history capabilities. See [data and coverage](catalog.md) and [query and research](../query/guide.md).
 
-### Find by layer
+- A-share stock daily volume is in shares. Consult the [relevant release notes](https://github.com/rootSunc/CNEquity/releases) for old data.
+- `fetched_at` is the UTC time of the fetch that last wrote the row. A fetch that finds the values unchanged does not rewrite the partition, so the row keeps its time; when the partition is rewritten because other rows changed, the rows fetched again carry the new time. See [point-in-time financial statements](../query/guide.md#pit) for optional time fields and visibility rules.
 
-Ordered by [research layer](catalog.md#data-tiers); click a name to jump to its column definitions.
+## Quick jump by tier {#tier-index}
 
-| Layer | Datasets |
-|------|--------|
-| **L0** Reference | [instruments](#instruments), [etf_profiles](#etf_profiles), [trading_calendar](#trading_calendar), [trading_status](#trading_status) |
-| **L1** Prices | [daily_bars](#daily_bars), [index_bars](#index_bars), [minute_bars](#minute_bars--minute_bars_5m), [minute_bars_5m](#minute_bars--minute_bars_5m), [trade_ticks](#trade_ticks), [adj_factors](#adj_factors), [minute_bars_15m](#minute_bars_15m--minute_bars_30m--minute_bars_60m), [minute_bars_30m](#minute_bars_15m--minute_bars_30m--minute_bars_60m), [minute_bars_60m](#minute_bars_15m--minute_bars_30m--minute_bars_60m), [delisting_events](#delisting_events) |
-| **L2** Corporate events | [corporate_actions](#corporate_actions), [announcement_index](#announcement_index), [earnings_disclosure_schedule](#earnings_disclosure_schedule) |
-| **L3** Fundamentals | [financial_statement_items](#financial_statement_items), [share_structure](#share_structure), [shareholder_counts](#shareholder_counts), [top_holders](#top_holders), [valuation_metrics](#valuation_metrics), [analyst_consensus](#analyst_consensus) |
-| **L4** Capital flows | [fund_flow](#fund_flow), [margin_trading](#margin_trading), [northbound_holdings](#northbound_holdings), [northbound_flows](#northbound_flows), [dragon_tiger](#dragon_tiger), [block_trades](#block_trades), [institutional_holdings](#institutional_holdings), [fund_flow_ths](#fund_flow_ths) |
-| **L5** Industry structure | [sector_members](#sector_members), [index_constituents](#index_constituents), [industry_members](#industry_members), [industry_index](#industry_index) |
-| **L6** Macro | [macro_indicators](#macro_indicators), [market_breadth](#market_breadth) |
-| **L7** Sentiment / rotation | [sentiment_scores](#sentiment_scores), [hot_rank](#hot_rank), [sector_bars](#sector_bars), [sector_fund_flow](#sector_fund_flow), [sector_fund_flow_ths](#sector_fund_flow_ths), [news_headlines](#news_headlines), [flash_news_wire](#flash_news_wire), [economic_calendar](#economic_calendar) |
-| **L8** Risk and compliance | [share_unlock_schedule](#share_unlock_schedule), [regulatory_events](#regulatory_events) |
-| **L9** Derivatives | [commodity_bars](#commodity_bars), [futures_contracts](#futures_contracts), [option_contracts](#option_contracts), [futures_bars](#futures_bars), [futures_minute_bars](#futures_minute_bars), [option_bars](#option_bars), [futures_continuous](#futures_continuous), [option_greeks](#option_greeks) |
+Core (`core`) datasets are expanded below by default; other tiers (`extended`, `best_effort`, `optional`, `on_demand`) are collapsed into expandable boxes—click any link in the table, the right-hand TOC, or a summary bar to open it.
 
-### Global conventions
+<!-- schema-tier-index:start -->
 
-| Rule | Value |
-|------|-------|
-| Time zone | All `trade_date` values and business timestamps use `Asia/Shanghai` |
-| Stock symbol | `{code}.{SH\|SZ\|BJ}`, e.g. `600519.SH`; derivatives use their own contract codes and exchange suffixes |
-| Stock exchange column | `SH` / `SZ` / `BJ`; for derivatives, see the corresponding schema |
-| Provenance columns | Every row has `source`, `data_version` and `fetched_at` (UTC timestamp) |
-| Null semantics | On suspension days OHLCV still has values, with `volume=0` and `amount=0` |
-| Volume unit | A-share single-stock volume is always in **shares**; for vendors that report lots (TDX daily bars, EastMoney), the adapter multiplies by 100 at the boundary |
-| Schema evolution | Compatible new columns may be added directly; breaking changes must bump `schema_version` and come with migration notes |
-| `data_version` | Bumped only for semantic changes (not for added columns); see "Volume unit" below |
+| Tier | Datasets |
+|---|---|
+| **L0 Reference** | [`instruments`](#instruments) · [`name_history`](#name_history) · [`convertible_bonds`](#convertible_bonds) · [`convertible_bond_coupons`](#convertible_bond_coupons) · [`executives`](#executives) · [`etf_profiles`](#etf_profiles) · [`trading_calendar`](#trading_calendar) · [`trading_status`](#trading_status) |
+| **L1 Prices** | [`convertible_bond_bars`](#convertible_bond_bars) · [`limit_prices`](#limit_prices) · [`daily_bars`](#daily_bars) · [`index_bars`](#index_bars) · [`minute_bars`](#minute_bars) · [`minute_bars_5m`](#minute_bars) · [`trade_ticks`](#trade_ticks) · [`quote_snapshots`](#quote_snapshots) · [`adj_factors`](#adj_factors) · [`minute_bars_15m`](#minute_bars_15m) · [`minute_bars_30m`](#minute_bars_15m) · [`minute_bars_60m`](#minute_bars_15m) · [`delisting_events`](#delisting_events) · [`delisting_evidence`](#delisting_evidence) · [`cell_decisions`](#cell_decisions) |
+| **L2 Corporate events** | [`holder_trades`](#holder_trades) · [`share_repurchases`](#share_repurchases) · [`earnings_forecasts`](#earnings_forecasts) · [`investor_visits`](#investor_visits) · [`convertible_bond_calls`](#convertible_bond_calls) · [`convertible_bond_conversions`](#convertible_bond_conversions) · [`corporate_actions`](#corporate_actions) · [`announcement_index`](#announcement_index) · [`earnings_disclosure_schedule`](#earnings_disclosure_schedule) |
+| **L3 Fundamentals** | [`business_segments`](#business_segments) · [`executive_compensation`](#executive_compensation) · [`financial_statement_items`](#financial_statement_items) · [`share_structure`](#share_structure) · [`shareholder_counts`](#shareholder_counts) · [`top_holders`](#top_holders) · [`valuation_metrics`](#valuation_metrics) · [`analyst_consensus`](#analyst_consensus) · [`broker_forecasts`](#broker_forecasts) |
+| **L4 Capital flows** | [`fund_flow_tushare`](#fund_flow_tushare) · [`chip_distribution`](#chip_distribution) · [`northbound_top10`](#northbound_top10) · [`limit_events`](#limit_events) · [`hot_money_traders`](#hot_money_traders) · [`hot_money_trades`](#hot_money_trades) · [`limit_ladder`](#limit_ladder) · [`kpl_limit_ups`](#kpl_limit_ups) · [`fund_flow_ths_tushare`](#fund_flow_ths_tushare) · [`fund_flow`](#fund_flow) · [`margin_trading`](#margin_trading) · [`etf_shares`](#etf_shares) · [`northbound_holdings`](#northbound_holdings) · [`northbound_flows`](#northbound_flows) · [`dragon_tiger`](#dragon_tiger) · [`block_trades`](#block_trades) · [`institutional_holdings`](#institutional_holdings) · [`fund_flow_ths`](#fund_flow_ths) |
+| **L5 Industry structure** | [`sector_members`](#sector_members) · [`index_constituents`](#index_constituents) · [`industry_members`](#industry_members) · [`industry_index`](#industry_index) |
+| **L6 Macro** | [`macro_indicators`](#macro_indicators) · [`market_breadth`](#market_breadth) |
+| **L7 Sentiment / rotation** | [`popularity_ranks`](#popularity_ranks) · [`strongest_sectors`](#strongest_sectors) · [`investor_qa`](#investor_qa) · [`sentiment_scores`](#sentiment_scores) · [`hot_rank`](#hot_rank) · [`sector_bars`](#sector_bars) · [`sector_fund_flow`](#sector_fund_flow) · [`sector_fund_flow_ths`](#sector_fund_flow_ths) · [`news_headlines`](#news_headlines) · [`flash_news_wire`](#flash_news_wire) · [`economic_calendar`](#economic_calendar) · [`economic_events`](#economic_events) · [`market_holidays`](#market_holidays) |
+| **L8 Risk and compliance** | [`pledge_stats`](#pledge_stats) · [`share_unlock_schedule`](#share_unlock_schedule) · [`regulatory_events`](#regulatory_events) |
+| **L9 Derivatives** | [`futures_member_positions`](#futures_member_positions) · [`commodity_bars`](#commodity_bars) · [`futures_contracts`](#futures_contracts) · [`option_contracts`](#option_contracts) · [`futures_bars`](#futures_bars) · [`option_bars`](#option_bars) · [`futures_continuous`](#futures_continuous) · [`option_greeks`](#option_greeks) |
 
-### PIT bitemporal extension columns
+<!-- schema-tier-index:end -->
 
-Apply only to the PIT datasets: `announcement_index`, `financial_statement_items`, `share_structure`, `shareholder_counts`, `top_holders`. **They do not apply to any other dataset.**
-
-The four columns are optional storage columns and are not part of the required shape in `DATASET_SCHEMAS`: old Parquet files without them are still readable,
-and the read side fills them in. Compact writes them to disk; old partitions without these columns get them written once at their next compact.
-
-| Column | Type | Description |
-|--------|------|-------|
-| available_at | timestamp, nullable | When the fact became available at the source; must be null when unknown, and must not be replaced by the report period during backfill |
-| source_published_at | timestamp, nullable | When the source actually published it; usually unknown for the current EastMoney historical backfill |
-| observed_at | timestamp, nullable | When the lake actually observed the row; for old files it is derived from `fetched_at` for compatibility |
-| revision_id | string, nullable | Stable fact/version identity; a SHA-256 truncated to 96 bits (24 hex characters), derived deterministically from the business fields and provenance, **without** the observation timestamp |
-
-`observed_at` and `fetched_at` are two names for the same thing, so neither takes part in compact's
-business digest comparison. Otherwise every reconciliation refetch would be judged a business change and mint a new revision,
-and each revision copies the whole dataset.
-
-### Partition keys (curated)
-
-| Dataset | Partition |
-|---------|-----------|
-| daily_bars | `trade_date` (monthly) |
-| index_bars | `trade_date` (yearly) |
-| minute_bars / minute_bars_5m | `trade_date` (daily) |
-| minute_bars_15m / minute_bars_30m / minute_bars_60m | `trade_date` (daily) |
-| trade_ticks | `trade_date` (daily) |
-| trading_status | `trade_date` (monthly) |
-| corporate_actions | `ex_date` (yearly) |
-| adj_factors | `trade_date` (monthly) |
-| financial_statement_items | `report_period` |
-| industry_members | `as_of_date` |
-| northbound_flows | `trade_date` |
-
-Multi-source snapshot path: `meta/source_snapshots/{dataset}/source={source}/data_version={ver}/`
-
-### Primary keys
-
-| Dataset | Primary key |
-|---------|-------------|
-| instruments | `(symbol)` |
-| etf_profiles | `(symbol, as_of_date)` |
-| trading_calendar | `(trade_date)` |
-| trading_status | `(symbol, trade_date)` |
-| daily_bars | `(symbol, trade_date)` |
-| index_bars | `(symbol, trade_date, frequency)` |
-| minute_bars / minute_bars_5m | `(symbol, trade_date, bar_time, frequency)` |
-| minute_bars_15m / minute_bars_30m / minute_bars_60m | `(symbol, trade_date, bar_time, frequency)` |
-| trade_ticks | `(symbol, trade_date, tick_seq)` |
-| corporate_actions | `(symbol, ex_date, action_type)` |
-| adj_factors | `(symbol, trade_date, adjust_type)` |
-| fund_flow | `(symbol, trade_date)` |
-| northbound_holdings | `(symbol, trade_date, channel)` |
-| northbound_flows | `(trade_date, channel)` |
-| margin_trading | `(symbol, trade_date)` |
-| sector_members | `(symbol, sector_code, as_of_date)` |
-| valuation_metrics | `(symbol, trade_date)` |
-| announcement_index | `(announcement_id)` |
-| financial_statement_items | `(symbol, report_period, statement_type, item_code, announce_date)` |
-| industry_members | `(symbol, classification_system, as_of_date)` |
-
-### MVP-P0 column definitions
+## Dataset fields
 
 #### instruments
 
 | Column | Type | Description |
 |--------|------|-------|
 | symbol | string | Primary key |
-| name | string |  |
+| name | string | Short name, without the exchange's day markers `XD`, `XR`, `DR`, `N` and `C` |
 | exchange | string | SH/SZ/BJ |
-| asset_type | string | stock/etf/index; the legacy `etf` value also covers some LOFs, so it cannot be used to decide ETF research eligibility |
-| list_date | date | Nullable |
+| asset_type | string | stock/etf/index; the legacy `etf` value also covers some LOFs and the listed REITs (Shanghai `508`, Shenzhen `180` and `181`), so it cannot be used to decide ETF research eligibility |
+| list_date | date | Nullable; for a code its quote source gave no date, filled from the CNINFO IPO calendar or an exchange's published date while `source` stays the row's source; the codes filled are listed in that revision's metadata `listing_dates` |
 | delist_date | date | Nullable; the last listed session (inclusive, halt placeholders count), i.e. the session before the removal date |
 | prev_symbol | string | Nullable |
 | source | string |  |
@@ -161,7 +94,7 @@ the [SZSE ETF list](https://fund.szse.cn/marketdata/etf/) and the [SZSE fund lis
 | trade_date | date |  |
 | is_trading | bool |  |
 | status | string | **Trading status**: `normal` / `suspended` / `delisted` |
-| risk_warning | bool | **Risk warning (ST/*ST)**, orthogonal to status; may be null (no evidence) |
+| risk_warning | bool | **Risk warning** (`ST` / `*ST`), orthogonal to status; may be null (no evidence) |
 | source | string | Delisted rows are determined from `instruments` and marked `derived_delisted` |
 | data_version | string |  |
 | fetched_at | timestamp |  |
@@ -186,10 +119,9 @@ each security's first status. Missing status, derived prints, unknown ST, and
 exclusion reasons are counted separately. This report covers printed keys only;
 it does not prove complete suspension history or historical ST coverage.
 
-Preview offline with `cne repair status-traded --start YYYY-MM-DD --end YYYY-MM-DD`,
-then add `--apply` after reviewing the plan. Apply recomputes against current committed
-inputs, publishes a new version and preserves the old one. Use annual or monthly
-windows. Strict historical universe reads still require independent ST evidence.
+Daily maintenance (`cne run maintain`) finds these missing keys offline and fills them:
+it recomputes against the current committed inputs, publishes a new version and
+preserves the old one. Strict historical universe reads still require independent ST evidence.
 
 **Reading an old lake does not fail.** Old rows encode ST as `status="st"`, and `validate_dataframe` upgrades them
 automatically on read (see `cnequity/domain/trading_status.py`); the physical files need no rewrite.
@@ -228,7 +160,7 @@ Quality checks reconcile volume against price per source; data without turnover 
 
 ##### Previous close (`pre_close`) {#previous-close}
 
-The day's previous close as published in exchange quotes, taken from SSE quote snapshots, the BSE quote board and TDX real-time quotes (Shenzhen via TDX), written by the daily update since 0.13.0. Bar history (TDX history, Sina, Baostock, THS) does not provide it, so those rows and existing history are empty. On an ex-dividend/ex-rights date the previous close is the ex-rights reference price computed by the exchange, so `previous trading day's close ÷ pre_close` is the adjustment-factor step that day should have, and 1 on ordinary days. Derived adjustment factors are checked against it; a deviation beyond tolerance (plus half a fen of rounding on the previous close) reports `adj_factor_pre_close_divergence`. When the same trading day is later backfilled from bars, an existing previous close is kept. `index_bars` shares this column, but nothing currently writes it.
+The day's previous close as published in exchange quotes, taken from SSE quote snapshots, the BSE quote board and TDX real-time quotes (Shenzhen stocks and the funds of both exchanges), written by the daily update since 0.13.0. When the BSE quote board is unavailable, Sina's batch quotes are used instead; they state the same previous close. Bar history (TDX history, Sina, Baostock, THS) does not provide it, so those rows and existing history are empty. On an ex-dividend/ex-rights date the previous close is the ex-rights reference price computed by the exchange, so `previous trading day's close ÷ pre_close` is the adjustment-factor step that day should have, and 1 on ordinary days. Derived adjustment factors are checked against it; a deviation beyond tolerance (plus half a fen of rounding on the previous close) reports `adj_factor_pre_close_divergence`. When the same trading day is later backfilled from bars, an existing previous close is kept. Where a Beijing bar lacks its previous close or turnover, `cne run maintain` fills it from the BSE quote board archived that day; with none archived, only the turnover is filled, from TDX, and the previous close stays empty. Where a fallback source states at least one lot less volume than the archived board at equal prices (a block trade it had not counted that evening, say), the board's volume and turnover replace it. A Shanghai or Shenzhen bar without a previous close is filled the same way from the SSE or SZSE board archived that day, only where the board's prices equal the bar's, and never its turnover. SZSE can be asked by date for a day with none archived; SSE serves the current session only, so there the previous close stays empty. `index_bars` shares this column, but nothing currently writes it. For history where it is empty, [`previous_close()`](../query/python-api.md#previous-close) derives it from closes and adjustment factors; the result is never written back to this column.
 
 ##### BSE volume and turnover include block trades {#bse-volume-and-turnover-include-block-trades}
 
@@ -256,7 +188,7 @@ Same structure as daily_bars, plus `frequency` (default `1d`).
 
 **Exception: `volume` is not in shares.** `index_bars` / `sector_bars` keep the raw value from the upstream index endpoint; the unit is unconfirmed, so it must not be used directly for single-stock turnover or summed with constituent volumes. Both datasets are still at `data_version=v1`.
 
-#### minute_bars / minute_bars_5m
+#### minute_bars / minute_bars_5m {#minute_bars}
 
 Intraday bars; the two datasets share one schema. **Optional**, off by default (`[minute_bars].enabled = false`), and not on the default daily wave.
 
@@ -293,9 +225,9 @@ Bars outside the session are filtered out, and the audit check `minute_bars_off_
 
 **Why each dataset holds only one frequency.** The 1m horizon is 95 days and the 5m horizon is 491 days, but a dataset has only one watermark, one `coverage_start` and one `history_horizon_days`. Mixed together, all three would be wrong for both frequencies. `frequency` is still in the schema and the primary key, so the two share the same column definition and the same quality checks.
 
-#### minute_bars_15m / minute_bars_30m / minute_bars_60m
+#### minute_bars_15m / minute_bars_30m / minute_bars_60m {#minute_bars_15m}
 
-Derived datasets resampled from the 1m and 5m data in the lake (`derive/minute_resample.py`). **Not computed by default**: neither the daily update nor `cne init` produces them; to put them in the lake, run `cne derive minute_bars_15m` manually (likewise for 30m and 60m). Without putting them in the lake, you can also compute them at query time with `resample_minute_history` using the same rules.
+Derived datasets resampled from the 1m and 5m data in the lake (`derive/minute_resample.py`). To store a frequency for the first time, run `cne derive minute_bars_15m` (likewise for 30m and 60m). The intraday group then maintains it after publishing the minute inputs. Without putting them in the lake, you can also compute them at query time with `resample_minute_history` using the same rules.
 
 For a given stock and day, 1m is used if present, otherwise 5m; if that day has 1m but some interval is missing a component bar, the whole day is skipped rather than falling back to 5m. Suspended stocks often have one 1m bar missing: days with no trades at all are counted in `skipped_halted_1m`, intraday halts and resumptions (bars unbroken, missing only at the start or end) in `skipped_partial_session_1m`; days with trades but a gap in the middle of the bars are counted in `skipped_incomplete_1m`, and the run is recorded as degraded. Without a window, only trading days not yet computed, or whose 1m / 5m content or computation rules have changed, are recomputed (judged by content, so rollbacks and restores also trigger it); this means 1m data filled in later makes the corresponding trading days get recomputed from 1m. `--start` / `--end` limit the window, and `--full` recomputes everything.
 
@@ -367,7 +299,7 @@ This is `history_floor_date`, a different mechanism from the minute bars' `histo
 
 #### futures_bars
 
-Per-**contract** daily bars for futures and options, taken from the daily market data files the exchanges publish themselves ([product boundary](../architecture/overview.md)). Each file lists every contract listed that day, **with a settlement price even when there was no trade**. Futures and options are split into two datasets, `futures_bars` / `option_bars`, whose shared columns have the same definitions.
+Per-**contract** daily bars for futures and options, taken from the daily market data files the exchanges publish themselves ([product boundary](catalog.md#derivative-coverage)). Each file lists every contract listed that day, **with a settlement price even when there was no trade**. Futures and options are split into two datasets, `futures_bars` / `option_bars`, whose shared columns have the same definitions.
 
 | Column | Type | Description |
 |--------|------|-------|
@@ -532,34 +464,11 @@ This lake's own option implied volatility and Greeks (derived, `derive/option_gr
 | data_version | string |  |
 | fetched_at | timestamp |  |
 
-Primary key `(symbol, trade_date)`, partitioned daily. Content fingerprints of market data, contracts, rates, model code and output are stored; a change in any dependency, a missing receipt or a stale result triggers recomputation. `--start/--end` specify a window and `--full` forces a full recompute; a partial recompute does not wrongly mark other dates as updated and does not move the watermark back. See the [derivatives research guide](../recipes/derivatives.md) for details.
-
-#### futures_minute_bars
-
-Futures 1-minute bars, covering only the contracts specified by `[futures] minute_products` / `minute_contracts`.
-
-| Column | Type | Description |
-|--------|------|-------|
-| symbol | string | Canonical contract symbol, same as `futures_bars` |
-| exchange | string | Same as `futures_bars` |
-| trade_date | date | Trading day; **night-session bars belong to the next trading day** (Friday 21:05 and Saturday 00:30 both belong to the following Monday), so here `trade_date` does not equal `bar_time.date()` |
-| bar_time | timestamp (naive) | The bar's **closing** minute (the first bar after the 09:00 open is labeled 09:01), Beijing time |
-| frequency | string | `1m` |
-| open | float64 | Null for minutes with no trades |
-| high | float64 | Null for minutes with no trades |
-| low | float64 | Null for minutes with no trades |
-| close | float64 |  |
-| volume | int64 |  |
-| open_interest | int64 |  |
-| source | string |  |
-| data_version | string |  |
-| fetched_at | timestamp |  |
-
-Primary key `(symbol, bar_time)`, partitioned daily. Sina keeps only the most recent 1023 bars per contract, so data can only accumulate forward from the day it is enabled, and it must run every trading day.
+Primary key `(symbol, trade_date)`, partitioned daily. Content fingerprints of market data, contracts, rates, model code and output are stored; a change in any dependency, a missing receipt or a stale result triggers recomputation. `--start/--end` specify a window and `--full` forces a full recompute; a partial recompute does not wrongly mark other dates as updated and does not move the watermark back. See the [derivatives research guide](../query/guide.md#intraday-and-derivatives) for details.
 
 #### commodity_bars
 
-Daily bars of domestic commodity futures **main continuous** contracts (EastMoney main continuous) + a narrow set of overseas markets (Sina COMEX gold ``GC0.CMX``).
+Daily bars of domestic commodity futures **main continuous** contracts (Sina main continuous; rows before 2026-08 came from EastMoney) + a narrow set of overseas markets (Sina COMEX gold ``GC0.CMX``).
 
 | Column | Type | Description |
 |--------|------|-------|
@@ -571,8 +480,8 @@ Daily bars of domestic commodity futures **main continuous** contracts (EastMone
 | high | float64 |  |
 | low | float64 |  |
 | close | float64 |  |
-| volume | int64 | Lots (EastMoney basis; often 0 for Sina overseas data) |
-| amount | float64 | Turnover (nullable for overseas) |
+| volume | int64 | Lots (often 0 for Sina overseas data) |
+| amount | float64 | Turnover (Sina serves none, so null; only EastMoney rows before 2026-08 carry it) |
 | open_interest | float64 | Nullable |
 | source | string | Provenance (`eastmoney` / `sina`) |
 | data_version | string | Provenance (`eastmoney` / `sina`) |
@@ -600,7 +509,7 @@ Daily update: `macro_risk` group. History: `cne backfill commodity_bars [--start
 | allotment_ratio | float64 | **Per share** (rights issue: shares offered per 1 share held); nullable |
 | allotment_price | float64 | Rights issue price (CNY/share), **not** a ratio; nullable |
 | reference_price | float64 | `reorg_transfer` and `exchange_reference` only: the ex-rights (ex-dividend) reference price (CNY/share); must be null for other types |
-| source | string |  |
+| source | string | `<source>_redated`: the source dated the event a few days off and a repair moved it to the session where both factor vendors step; the original date is in that revision's metadata `moved_rows` |
 | data_version | string |  |
 | fetched_at | timestamp |  |
 
@@ -610,7 +519,7 @@ Daily update: `macro_risk` group. History: `cne backfill commodity_bars [--start
 > "4 capitalization shares per 10" → 0.4, "3 rights shares per 10" → 0.3). TDX sends these amounts as single-precision floats, so they are half-up rounded to 6 decimal places before that division (the tail is at most 4e-8); the rights price and the unit-split factor are rounded the same way and are not divided by 10. Downstream accounting works on actual holdings with no further division by 10:
 > `shares_after = shares × (1 + bonus_ratio + transfer_ratio) × split_factor`,
 > `cash = shares × cash_dividend`. `allotment_price` is a per-share price, not a ratio, and is not divided by 10.
-> `cash_dividend` is the declared per-share amount. When a company holds repurchased shares, the exchange computes the ex-rights reference price from a virtual per-share amount spread over total shares, which is smaller, so the adjustment factor steps slightly less (up to about 0.5% observed).
+> `cash_dividend` is the declared per-share amount. When a company holds repurchased shares, the exchange computes the ex-rights reference price from a virtual per-share amount spread over total shares, which is smaller, so the adjustment factor steps slightly less.
 > Note: TDX `xdxr` does not split bonus and capitalization shares; it writes their sum to `bonus_ratio` (`transfer_ratio=0`);
 > the total multiplier is correct, but the bonus/capitalization split is distinguishable only on the EastMoney daily path. An EastMoney plan that
 > includes a cash dividend, bonus shares and capitalization shares together is split into several `(symbol, ex_date, action_type)` records, so that a single `action_type`
@@ -652,14 +561,17 @@ Point-in-time (PIT) queries **must** filter `announce_date <= as_of` on the read
 | symbol | string |  |
 | report_period | string | e.g. ``2024Q1`` |
 | statement_type | string | income / balance / cashflow / indicator |
-| item_code | string | See the table below |
+| item_code | string | Every item is in [Financial statement items](financial-items.md); the original 30 are below |
 | item_value | float64 | Amounts in CNY; ratios as percentages; per-share items in CNY/share |
-| announce_date | date | **PIT axis**: first disclosure date (from the earnings report `RPT_LICO_FN_CPD`) |
+| announce_date | date | **PIT axis**: first disclosure date (from the earnings report `RPT_LICO_FN_CPD`; F10 rows use `NOTICE_DATE`). When F10 shows a changed figure, the new vintage is dated the day it was observed |
+| consolidation | string | `consolidated` or `parent` statements; only consolidated statements are collected. Null on rows written before schema v2, which are all consolidated |
+| vintage_kind | string | What made this a vintage: `original` first disclosure, `correction` a correction announcement, `restated_comparative` a later report's restated prior-period figure, `observed_change` a change we observed with no announcement behind it, `reconstructed` a vendor backfill. Null on rows written before schema v2 |
+| evidence | int8 | Evidence level: 3 parsed from the original filing, 2 collected daily (exact observation time), 1 vendor backfill (first-disclosure date, possibly restated value), 0 derived. `pit_mode="strict"` rejects 1 and 0; when null, the level follows from `source` as before v2 |
 | source | string |  |
 | data_version | string |  |
 | fetched_at | timestamp |  |
 
-**item_code overview** (by `statement_type`):
+**The original 30 item_codes** (by `statement_type`; EastMoney's F10 statements add about 470 more each day, see [Financial statement items](financial-items.md)):
 
 | statement_type | item_code |
 |----------------|-----------|
@@ -699,7 +611,7 @@ Definition notes:
 
 #### fund_flow_ths
 
-THS per-stock fund flow, written only when push2 cannot provide `fund_flow` (`steps/ths_fallback.py`).
+THS per-stock fund flow, written when EastMoney cannot provide `fund_flow` (`steps/fund_flow_ths.py`).
 
 | Column | Type | Description |
 |--------|------|-------|
@@ -727,6 +639,23 @@ The exchange sources collect Shanghai and Shenzhen separately. When one exchange
 | margin_buy | float64 |  |
 | short_balance | float64 |  |
 | short_sell_volume | float64 |  |
+| source | string | Provenance |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### etf_shares
+
+Daily total shares of every Shanghai and Shenzhen ETF, from both exchanges' fund size tables, including the money-market ETFs that SSE lists separately. Shanghai starts on 2012-01-04, Shenzhen on 2016-12-28.
+
+- **Usable the next day**: these are the figures after the day's clearing, and SZSE publishes its final version the next business morning, so each session is filled by the following daily update. In a backtest, use them from the next trading day. A day is written once both exchanges have final figures; SZSE's same-evening provisional version is not stored.
+- **Unadjusted**: a share split or merger makes the figure jump, which is not a creation or redemption. The jump lands on the session **before** the ex-date, while the price adjusts on the ex-date, so shares × close is off by the split ratio on that session. Handle the `unit_split` rows of `corporate_actions` when computing fund size or net creations.
+- **Kept as published**: a few small funds double for one day and revert the next, and some days lack a few funds (about 20 from Shenzhen on 2025-05-19); that is what the exchanges published.
+
+| Column | Type | Description |
+|--------|------|-------|
+| symbol | string |  |
+| trade_date | date | The session the shares belong to |
+| total_shares | float64 | Total shares (SSE's table is in units of 10,000; converted) |
 | source | string | Provenance |
 | data_version | string | Provenance |
 | fetched_at | timestamp | Provenance |
@@ -764,12 +693,12 @@ The exchange sources collect Shanghai and Shenzhen separately. When one exchange
 |--------|------|-------|
 | symbol | string |  |
 | trade_date | date |  |
-| pe_ttm | float64 | Trailing-twelve-month P/E (TTM); null for EastMoney push2 rows |
+| pe_ttm | float64 | Trailing-twelve-month P/E (TTM); null for historical EastMoney push2 rows |
 | pb | float64 |  |
 | ps_ttm | float64 |  |
 | total_mv | float64 | CNY; for the basis, see `total_mv_basis` |
 | float_mv | float64 | CNY; for the basis, see `float_mv_basis` |
-| pe_dynamic | float64 | Dynamic P/E (latest period annualized, push2 `f9`); a different basis from `pe_ttm`, do not mix them |
+| pe_dynamic | float64 | Dynamic P/E (latest period annualized, `f9` of historical push2 rows); a different basis from `pe_ttm`, do not mix them |
 | total_mv_basis | string | `vendor_reported`, `close_x_share_structure` (close × total shares in effect that day) or `close_x_year_end_shares_estimate` (close × total shares at the previous year end, an estimate); nullable in old rows |
 | float_mv_basis | string | `vendor_reported`, `close_x_turn_implied_shares` (close × float shares implied by turnover rate), `close_x_turn_implied_shares_repaired` (converted from the old average-trade-price basis by close/average price) or `vwap_x_turn_implied_shares` (old average-trade-price basis, with no consistent quotes to convert); nullable in old rows |
 | shares_as_of | date | Effective or statistics date of the share count used to compute total market value; null for vendor-reported values |
@@ -852,6 +781,8 @@ and `actual_date` is filled in after actual disclosure (null before then).
 
 #### index_constituents
 
+Indices read daily from their publisher: SSE Composite, SSE 50, CSI 300, STAR 50, CSI 100, CSI 500, CSI 800 and CSI 1000 (China Securities Index), and Shenzhen Component and ChiNext (CNI). When the publisher cannot be read, EastMoney's membership for the day is used.
+
 | Column | Type | Description |
 |--------|------|-------|
 | index_symbol | string | e.g. ``000300.SH`` |
@@ -890,26 +821,53 @@ The `industry-levels` step of `cne migrate` fills the level columns for the stor
 For counts by level, read `l1_*`..`l3_*`, not `industry_code` on those rows.
 
 An industry code is not an identity on its own: Shenwan reused its old code strings when it replaced its taxonomy on 2021-07-30.
-`cne derive industry_taxonomy` writes each industry as `industry_id = system:version:code` (e.g. `sw:2014:480101`, `sw:2021:480101`, `eastmoney:board:1279`)
-to `meta/industry_taxonomy.parquet`, with its level, name, `parent_id`, first and last snapshot date and largest member count; the Shenwan version follows the snapshot date.
-`cne derive industry_crosswalk` compares the members of Shenwan and EastMoney industries at the same level on a day both have a full snapshot, and adds each pair's overlap evidence and relation
-(`equivalent`, `left_within_right`, `right_within_left`, `partial`) to `meta/industry_crosswalk.parquet`; it is evidence only and merges no identities.
+The SQL view `industry_taxonomy` gives each industry as `industry_id = system:version:code` (e.g. `sw:2014:480101`, `sw:2021:480101`, `eastmoney:board:1279`),
+with its level, name, `parent_id`, first and last snapshot date and largest member count; the Shenwan version follows the snapshot date.
+The view `industry_crosswalk` compares the members of Shenwan and EastMoney industries at the same level on every day both have a full snapshot, and gives each pair's overlap evidence and relation
+(`equivalent`, `left_within_right`, `right_within_left`, `partial`); it is evidence only and merges no identities.
+Both are computed from `industry_members` when read and follow the snapshot the reader pinned, e.g. `cne query --sql "SELECT * FROM industry_taxonomy"`.
 
 #### macro_indicators
 
+A long table: one row is one indicator's value on one observation date; filter by `indicator_id`. The full list is below (the start is the source's first value, not how far the local lake has been backfilled).
+
+| indicator_id | Meaning | Unit | Frequency | Source | Starts |
+|---|---|---|---|---|---|
+| `shibor_on`, `shibor_1w`, `shibor_2w`, `shibor_1m`, `shibor_3m`, `shibor_6m`, `shibor_9m`, `shibor_1y` | Shibor, eight tenors from overnight to 1 year | % | daily | eastmoney | 2006-10-08 |
+| `cnbond_yield_10y` | China 10-year government bond yield | % | daily | eastmoney | 2002-01-04 |
+| `usbond_yield_10y` | US 10-year Treasury yield (same report) | % | daily | eastmoney | — |
+| `usdcnh` | USD/offshore CNY, Sina forex day-k close | CNY per USD | daily | sina | 2014-11-07 |
+| `usdcny` | USD/onshore CNY spot, Sina forex day-k close: the last trade at the end of the night session (03:00 next day since 2023, 23:30 before), not the CFETS official 16:30 close | CNY per USD | daily | sina | 1994-08-30 |
+| `dxy` | US dollar index, Sina day-k close | index | daily | sina | 1985-11-08 |
+| `cny_central_parity_usd`, `_eur`, `_jpy`, `_hkd` | RMB central parity (published by CFETS at 9:15 each day, taken from SAFE), per one unit of foreign currency | CNY per unit | daily | safe | 1994-01-03; EUR 2002-04-02 |
+| `lpr_1y`, `lpr_5y` | Loan Prime Rate; `obs_date` is the release date | % | monthly | eastmoney | 2019-08-20 |
+| `cpi_yoy` | National CPI, year on year | % | monthly | eastmoney | — |
+| `ppi_yoy` | PPI, year on year | % | monthly | eastmoney | — |
+| `m1_yoy`, `m2_yoy` | M1 and M2, year on year | % | monthly | eastmoney | — |
+| `pmi_manufacturing` | Manufacturing PMI | index | monthly | eastmoney | — |
+| `social_financing` | Aggregate financing to the real economy, monthly increment | 100 million CNY | monthly | pboc | — |
+| `household_deposits` | Household deposits outstanding (PBOC Sources and Uses of Credit Funds of Financial Institutions, RMB) | 100 million CNY | monthly | pboc | 2015-01 |
+| `rmb_loans_new` | New RMB loans, monthly increment | 100 million CNY | monthly | eastmoney | 2008-01 |
+| `fx_reserves`, `gold_reserves` | Foreign exchange reserves and gold reserves | 100 million USD | monthly | eastmoney | 2008-01; gold 2015-06 |
+| `rrr_large`, `rrr_small` | Reserve requirement ratio for large and for small/medium institutions, after the change; `obs_date` is the effective date, with no rows between changes | % | event | eastmoney | 2007-01-15 |
+
+Except for LPR, a monthly indicator's `obs_date` is the last day of its month, not the release date; add the publication lag yourself for point-in-time research.
+
 | Column | Type | Description |
 |--------|------|-------|
-| indicator_id | string | e.g. ``shibor_3m``, ``cnbond_yield_10y``, ``lpr_1y``, ``usdcnh`` (USD/offshore CNY close from Sina forex day-k, `source=sina`) |
+| indicator_id | string | See the table above |
 | obs_date | date | Observation / release date |
 | value | float64 |  |
-| frequency | string | ``daily`` / ``monthly`` |
+| frequency | string | ``daily`` / ``monthly`` / ``event`` (a value only on the day a change takes effect) |
 | source | string | Provenance |
 | data_version | string | Provenance |
 | fetched_at | timestamp | Provenance |
 
 #### market_breadth
 
-Computed from curated ``daily_bars`` relative to the previous trading day.
+Computed from published ``daily_bars`` relative to the previous trading day.
+
+Moves are measured from the exchange's previous close: ``pre_close`` of the day's bar, or, where it is missing, the previous day's close scaled by that day's change in ``adj_factors``, so an ex-date is measured from the ex-rights reference price. ``limit_up_count`` and ``limit_down_count`` count stocks closing exactly at the limit price, which follows from the board, the date and the risk-warning state. A close beyond that price means the session had no limit (a new listing's first days, the first day of a delisting period) and is not counted. Stocks marked S (share reform unfinished) are measured with 10%; their limit is 5%.
 
 | Column | Type | Description |
 |--------|------|-------|
@@ -991,7 +949,7 @@ Two channels: ``announcement_keywords`` (announcement titles) and ``stock_news_n
 | data_version | string | Provenance |
 | fetched_at | timestamp | Provenance |
 
-#### stock_news (on-demand cache) {#stock_news按需缓存}
+#### stock_news (on-demand cache) {#stock_news}
 
 Cached JSON: ``meta/on_demand/stock_news/{symbol}.json``; fetched via ``cne query --dataset stock_news --symbol``.
 
@@ -1124,7 +1082,7 @@ Cached JSON: ``meta/on_demand/stock_news/{symbol}.json``; fetched via ``cne quer
 
 #### sector_fund_flow_ths
 
-THS industry and concept sector fund flow, written only when push2 cannot provide `sector_fund_flow`; the sector classification is THS's own and does not map to EastMoney sector codes.
+THS industry and concept sector fund flow, the daily source since `sector_fund_flow` stopped its daily update; the sector classification is THS's own and does not map to EastMoney sector codes.
 
 | Column | Type | Description |
 |--------|------|-------|
@@ -1260,7 +1218,7 @@ Tushare `report_rc` broker forecasts; needs your own Tushare token in `[sources.
 | org_name | string | Broker |
 | author_name | string | Analysts |
 | quarter | string | Forecast period, e.g. 2024Q4 |
-| rating | string | Rating, e.g. 买入/增持 |
+| rating | string | Rating, e.g. `买入` (Buy) / `增持` (Overweight) |
 | op_rt | float64 | Revenue, 10k CNY |
 | op_pr | float64 | Operating profit, 10k CNY |
 | tp | float64 | Total profit, 10k CNY |
@@ -1295,7 +1253,9 @@ Tushare `namechange` security name history; needs your own Tushare token in `[so
 
 #### limit_prices
 
-Tushare `stk_limit` limit-up and limit-down prices; needs your own Tushare token in `[sources.tushare]`. One row per stock and session, from 2007-01-04.
+Limit-up and limit-down prices, one row per stock and session. The daily update computes them from the lake's bars by the exchanges' rules (`source = derived`), without a token: previous close × the board's band, with the rules for risk-warning stocks, unfinished share reforms and new listings. With a Tushare token, `cne backfill limit_prices` reads `stk_limit` from 2007-01-04; without one it computes sessions from 2020-08-24.
+
+A session without limits is written as the exchanges write it: a very large limit-up price (99999.999 in Shanghai, 999999.999 in Shenzhen, 99999.99 in Beijing) and a limit-down price of 0.01 (null in Beijing). These are a new listing's first sessions (five in Shanghai and Shenzhen, one in Beijing) and the first day of a delisting period, which only shows in prices beyond the usual band. A stock without a reliable previous close is left out. Only stocks with a bar that day are computed.
 
 | Column | Type | Description |
 |--------|------|-------|
@@ -1303,7 +1263,7 @@ Tushare `stk_limit` limit-up and limit-down prices; needs your own Tushare token
 | trade_date | date | Session |
 | up_limit | float64 | Limit-up price (yuan) |
 | down_limit | float64 | Limit-down price (yuan) |
-| source | string | Provenance (tushare) |
+| source | string | Provenance (derived, tushare) |
 | data_version | string | Provenance |
 | fetched_at | timestamp | Provenance |
 
@@ -1339,7 +1299,7 @@ Tushare's own `moneyflow` measure; needs your own Tushare token in `[sources.tus
 
 #### convertible_bonds
 
-Tushare `cb_basic` + `cb_issue` convertible and exchangeable bond terms, one row per bond. Needs your own Tushare token in `[sources.tushare]`. Privately placed bonds have no public offering and no listing date.
+Convertible bond terms, one row per bond, from EastMoney without a token. For a bond already in the lake only the listing date, delisting date, current coupon and conversion price are updated, and other fields are filled where empty; a new bond is written whole. EastMoney has no remaining size, full name, conversion suspension date, offering announcement date or offering method, and no exchangeable or privately placed bonds. With a Tushare token, `cne backfill convertible_bonds` reads `cb_basic` + `cb_issue` for those. Privately placed bonds have no public offering and no listing date.
 
 | Column | Type | Description |
 |--------|------|-------|
@@ -1352,7 +1312,7 @@ Tushare `cb_basic` + `cb_issue` convertible and exchangeable bond terms, one row
 | par_value | float64 | Par value (yuan) |
 | issue_price | float64 | Issue price (yuan) |
 | issue_size | float64 | Issue size (yuan) |
-| remaining_size | float64 | Remaining size (yuan) |
+| remaining_size | float64 | Remaining size (yuan); updated only by a Tushare backfill |
 | term_years | float64 | Term (years) |
 | coupon_rate | float64 | Current coupon rate (%) |
 | coupon_schedule | string | Coupon schedule by year, as given |
@@ -1369,7 +1329,7 @@ Tushare `cb_basic` + `cb_issue` convertible and exchangeable bond terms, one row
 | issue_method | string | Offering method, as given |
 | subscription_date | date | Online subscription date |
 | holder_allotment_record_date | date | Record date for the shareholder allotment |
-| source | string | Provenance (tushare) |
+| source | string | Provenance (eastmoney, tushare) |
 | data_version | string | Provenance |
 | fetched_at | timestamp | Provenance |
 
@@ -1415,38 +1375,38 @@ Tushare `stk_holdertrade` announced trades by major holders and executives, from
 
 #### share_repurchases
 
-Tushare `repurchase` buyback progress announcements, from 2005. Needs your own Tushare token in `[sources.tushare]`.
+Buyback proposals and progress announcements. The daily update reads EastMoney, without a token. EastMoney keeps only the latest state of each plan, so a plan gives at most three rows: the proposal, the shareholder approval and the latest notice. A notice replaced between two updates is not available. With a Tushare token, `cne backfill share_repurchases` reads `repurchase`, which has every announcement from 2005; EastMoney rows are not written inside the dates Tushare already covers.
 
 | Column | Type | Description |
 |--------|------|-------|
-| event_id | string | Hash of every field |
+| event_id | string | Event identifier: a hash of every field for Tushare rows, of the plan, stage and announcement date for EastMoney rows |
 | symbol | string | Legacy Beijing codes are stored under the 920 code |
 | ann_date | date | Announcement date; availability date |
-| progress_date | date | Progress as of |
+| progress_date | date | Progress as of; empty in EastMoney rows |
 | stage | string | `plan`, `approved`, `in_progress`, `completed` or `stopped` |
-| expiry_date | date | Buyback deadline |
-| shares | float64 | Shares bought back (or planned) |
-| amount | float64 | Amount bought back (or planned, yuan) |
-| price_high | float64 | Price cap (yuan/share) |
-| price_low | float64 | Price floor (yuan/share) |
-| source | string | Provenance (tushare) |
+| expiry_date | date | Buyback deadline; empty in EastMoney rows |
+| shares | float64 | Shares bought back (or planned); empty in EastMoney `plan` and `approved` rows |
+| amount | float64 | Amount bought back (or the planned maximum, yuan); empty in EastMoney `approved` rows |
+| price_high | float64 | Price cap; the highest price paid in progress and completion notices (yuan/share) |
+| price_low | float64 | Price floor; the lowest price paid in progress and completion notices (yuan/share) |
+| source | string | Provenance (eastmoney, tushare) |
 | data_version | string | Provenance |
 | fetched_at | timestamp | Provenance |
 
 #### pledge_stats
 
-Tushare `pledge_stat` weekly share-pledge totals, from 2014-03-07. Needs your own Tushare token in `[sources.tushare]`. The source lists a few dozen stocks twice each week; one row is kept.
+ChinaClear weekly share-pledge totals, from 2014-03-07, read from EastMoney without a token. With a Tushare token, a backfill reads `pledge_stat`.
 
 | Column | Type | Description |
 |--------|------|-------|
 | symbol | string | Legacy Beijing codes are stored under the 920 code |
-| end_date | date | Week end (Friday) |
+| end_date | date | Last trading session of the week |
 | pledge_count | int64 | Number of pledges |
 | unrestricted_pledged_shares | float64 | Pledged unrestricted shares |
 | restricted_pledged_shares | float64 | Pledged restricted shares |
-| total_shares | float64 | Total shares |
+| total_shares | float64 | Total shares; empty in EastMoney rows |
 | pledge_ratio | float64 | Pledge ratio (%) |
-| source | string | Provenance (tushare) |
+| source | string | Provenance (eastmoney, tushare) |
 | data_version | string | Provenance |
 | fetched_at | timestamp | Provenance |
 
@@ -1542,7 +1502,7 @@ Tushare `fut_holding` futures member volume and long/short open-interest ranking
 
 #### earnings_forecasts
 
-Tushare `forecast` company earnings forecasts (业绩预告), from 2004. Needs your own Tushare token in `[sources.tushare]`.
+Company forecasts of net profit attributable to the parent (业绩预告), read from EastMoney without a token. With a Tushare token, a backfill reads `forecast`, from 2004.
 
 | Column | Type | Description |
 |--------|------|-------|
@@ -1550,15 +1510,15 @@ Tushare `forecast` company earnings forecasts (业绩预告), from 2004. Needs y
 | ann_date | date | Announcement date |
 | period_end | date | Report period end |
 | forecast_type | string | `increase` / `slight_increase` / `continued_profit` / `turnaround` / `decrease` / `slight_decrease` / `first_loss` / `continued_loss` / `loss_narrowed` / `loss_widened` / `uncertain` / `other` |
-| change_min_pct | float64 | Lower bound of the profit change (%) |
-| change_max_pct | float64 | Upper bound of the profit change (%) |
+| change_min_pct | float64 | Lower bound of the profit change (%); two decimals from EastMoney |
+| change_max_pct | float64 | Upper bound of the profit change (%); two decimals from EastMoney |
 | net_profit_min | float64 | Forecast net profit, lower bound (yuan) |
 | net_profit_max | float64 | Forecast net profit, upper bound (yuan) |
 | prior_net_profit | float64 | Prior-year net profit attributable to the parent (yuan) |
-| first_ann_date | date | First announcement date |
+| first_ann_date | date | First announcement date; empty in EastMoney rows |
 | summary | string | Forecast summary |
 | change_reason | string | Reason for the change |
-| source | string | Provenance (tushare) |
+| source | string | Provenance (eastmoney, tushare) |
 | data_version | string | Provenance |
 | fetched_at | timestamp | Provenance |
 
@@ -1735,7 +1695,7 @@ Tushare `limit_cpt_list` strongest boards, from 2023-11. Needs your own Tushare 
 | sector_name | string | Board name |
 | rank | int64 | Rank |
 | days_listed | int64 | Days on the list |
-| limit_stat | string | Limit-up summary (source text, e.g. 7天4板) |
+| limit_stat | string | Limit-up summary (source text, e.g. `7天4板` for 4 limit-ups in 7 sessions) |
 | consecutive_limit_stocks | int64 | Stocks on a streak |
 | limit_up_stocks | int64 | Limit-up stocks |
 | pct_change | float64 | Change (%) |
@@ -1745,7 +1705,7 @@ Tushare `limit_cpt_list` strongest boards, from 2023-11. Needs your own Tushare 
 
 #### kpl_limit_ups
 
-Tushare `kpl_list` 开盘啦 limit-up list, from 2018-01. Needs your own Tushare token in `[sources.tushare]`.
+Tushare `kpl_list` Kaipanla (`开盘啦`) limit-up list, from 2018-01. Needs your own Tushare token in `[sources.tushare]`.
 
 | Column | Type | Description |
 |--------|------|-------|
@@ -1846,28 +1806,96 @@ Tushare `stk_rewards` executive pay and holdings. Needs your own Tushare token i
 | data_version | string | Provenance |
 | fetched_at | timestamp | Provenance |
 
-### Compact deduplication
+#### delisting_evidence
 
-During compact, rows are grouped by primary key and the row with the largest `fetched_at` is kept.
+| Column | Type | Description |
+|--------|------|-------|
+| symbol | string |  |
+| status | string | `sina` rows: `delisted` or `never_issued` (the code was never issued); always `delisted` on `baostock` rows |
+| last_traded_date | date | `sina` rows: the last session with a trade |
+| list_date | date | `baostock` rows: listing date |
+| delist_date | date | `baostock` rows: formal delisting date |
+| source | string | `sina` (delisting catalogue probe) or `baostock` (security master) |
+| data_version | string |  |
+| fetched_at | timestamp |  |
 
-### DuckDB views
+#### cell_decisions
 
-Prefer the views in `{data_root}/duckdb/cnequity.duckdb` generated by `cne init` / compact
-over hand-written globs over a whole layer. `hive_partitioning=true` applies **only** to datasets partitioned by day
-(directory values `YYYY-MM-DD`); yearly/monthly partitions must use `hive_partitioning=false` (the real date is in a file column).
-See [lake-layout](../architecture/lake-layout.md).
+The log of corrections made by rule to daily bars and trading statuses, and of missing bars added with their adjustment factor: what each source said, what the rule concluded, and the row before and after. It is published in the same commit as the rows it explains, so every correction can be traced to its evidence and a batch can be undone. A session no rule looked at has no entry. A session may have several; the latest `decided_at` counts, and a `disputed` entry leaves the earlier conclusion standing.
 
-```sql
--- daily_bars / adj_factors are partitioned by month (directories trade_date=YYYY-MM), so hive must be off
-CREATE VIEW daily_bars_view AS
-SELECT * FROM read_parquet('{root}/curated/daily_bars/**/*.parquet', hive_partitioning=false);
+`cne run maintain` judges, once a day, the sessions that have no bar but that a cached source answer speaks about. A row that was corrected or confirmed is not replaced by what a single source returns later, until its decision is undone.
 
-CREATE VIEW daily_bars_adj AS
-SELECT b.*, b.close * a.factor AS adj_close
-FROM daily_bars_view b
-LEFT JOIN read_parquet('{root}/derived/adj_factors/**/*.parquet', hive_partitioning=false) a
-  ON b.symbol = a.symbol AND b.trade_date = a.trade_date AND a.adjust_type = 'qfq';
+`verdict` is `settled` (the evidence agrees and the row was changed), `agrees` (the evidence supports the row as stored), `disputed` (no answer explains the evidence, nothing was changed, see `reason`) or `reverted` (an earlier correction was undone; the same rule version will not make it again).
 
--- Counterexample: for yearly-partitioned datasets such as index_bars, hive must be off, or the directory "1993" pollutes the DATE column
--- SELECT * FROM read_parquet('.../index_bars/**/*.parquet', hive_partitioning=false);
-```
+| Column | Type | Description |
+|--------|------|-------|
+| dataset | string | Whose row this is about: `daily_bars`, `adj_factors` or `trading_status` |
+| symbol | string |  |
+| trade_date | date |  |
+| decided_at | timestamp | When it was decided |
+| verdict | string | `settled`, `agrees`, `disputed` or `reverted` |
+| state | string | The session: `traded`, `no_print` (open without a trade, so no bar is owed) or `halted`; null when undecided |
+| reason | string | Why nothing was decided; also set on a changed row whose stated previous close could not be confirmed |
+| rule | string | `print` (prices, volume, turnover, previous close), `missing_print` (a missing bar added with its factor) or `session` (the state of the day) |
+| rule_version | int64 | Version of the rule; an undo names a rule and a version |
+| before | string | The whole row before, as JSON; null when there was none |
+| after | string | The whole row after, as JSON |
+| evidence | string | Every reading the rule was given, as JSON |
+| source | string |  |
+| data_version | string |  |
+| fetched_at | timestamp |  |
+
+#### quote_snapshots
+
+Intraday quote snapshots. **Optional**, off by default (`[quote_snapshots].enabled = false`). During the session, `cne realtime record` polls the configured scope (a watchlist or every A-share) every interval and keeps only rows that changed since the previous poll, spooling them under the data root. The next daily update's `quote_snapshots` step (group `realtime`) publishes each finished session. `cne schedule` starts the recorder on trading days.
+
+**Missed stretches cannot be recovered**: no vendor replays its quote page. Only the latest session is owed; a session with nothing recorded, and the stretches a recorded one is missing, are answered `lost` with the reason and times, which `cne check` lists but does not report as owed and `cne sync` does not chase. These are the vendors' Level-1 snapshots (the exchange publishes one about every 3 seconds), not individual trades.
+
+| Column | Type | Description |
+|--------|------|-------|
+| symbol | string |  |
+| trade_date | date | Partition column; the quote's session |
+| quote_time | timestamp (naive) | The vendor's quote time (Beijing time, to the second); the poll's time when the vendor gives none. Part of the key: one row per time |
+| last | float64 | Latest price, **unadjusted** |
+| prev_close | float64 | The exchange's previous close |
+| open | float64 |  |
+| high | float64 |  |
+| low | float64 |  |
+| volume | int64 | Session volume so far, **shares** |
+| amount | float64 | Session turnover so far, yuan |
+| bid1 | float64 | Bid price 1 |
+| bid2 | float64 | Bid price 2 |
+| bid3 | float64 | Bid price 3 |
+| bid4 | float64 | Bid price 4 |
+| bid5 | float64 | Bid price 5 |
+| bid_vol1 | int64 | Bid size 1, shares |
+| bid_vol2 | int64 | Bid size 2, shares |
+| bid_vol3 | int64 | Bid size 3, shares |
+| bid_vol4 | int64 | Bid size 4, shares |
+| bid_vol5 | int64 | Bid size 5, shares |
+| ask1 | float64 | Ask price 1 |
+| ask2 | float64 | Ask price 2 |
+| ask3 | float64 | Ask price 3 |
+| ask4 | float64 | Ask price 4 |
+| ask5 | float64 | Ask price 5 |
+| ask_vol1 | int64 | Ask size 1, shares |
+| ask_vol2 | int64 | Ask size 2, shares |
+| ask_vol3 | int64 | Ask size 3, shares |
+| ask_vol4 | int64 | Ask size 4, shares |
+| ask_vol5 | int64 | Ask size 5, shares |
+| status | string | `trading`, `suspended` and so on; null when unknown |
+| source | string | Provenance (Tencent, Sina or TDX) |
+| data_version | string |  |
+| fetched_at | timestamp |  |
+
+### Export Parquet
+
+To access published data as standalone files, see [export Parquet](../query/guide.md#parquet).
+
+## Next steps {#next}
+
+| Goal | Go to |
+|---|---|
+| See which data exists and how far it reaches | [Data and coverage](catalog.md) |
+| Read and query with research semantics | [Query and research](../query/guide.md) |
+| Look up financial statement item codes | [Financial statement items](financial-items.md) |

@@ -74,7 +74,7 @@ sources:
     rate_limit: unknown
     retained_payloads: unknown
     legal_status: unknown
-    notes: 期货交易所自行发布的逐合约日行情与合约参数文件，是 futures_bars、option_bars 与两张合约表的主源（ADR-0013）。
+    notes: 期货交易所自行发布的逐合约日行情与合约参数文件，是 futures_bars、option_bars 与两张合约表的主源。
       当前读取上期所（含上期能源品种）日行情与 ContractBaseInfo JSON、郑商所 datadaily 旧存档与 DFSStaticFiles 日行情及参考 XML、
       广期所 interfacesWebTiDayQuotes 与合约信息接口、中金所 sj/hqsj/rtj 日行情 CSV 与 sj/jycs 交易参数 XML。与 exchange 标签（沪深北证券交易所）是不同的
       发布方，命名也刻意避开 exchange_ 前缀，避免按前缀继承那一条政策。大商所官网所有端点返回 412 JS 挑战（2026-09-26 经大陆出口复测依旧），本项目
@@ -129,8 +129,24 @@ sources:
     notes: 用于行情备源与复权因子；具体接口服务条款、访问频率和数据再利用边界尚未核实。
     derived: false
 
-  eastmoney_kline+sina_global:
-    owner: 东方财富 + 新浪财经（复合回填标签）
+  tencent:
+    owner: 腾讯证券（Tencent；qt.gtimg.cn 行情、ifzq.gtimg.cn 分时）
+    access_type: public_http_endpoint
+    tos_url: unknown
+    tos_reviewed_at: unknown
+    authentication: none_observed
+    personal_use: unknown
+    commercial_use: unknown
+    cache_allowed: unknown
+    redistribution: unknown
+    rate_limit: unknown
+    retained_payloads: unknown
+    legal_status: unknown
+    notes: 用于实时行情首选源和可选的盘中快照录制（quote_snapshots）；接口服务条款、访问频率和数据再利用边界尚未核实。
+    derived: false
+
+  tencent_sohu_turnover:
+    owner: 腾讯证券、搜狐证券、上海证券交易所
     access_type: composite_public_http_endpoint
     tos_url: unknown
     tos_reviewed_at: unknown
@@ -142,7 +158,23 @@ sources:
     rate_limit: unknown
     retained_payloads: unknown
     legal_status: unknown
-    notes: 由东财国内主连与新浪全球期货接口组成的复合回填源；两个上游的条款与组合输出权限均须分别确认。
+    notes: 仅用于核对历史成交单位。交易所原价、腾讯日线成交量与搜狐历史成交额须相互印证。
+    derived: true
+
+  sina_kline+sina_global:
+    owner: 新浪财经（复合回填标签）
+    access_type: composite_public_http_endpoint
+    tos_url: unknown
+    tos_reviewed_at: unknown
+    authentication: none_observed
+    personal_use: unknown
+    commercial_use: unknown
+    cache_allowed: unknown
+    redistribution: unknown
+    rate_limit: unknown
+    retained_payloads: unknown
+    legal_status: unknown
+    notes: 由新浪国内期货主连与新浪全球期货两个接口组成的复合回填源；接口条款与组合输出权限尚未核实。
     derived: false
 
   cninfo:
@@ -239,6 +271,22 @@ sources:
     retained_payloads: unknown
     legal_status: unknown
     notes: 用于社会融资规模等官方统计附件；具体附件版权、数据库权利和再分发条件尚未核实。
+    derived: false
+
+  safe:
+    owner: 国家外汇管理局（SAFE）
+    access_type: official_public_web_page
+    tos_url: unknown
+    tos_reviewed_at: unknown
+    authentication: none_observed
+    personal_use: unknown
+    commercial_use: unknown
+    cache_allowed: unknown
+    redistribution: unknown
+    rate_limit: unknown
+    retained_payloads: unknown
+    legal_status: unknown
+    notes: 用于人民币汇率中间价历史（外汇局转载的 CFETS 9:15 中间价）；网站使用条款和再分发条件尚未核实。
     derived: false
 
   derived:

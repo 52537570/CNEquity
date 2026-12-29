@@ -2,15 +2,12 @@
 
 import json
 from datetime import datetime
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import httpx
 import polars as pl
 
-from cnequity.adapters.exchange.etf_profiles import _get_official_response
-from cnequity.adapters.exchange.fund_volume import (
+from cnequity.datasets.daily_bars.fund_volume import (
     PARAMS,
     PEER_URL,
     fund_dayk_url,
@@ -18,32 +15,29 @@ from cnequity.adapters.exchange.fund_volume import (
     parse_fund_peer,
     parse_sse_fund_dayk,
 )
+from cnequity.datasets.etf_profiles.exchange import _get_official_response
 from cnequity.domain.canonical import dedupe_lazy_by_primary_key
-from cnequity.domain.contracts import contract_fingerprint, dataset_contract
 from cnequity.domain.schemas import data_version_for, with_provenance
-from cnequity.file_lock import lake_mutation_lock
-from cnequity.quality.publication import check_repair_publication
-from cnequity.query.parquet_scan import scan_parquet_root
-from cnequity.storage.atomic import write_json_atomic
-from cnequity.storage.parquet import StagingWriter, compact_dataset
+from cnequity.query.parquet_scan import scan_dataset
+from cnequity.storage.lake_write import planned_on
 from cnequity.storage.raw_archive import RawPayloadArchive
 from cnequity.storage.read_context import ReadContext
+from cnequity.storage.repairs.publish import publish_staged
 from cnequity.storage.revisions import RevisionStore
+from equitylake_core.files import write_json_atomic
 
 DATASET = "daily_bars"
 KEYS = ["symbol", "trade_date"]
 
 
-def _targets(context):
+def _targets(config, context):
     catalog = (
-        scan_parquet_root(context.roots["instruments"], committed=False)
+        scan_dataset(config, "instruments", context=context)
         .filter(pl.col("asset_type").is_in(["etf", "lof"]) & pl.col("list_date").is_not_null())
         .select("symbol", "list_date", "delist_date")
         .collect()
     )
-    scan = scan_parquet_root(
-        context.roots[DATASET], committed=False, symbols=catalog["symbol"].to_list()
-    )
+    scan = scan_dataset(config, DATASET, context=context, symbols=catalog["symbol"].to_list())
     # Discover only candidate keys first; canonicalize all observations for
     # those keys before deciding whether a defect still exists. Sorting every
     # healthy historical fund bar under the publication lock is unnecessary.
@@ -55,9 +49,10 @@ def _targets(context):
     )
     if keys.is_empty():
         return scan.limit(0).collect().join(catalog, on="symbol")
-    candidates = scan_parquet_root(
-        context.roots[DATASET],
-        committed=False,
+    candidates = scan_dataset(
+        config,
+        DATASET,
+        context=context,
         symbols=keys["symbol"].unique().to_list(),
         partition_col="trade_date",
         start=keys["trade_date"].min(),
@@ -122,21 +117,20 @@ def _cached_peer(config, archive, path, params, symbol):
         if not _peer_identity(receipt, params):
             raise ValueError("fund peer archive request identity differs")
         return receipt, parse_fund_peer(archive.read(receipt), symbol)
-    root = config.meta_root / "raw" / DATASET / "source=eastmoney"
     compatible = []
-    metadata_paths = (
-        path
-        for directory in sorted(root.glob("captured_date=*"), reverse=True)
-        for path in directory.glob("*.json")
+    # Newest days first, through the archive (which also reads packed days).
+    observations = sorted(
+        archive.sidecars(DATASET, "eastmoney"),
+        key=lambda item: item[0].rsplit("/", 2)[-2],
+        reverse=True,
     )
-    for count, metadata in enumerate(metadata_paths):
+    for count, (_path, receipt) in enumerate(observations):
         if count >= 512:
             break
         try:
-            receipt = json.loads(metadata.read_text())
             if _peer_identity(receipt, params):
                 compatible.append(receipt)
-        except (OSError, ValueError, AttributeError):
+        except (ValueError, AttributeError):
             continue
     for receipt in sorted(compatible, key=lambda r: r.get("captured_at", ""), reverse=True):
         try:
@@ -152,7 +146,7 @@ def repair_fund_volume(config, *, apply=False, refresh_sources=False, max_symbol
     if refresh_sources and not config.sources.get("exchange", True):
         raise ValueError("exchange source disabled")
     context = ReadContext.capture(config, (DATASET, "instruments"), {})
-    targets = _targets(context)
+    targets = _targets(config, context)
     symbols = (
         targets.filter(
             pl.col("symbol").str.ends_with(".SH") | pl.col("symbol").str.ends_with(".SZ")
@@ -172,13 +166,13 @@ def repair_fund_volume(config, *, apply=False, refresh_sources=False, max_symbol
             try:
                 url = fund_dayk_url(symbol)
                 if refresh_sources:
-                    response = _get_official_response(
+                    _sent, content = _get_official_response(
                         config, client, url, params=PARAMS, referer="https://etf.sse.com.cn/"
                     )
-                    parse_sse_fund_dayk(response.content, symbol)
+                    parse_sse_fund_dayk(content, symbol)
                     receipt = archive.archive(
                         DATASET,
-                        response.content,
+                        content,
                         source="exchange",
                         run_id=run_id,
                         url=url,
@@ -220,7 +214,7 @@ def repair_fund_volume(config, *, apply=False, refresh_sources=False, max_symbol
                             and refresh_sources
                             and config.sources.get("eastmoney", True)
                         ):
-                            from cnequity.adapters.eastmoney.em_auth import EastMoneyClient
+                            from cnequity.sources.eastmoney_client import EastMoneyClient
 
                             with EastMoneyClient(config=config) as peer_client:
                                 response = peer_client.get(PEER_URL, params=params)
@@ -266,11 +260,10 @@ def repair_fund_volume(config, *, apply=False, refresh_sources=False, max_symbol
     }
     if not apply or matching.is_empty():
         return report
-    with lake_mutation_lock(config.meta_root):
+    with planned_on(config):
         store = RevisionStore(config.meta_root, config.curated_root, config.derived_root)
-        store.ensure_current(DATASET)
         live = ReadContext.capture(config, (DATASET, "instruments"), {})
-        live_targets = _targets(live)
+        live_targets = _targets(config, live)
         matching = _matching(live_targets, incoming, peer)
         report.update(
             targets=live_targets.height,
@@ -280,35 +273,20 @@ def repair_fund_volume(config, *, apply=False, refresh_sources=False, max_symbol
         )
         if matching.is_empty():
             return report
-        store.materialize_current(DATASET)
-        changed = []
-        with TemporaryDirectory(prefix="cne-fund-volume-") as directory:
-            staging = Path(directory)
-            StagingWriter(staging).write_batch(DATASET, run_id, "official-0", matching)
-            compact_dataset(
-                staging,
-                config.curated_root,
-                DATASET,
-                run_id,
-                partition_col="trade_date",
-                changed_files=changed,
-                base_root=live.roots[DATASET],
-            )
-        publication = check_repair_publication(config, DATASET, run_id, changed)
-        contract = dataset_contract(DATASET)
-        revision = store.commit(
+        published = publish_staged(
+            config,
+            store,
             DATASET,
+            matching,
             run_id=run_id,
-            changed_files=changed,
-            schema_version=int(contract["schema_version"]),
-            contract_fingerprint=contract_fingerprint(contract),
             metadata={
                 "reason": "official_fund_auction_quantity",
                 **report,
-                "publication_audit": publication["report_path"],
             },
+            batch="official-0",
+            partition_col="trade_date",
         )
-        if revision is None:
+        if published is None:
             raise RuntimeError("fund quantity repair produced no revision")
-        report.update(applied=True, revision=revision.revision)
+        report.update(applied=True, revision=published["revision"])
     return report

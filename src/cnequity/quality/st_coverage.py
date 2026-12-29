@@ -25,14 +25,14 @@ from cnequity.config import Config
 from cnequity.domain.canonical import dedupe_by_primary_key, dedupe_lazy_by_primary_key
 from cnequity.domain.market_profile import unserved_exchanges
 from cnequity.domain.symbols import is_all_a_symbol, is_cdr_symbol, parse_symbol
+from cnequity.meta_layout import SOURCE_CACHE
 from cnequity.query.parquet_scan import (
-    collect_parquet_root,
-    dataset_has_parquet,
+    has_dataset,
+    scan_dataset,
     scan_parquet_files,
-    scan_parquet_root,
 )
-from cnequity.storage.atomic import replace_with_retry
-from cnequity.storage.read_context import ReadContext, read_root
+from cnequity.storage.read_context import ReadContext
+from equitylake_core.files import replace_with_retry
 
 ST_EVIDENCE_VERSION = 2
 ST_COVERAGE_CLAIM = "historical_st_evidence"
@@ -46,6 +46,10 @@ ST_EVIDENCE_UNSUPPORTED_EXCHANGES = frozenset(unserved_exchanges("baostock"))
 BSE_ST_SOURCE = "bse"
 ST_EVIDENCE_SOURCES = ("baostock", "tushare", BSE_ST_SOURCE)
 ST_EVIDENCE_COMPATIBLE_UNIVERSES = frozenset({"all_a", "all_a_sz", "all_a_sh_sz"})
+#: First-hand readings of a session's SH/SZ ST designation: the exchanges' own
+#: daily lists and the historical sweep's per-symbol rows. Carried and derived
+#: rows (``trading_status.NOT_FIRST_HAND_SOURCES``) are not readings.
+SH_SZ_FIRST_HAND_SOURCES = ("exchange", "baostock")
 _RECEIPT_INTEGRITY_CACHE_LIMIT = 64
 _receipt_integrity_cache: dict[tuple[str, str, str, str], bool] = {}
 
@@ -104,12 +108,11 @@ def current_st_universe(
             f"(supported: {', '.join(sorted(ST_EVIDENCE_COMPATIBLE_UNIVERSES))})"
         )
     requested_symbols = set(symbols) if symbols is not None else None
-    root = read_root(config, "instruments", read_context)
-    if not root.exists():
+    if not has_dataset(config, "instruments", context=read_context):
         return []
     try:
         frame = dedupe_by_primary_key(
-            collect_parquet_root(root, hive=False, committed=False),
+            scan_dataset(config, "instruments", context=read_context, hive=False).collect(),
             "instruments",
         )
     except (FileNotFoundError, OSError, pl.exceptions.PolarsError, ValueError) as exc:
@@ -142,21 +145,20 @@ def current_st_universe(
             symbol for symbol in resolved_symbols if parse_symbol(symbol).exchange in {"SH", "SZ"}
         ]
 
-    bars_root = read_root(config, "daily_bars", read_context)
-    if dataset_has_parquet(bars_root, committed=False):
+    if has_dataset(config, "daily_bars", context=read_context):
         try:
             # Let the partition-aware scanner prune the requested bar window
             # and build one schema-aware lazy plan. The previous per-file
             # concat constructed thousands of independent scans for a
             # multi-decade daily lake before collecting only unique symbols.
-            bar_scan = scan_parquet_root(
-                bars_root,
+            bar_scan = scan_dataset(
+                config,
+                "daily_bars",
+                context=read_context,
                 partition_col="trade_date",
                 start=start,
                 end=end,
                 traded_only=True,
-                dataset="daily_bars",
-                committed=False,
             )
             bars = set(
                 bar_scan.select("symbol")
@@ -195,7 +197,7 @@ def _tushare_floor_symbols(
 ) -> set[str]:
     if not _tushare_st_enabled(config) or start is None or end is None:
         return set()
-    from cnequity.adapters.tushare.st_history import TUSHARE_ST_HISTORY_FLOOR
+    from cnequity.datasets.tushare.st_history import TUSHARE_ST_HISTORY_FLOOR
 
     if start >= TUSHARE_ST_HISTORY_FLOOR:
         return set()
@@ -244,15 +246,17 @@ def bse_st_observed_window(
     bj = set(_bj_symbols(symbols))
     if not bj:
         return None
-    bars_root = read_root(config, "daily_bars", read_context)
-    status_root = read_root(config, "trading_status", read_context)
-    if not dataset_has_parquet(bars_root, committed=False) or not dataset_has_parquet(
-        status_root, committed=False
+    if not has_dataset(config, "daily_bars", context=read_context) or not has_dataset(
+        config, "trading_status", context=read_context
     ):
         return None
 
-    scanned = scan_parquet_root(
-        status_root, partition_col="trade_date", symbols=sorted(bj), committed=False
+    scanned = scan_dataset(
+        config,
+        "trading_status",
+        context=read_context,
+        partition_col="trade_date",
+        symbols=sorted(bj),
     )
     if "source" not in scanned.collect_schema().names():
         # Rows that do not say where they came from cannot be attributed to the
@@ -268,12 +272,13 @@ def bse_st_observed_window(
         return None
     first_observed = observed.get_column("trade_date").min()
     traded = (
-        scan_parquet_root(
-            bars_root,
+        scan_dataset(
+            config,
+            "daily_bars",
+            context=read_context,
             partition_col="trade_date",
             start=first_observed,
             symbols=sorted(bj),
-            committed=False,
         )
         .filter(pl.col("volume") > 0)
         .select("symbol", "trade_date")
@@ -441,7 +446,7 @@ def build_st_scope(
 def st_checkpoint_path(config: Config, scope_id: str) -> Path:
     return (
         config.meta_root
-        / "state"
+        / SOURCE_CACHE
         / ST_COVERAGE_CLAIM
         / f"v{ST_EVIDENCE_VERSION}"
         / f"{scope_id}.json"
@@ -629,7 +634,7 @@ def publish_st_coverage_receipt(config: Config, checkpoint: dict[str, Any]) -> P
     ]
     if missing:
         raise ValueError(
-            f"cannot publish ST coverage before {len(missing)} symbol(s) reach curated storage"
+            f"cannot publish ST coverage before {len(missing)} symbol(s) are published"
         )
     receipt = {
         "schema_version": 1,
@@ -671,7 +676,7 @@ def publish_bse_st_observation_receipt(config: Config) -> Path | None:
     # rebuild the receipt from them (~5 s), and almost every compact leaves
     # them where they were; a lake without revision pointers always rebuilds.
     inputs = _bse_observation_inputs(config, universe)
-    marker = config.meta_root / "state" / ST_COVERAGE_CLAIM / "bse_observation_inputs.json"
+    marker = config.meta_root / SOURCE_CACHE / ST_COVERAGE_CLAIM / "bse_observation_inputs.json"
     if inputs is not None:
         try:
             previous = json.loads(marker.read_text(encoding="utf-8"))
@@ -681,12 +686,23 @@ def publish_bse_st_observation_receipt(config: Config) -> Path | None:
             receipt = previous.get("receipt")
             if receipt is None:
                 return None
-            if Path(receipt).is_file():
-                return Path(receipt)
+            # Kept relative to meta/, so a lake that was copied or restored finds
+            # its own receipt. An absolute path from before names another lake's
+            # file once the lake has moved; then the receipt is built again.
+            path = Path(receipt)
+            path = path if path.is_absolute() else config.meta_root / path
+            if path.is_file() and path.is_relative_to(config.meta_root):
+                return path
     published = _publish_bse_st_observation_receipt(config, universe)
     if inputs is not None:
         _atomic_json(
-            marker, {"inputs": inputs, "receipt": None if published is None else str(published)}
+            marker,
+            {
+                "inputs": inputs,
+                "receipt": None
+                if published is None
+                else Path(published).relative_to(config.meta_root).as_posix(),
+            },
         )
     return published
 
@@ -737,7 +753,7 @@ def _publish_bse_st_observation_receipt(config: Config, universe: str) -> Path |
 
 def publish_st_receipts_for_compacted_run(config: Config, run_id: str) -> list[Path]:
     """Publish completed scopes only after this run's staging was compacted."""
-    root = config.meta_root / "state" / ST_COVERAGE_CLAIM / f"v{ST_EVIDENCE_VERSION}"
+    root = config.meta_root / SOURCE_CACHE / ST_COVERAGE_CLAIM / f"v{ST_EVIDENCE_VERSION}"
     if not root.exists():
         return []
     published: list[Path] = []
@@ -803,7 +819,7 @@ def _pending_checkpoint_progress(
     """
     if start is None or end is None or not supported_symbols:
         return {}
-    root = config.meta_root / "state" / ST_COVERAGE_CLAIM / f"v{ST_EVIDENCE_VERSION}"
+    root = config.meta_root / SOURCE_CACHE / ST_COVERAGE_CLAIM / f"v{ST_EVIDENCE_VERSION}"
     if not root.exists():
         return {}
     expected = set(supported_symbols)
@@ -967,19 +983,18 @@ def _first_traded_dates(
     """Return first persisted traded bar for each symbol in a set."""
     if not symbols:
         return {}
-    root = read_root(config, "daily_bars", read_context)
-    if not root.exists():
+    if not has_dataset(config, "daily_bars", context=read_context):
         return {}
     try:
         frame = (
-            scan_parquet_root(
-                root,
+            scan_dataset(
+                config,
+                "daily_bars",
+                context=read_context,
                 partition_col="trade_date",
                 start=start,
                 end=end,
                 traded_only=True,
-                dataset="daily_bars",
-                committed=False,
             )
             .filter(pl.col("symbol").is_in(sorted(symbols)))
             .select("symbol", "trade_date")
@@ -1106,6 +1121,92 @@ def compose_st_coverage_receipt(
     path = _receipt_path(config, str(merged_scope["scope_id"]))
     _atomic_json(path, receipt)
     return path
+
+
+def _sessions_proven(
+    config: Config,
+    symbols: list[str],
+    start: date,
+    end: date,
+    read_context: ReadContext | None = None,
+) -> bool:
+    """Whether every session in the window is backed, one session at a time.
+
+    A session is backed when every name that traded in it has a first-hand ST
+    reading for it (:data:`SH_SZ_FIRST_HAND_SOURCES`), or when the names that
+    lack one are in an intact historical receipt spanning that session. The
+    exchange lists every listed name each day, which is the same claim a sweep
+    receipt makes, and the BJ board's window already rests on it. Without
+    this the receipt was the only proof, and it ends where the last manual
+    sweep stopped: 2026-12-12, every month after 2026-10-09 refused.
+    """
+    from cnequity.storage.published import published
+
+    if not symbols or start > end or not has_dataset(config, "daily_bars", context=read_context):
+        return False
+    traded = (
+        scan_dataset(
+            config,
+            "daily_bars",
+            context=read_context,
+            partition_col="trade_date",
+            start=start,
+            end=end,
+            symbols=symbols,
+        )
+        .filter(pl.col("volume") > 0)
+        .select("symbol", "trade_date")
+        .unique()
+        .collect(engine="streaming")
+    )
+    if traded.is_empty():
+        return False
+    scan = published(config, "trading_status", read_context).scan()
+    if scan is None or "source" not in scan.collect_schema().names():
+        return False
+    read = (
+        scan.filter(
+            pl.col("symbol").is_in(symbols),
+            pl.col("trade_date").is_between(start, end),
+            pl.col("source").is_in(SH_SZ_FIRST_HAND_SOURCES),
+        )
+        .select("symbol", "trade_date")
+        .unique()
+        .collect(engine="streaming")
+    )
+    unread = traded.join(read, on=["symbol", "trade_date"], how="anti")
+    if unread.is_empty():
+        return True
+    receipts = []
+    for receipt in _receipts(config):
+        parsed = _valid_receipt_scope(receipt)
+        if parsed is None:
+            continue
+        scope, scope_start, scope_end = parsed
+        if (
+            scope.get("evidence_version") == ST_EVIDENCE_VERSION
+            and scope.get("source") == "baostock"
+            and scope.get("universe") in ST_EVIDENCE_COMPATIBLE_UNIVERSES
+        ):
+            receipts.append((scope_start, scope_end, set(receipt["completed_symbols"]), receipt))
+    # The deepest-reaching receipts first, so one receipt answers for as many
+    # sessions as it can and is revalidated once.
+    receipts.sort(key=lambda item: (-item[1].toordinal(), item[0]))
+    needed: dict[str, tuple[dict[str, Any], set[str]]] = {}
+    for session, group in unread.group_by("trade_date"):
+        names = set(group["symbol"].to_list())
+        day = session[0]
+        for scope_start, scope_end, completed, receipt in receipts:
+            if scope_start <= day <= scope_end and names <= completed:
+                key = receipt["scope"]["scope_id"]
+                needed.setdefault(key, (receipt, set()))[1].update(names)
+                break
+        else:
+            return False
+    return all(
+        _receipt_rows_intact(config, receipt, receipt["scope"], names, read_context)
+        for receipt, names in needed.values()
+    )
 
 
 def st_evidence_supported_window(
@@ -1290,6 +1391,21 @@ def st_evidence_coverage_report(
                 best = candidate
                 break
             receipt_integrity_failures.add(source)
+        if (
+            best is None
+            and source == "baostock"
+            and start is not None
+            and end is not None
+            and _sessions_proven(config, source_symbols, start, end, read_context)
+        ):
+            scope = {
+                "source": "baostock+exchange",
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+                "basis": "session_readings",
+            }
+            best = {"scope": {**scope, "scope_id": _canonical_hash(scope)}}
+            receipt_integrity_failures.discard(source)
         if best is not None:
             best_by_source[source] = best
 

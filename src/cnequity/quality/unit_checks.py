@@ -34,9 +34,11 @@ from datetime import date, timedelta
 import polars as pl
 
 from cnequity.config import Config
-from cnequity.domain.canonical import dedupe_lazy_by_primary_key
 from cnequity.domain.market_profile import block_trade_bars_expr
-from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+from cnequity.query.parquet_scan import (
+    has_dataset,
+    scan_dataset,
+)
 
 # Window scanned back from the audit date. Long enough that a quiet market or a
 # short holiday still leaves a usable sample, short enough to stay cheap.
@@ -64,6 +66,167 @@ def _describe(ratio: float) -> str:
     return "volume does not reconcile against amount / close"
 
 
+def _volume_unit_findings_from_frame(df: pl.DataFrame, start: date, trade_date: date) -> list[dict]:
+    findings: list[dict] = []
+    if not {"volume", "amount", "close", "source"}.issubset(df.columns):
+        return findings
+    stats = (
+        df.filter(
+            (pl.col("volume") > 0)
+            & (pl.col("amount") > 0)
+            & (pl.col("close") > 0)
+            & pl.col("amount").is_not_null()
+            & pl.col("close").is_not_null()
+        )
+        .with_columns((pl.col("amount") / pl.col("close") / pl.col("volume")).alias("_ratio"))
+        .group_by("source")
+        .agg(
+            pl.len().alias("rows"),
+            pl.col("_ratio").median().alias("median_ratio"),
+        )
+    )
+    for row in stats.sort("source").iter_rows(named=True):
+        rows = int(row["rows"])
+        ratio = row["median_ratio"]
+        if rows < UNIT_CHECK_MIN_ROWS or ratio is None:
+            continue
+        ratio = float(ratio)
+        if UNIT_CHECK_RATIO_LOW <= ratio <= UNIT_CHECK_RATIO_HIGH:
+            continue
+        findings.append(
+            {
+                "dataset": "daily_bars",
+                "severity": "error",
+                "check": "daily_bars_volume_unit",
+                "message": (
+                    f"source={row['source']}: median amount/close/volume = {ratio:.4f} "
+                    f"over {rows} row(s) in {start.isoformat()}..{trade_date.isoformat()}; "
+                    f"expected ~1.0 because daily_bars.volume is 股 — {_describe(ratio)}"  # i18n-ignore: Chinese term in an English message
+                ),
+                "source": row["source"],
+                "median_ratio": ratio,
+                "rows": rows,
+                "window_start": start.isoformat(),
+                "window_end": trade_date.isoformat(),
+            }
+        )
+    return findings
+
+
+def _implied_price_findings_from_frame(
+    config: Config, df: pl.DataFrame, start: date, trade_date: date
+) -> list[dict]:
+    findings: list[dict] = []
+    if not {"symbol", "trade_date", "volume", "amount", "low", "high", "source"}.issubset(
+        df.columns
+    ):
+        return findings
+    broken = (
+        df.filter(
+            (pl.col("volume") > 0)
+            & (pl.col("amount") > 0)
+            & (pl.col("low") > 0)
+            & (pl.col("high") >= pl.col("low"))
+        )
+        .with_columns((pl.col("amount") / pl.col("volume")).alias("_px"))
+        .filter(
+            (
+                pl.col("amount")
+                < pl.col("low")
+                * (pl.col("volume") - IMPLIED_PRICE_LOT_SLACK).clip(lower_bound=0)
+                * (1 - IMPLIED_PRICE_SLACK)
+            )
+            | (
+                pl.col("amount")
+                > pl.col("high")
+                * (pl.col("volume") + IMPLIED_PRICE_LOT_SLACK)
+                * (1 + IMPLIED_PRICE_SLACK)
+            )
+        )
+        .select("symbol", "trade_date", "low", "high", "volume", "amount", "_px", "source")
+    )
+    return _finalize_implied_price_findings(config, broken, start, trade_date)
+
+
+def _amount_completeness_findings_from_frame(
+    df: pl.DataFrame, start: date, trade_date: date
+) -> list[dict]:
+    findings: list[dict] = []
+    if not {"amount", "source"}.issubset(df.columns):
+        return findings
+    frame = df.filter(pl.col("volume") > 0) if "volume" in df.columns else df
+    stats = frame.group_by("source").agg(
+        pl.len().alias("rows"),
+        pl.col("amount").is_null().sum().alias("missing_amount"),
+    )
+    for row in stats.sort("source").iter_rows(named=True):
+        rows = int(row["rows"])
+        missing = int(row["missing_amount"])
+        if rows < AMOUNT_COMPLETENESS_MIN_ROWS or not missing:
+            continue
+        ratio = missing / rows
+        source = str(row["source"])
+        expected = (
+            "expected for Sina (source does not publish turnover)"
+            if source == "sina"
+            else ("unexpected for this source")
+        )
+        findings.append(
+            {
+                "dataset": "daily_bars",
+                "severity": "info" if source == "sina" else "warning",
+                "check": "daily_bars_amount_completeness",
+                "message": (
+                    f"source={source}: {missing}/{rows} row(s) have null amount "
+                    f"({ratio:.1%}) over {start.isoformat()}..{trade_date.isoformat()}; {expected}"
+                ),
+                "source": source,
+                "expected_missing": source == "sina",
+                "rows": rows,
+                "missing_amount": missing,
+                "missing_ratio": ratio,
+                "window_start": start.isoformat(),
+                "window_end": trade_date.isoformat(),
+                "source_limited": source == "sina",
+            }
+        )
+    return findings
+
+
+def daily_bars_unit_findings(
+    config: Config,
+    trade_date: date,
+    *,
+    lookback_days: int = UNIT_CHECK_LOOKBACK_DAYS,
+) -> list[dict]:
+    """Run volume-unit, amount-completeness, and implied-price checks in one scan."""
+    if not has_dataset(config, "daily_bars"):
+        return []
+    start = trade_date - timedelta(days=lookback_days)
+    lf = scan_dataset(
+        config,
+        "daily_bars",
+        partition_col="trade_date",
+        start=start,
+        end=trade_date,
+        canonical="daily_bars",
+    )
+    cols = set(lf.collect_schema().names())
+    wanted = [
+        c
+        for c in ("symbol", "trade_date", "volume", "amount", "low", "high", "close", "source")
+        if c in cols
+    ]
+    if not wanted:
+        return []
+    df = lf.select(wanted).collect(engine="streaming")
+    findings: list[dict] = []
+    findings.extend(_volume_unit_findings_from_frame(df, start, trade_date))
+    findings.extend(_amount_completeness_findings_from_frame(df, start, trade_date))
+    findings.extend(_implied_price_findings_from_frame(config, df, start, trade_date))
+    return findings
+
+
 def daily_bars_volume_unit_findings(
     config: Config,
     trade_date: date,
@@ -77,14 +240,17 @@ def daily_bars_volume_unit_findings(
     not something to warn about and move past.
     """
     findings: list[dict] = []
-    root = config.curated_root / "daily_bars"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "daily_bars"):
         return findings
 
     start = trade_date - timedelta(days=lookback_days)
-    lf = dedupe_lazy_by_primary_key(
-        scan_parquet_root(root, partition_col="trade_date", start=start, end=trade_date),
+    lf = scan_dataset(
+        config,
         "daily_bars",
+        partition_col="trade_date",
+        start=start,
+        end=trade_date,
+        canonical="daily_bars",
     )
     cols = lf.collect_schema().names()
     if not {"volume", "amount", "close", "source"}.issubset(cols):
@@ -169,13 +335,16 @@ def _net_of_beijing_block_trades(
     fell inside their range once it was netted out.
     """
     beijing = broken.filter(block_trade_bars_expr())
-    root = config.curated_root / "block_trades"
-    if beijing.is_empty() or not dataset_has_parquet(root):
+    if beijing.is_empty() or not has_dataset(config, "block_trades"):
         return broken
     blocks = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(root, partition_col="trade_date", start=start, end=end),
+        scan_dataset(
+            config,
             "block_trades",
+            partition_col="trade_date",
+            start=start,
+            end=end,
+            canonical="block_trades",
         )
         .filter(block_trade_bars_expr())
         .group_by("symbol", "trade_date")
@@ -211,11 +380,10 @@ def _net_of_beijing_block_trades(
 
 def _block_trade_coverage_end(config: Config) -> date | None:
     """The last session ``block_trades`` holds, or None without the dataset."""
-    root = config.curated_root / "block_trades"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "block_trades"):
         return None
     last = (
-        scan_parquet_root(root, partition_col="trade_date")
+        scan_dataset(config, "block_trades", partition_col="trade_date")
         .select(pl.col("trade_date").max())
         .collect()
         .item()
@@ -223,65 +391,10 @@ def _block_trade_coverage_end(config: Config) -> date | None:
     return last if isinstance(last, date) else None
 
 
-def daily_bars_implied_price_findings(
-    config: Config,
-    trade_date: date,
-    *,
-    lookback_days: int = UNIT_CHECK_LOOKBACK_DAYS,
+def _finalize_implied_price_findings(
+    config: Config, broken: pl.DataFrame, start: date, trade_date: date
 ) -> list[dict]:
-    """Rows whose own turnover, share count and range disagree.
-
-    `daily_bars_volume_unit_findings` takes a median per source, which is the
-    right shape for a source that rescaled every row and the wrong one for a
-    source that got a few rows wrong: the median stays at 1.0 and the broken
-    rows are invisible. This asks the question of each row on its own, and
-    needs no second source to answer it.
-
-    Measured over 2026-09-01..09-18: 255 of 16,949 ETF/LOF days and 8 of 77,324
-    stock days. 160806.SZ on 2026-09-11 is the shape of it — amount 2,825.6
-    agreeing to the cent with the minute stream, range 2.016..2.032, and volume
-    154,400, an implied 0.0183 per share. The cross-source check that did see
-    this read it as the *minute* data being wrong.
-    """
     findings: list[dict] = []
-    root = config.curated_root / "daily_bars"
-    if not dataset_has_parquet(root):
-        return findings
-
-    start = trade_date - timedelta(days=lookback_days)
-    lf = dedupe_lazy_by_primary_key(
-        scan_parquet_root(root, partition_col="trade_date", start=start, end=trade_date),
-        "daily_bars",
-    )
-    cols = lf.collect_schema().names()
-    if not {"symbol", "trade_date", "volume", "amount", "low", "high", "source"}.issubset(cols):
-        return findings
-
-    broken = (
-        lf.filter(
-            (pl.col("volume") > 0)
-            & (pl.col("amount") > 0)
-            & (pl.col("low") > 0)
-            & (pl.col("high") >= pl.col("low"))
-        )
-        .with_columns((pl.col("amount") / pl.col("volume")).alias("_px"))
-        .filter(
-            (
-                pl.col("amount")
-                < pl.col("low")
-                * (pl.col("volume") - IMPLIED_PRICE_LOT_SLACK).clip(lower_bound=0)
-                * (1 - IMPLIED_PRICE_SLACK)
-            )
-            | (
-                pl.col("amount")
-                > pl.col("high")
-                * (pl.col("volume") + IMPLIED_PRICE_LOT_SLACK)
-                * (1 + IMPLIED_PRICE_SLACK)
-            )
-        )
-        .select("symbol", "trade_date", "low", "high", "volume", "amount", "_px", "source")
-        .collect(engine="streaming")
-    )
     broken = _net_of_beijing_block_trades(config, broken, start, trade_date)
     # A Beijing day after the last captured block-trade session cannot be
     # netted yet: its breach is unverified, not a row that disagrees with itself.
@@ -364,91 +477,12 @@ def daily_bars_implied_price_findings(
 
 def _instrument_classes(config: Config) -> pl.DataFrame | None:
     """symbol -> asset_type, so one class's breakage cannot hide another's."""
-    root = config.curated_root / "instruments"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "instruments"):
         return None
-    frame = scan_parquet_root(root).collect()
+    frame = scan_dataset(config, "instruments").collect()
     if not {"symbol", "asset_type"}.issubset(frame.columns):
         return None
     return frame.select("symbol", "asset_type").unique(subset=["symbol"], keep="last")
-
-
-def daily_bars_amount_completeness_findings(
-    config: Config,
-    trade_date: date,
-    *,
-    lookback_days: int = UNIT_CHECK_LOOKBACK_DAYS,
-) -> list[dict]:
-    """Report turnover coverage by source instead of treating null as zero.
-
-    Sina intentionally has no amount field, but consumers still need to know
-    that liquidity features are incomplete for those rows. Other sources with
-    unexpected null turnover are surfaced by the same check.
-    """
-    findings: list[dict] = []
-    root = config.curated_root / "daily_bars"
-    if not dataset_has_parquet(root):
-        return findings
-
-    start = trade_date - timedelta(days=lookback_days)
-    lf = dedupe_lazy_by_primary_key(
-        scan_parquet_root(root, partition_col="trade_date", start=start, end=trade_date),
-        "daily_bars",
-    )
-    cols = lf.collect_schema().names()
-    if not {"amount", "source"}.issubset(cols):
-        return findings
-    if "volume" in cols:
-        # A suspension placeholder's amount=0 is a valid no-trade marker, not
-        # evidence that the source supplied a complete turnover field. Keep
-        # the sample-size gate tied to real traded rows, as the unit check is.
-        lf = lf.filter(pl.col("volume") > 0)
-
-    stats = (
-        lf.group_by("source")
-        .agg(
-            pl.len().alias("rows"),
-            pl.col("amount").is_null().sum().alias("missing_amount"),
-        )
-        .collect(engine="streaming")
-    )
-    for row in stats.sort("source").iter_rows(named=True):
-        rows = int(row["rows"])
-        missing = int(row["missing_amount"])
-        if rows < AMOUNT_COMPLETENESS_MIN_ROWS or not missing:
-            continue
-        ratio = missing / rows
-        source = str(row["source"])
-        expected = (
-            "expected for Sina (source does not publish turnover)"
-            if source == "sina"
-            else ("unexpected for this source")
-        )
-        findings.append(
-            {
-                "dataset": "daily_bars",
-                # Sina's daily-kline contract has no turnover field. Keep the
-                # completeness finding visible for downstream liquidity
-                # consumers, but do not present a documented source limit as
-                # an operational ingest warning. Any other source remains a
-                # warning because its adapter is expected to supply amount.
-                "severity": "info" if source == "sina" else "warning",
-                "check": "daily_bars_amount_completeness",
-                "message": (
-                    f"source={source}: {missing}/{rows} row(s) have null amount "
-                    f"({ratio:.1%}) over {start.isoformat()}..{trade_date.isoformat()}; {expected}"
-                ),
-                "source": source,
-                "expected_missing": source == "sina",
-                "rows": rows,
-                "missing_amount": missing,
-                "missing_ratio": ratio,
-                "window_start": start.isoformat(),
-                "window_end": trade_date.isoformat(),
-                "source_limited": source == "sina",
-            }
-        )
-    return findings
 
 
 # Turnover defects this check owns; a null amount is the completeness check's.
@@ -474,13 +508,16 @@ def daily_bars_turnover_defect_findings(
     """
     from cnequity.domain.units import turnover_defect_expr
 
-    root = config.curated_root / "daily_bars"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "daily_bars"):
         return []
     start = None if full else trade_date - timedelta(days=lookback_days)
-    lf = dedupe_lazy_by_primary_key(
-        scan_parquet_root(root, partition_col="trade_date", start=start, end=trade_date),
+    lf = scan_dataset(
+        config,
         "daily_bars",
+        partition_col="trade_date",
+        start=start,
+        end=trade_date,
+        canonical="daily_bars",
     )
     if not {"amount", "volume", "high", "low", "source"}.issubset(lf.collect_schema().names()):
         return []
@@ -548,14 +585,16 @@ def valuation_ratio_unit_findings(config: Config, trade_date: date) -> list[dict
     — which is the point. The break was visible in the numbers themselves for as
     long as they have been stored.
     """
-    root = config.curated_root / "valuation_metrics"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "valuation_metrics"):
         return []
     columns = ("pe_ttm", "pb", "ps_ttm")
     frame = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(root, partition_col="trade_date", end=trade_date),
+        scan_dataset(
+            config,
             "valuation_metrics",
+            partition_col="trade_date",
+            end=trade_date,
+            canonical="valuation_metrics",
         )
         .select("source", *columns)
         .collect()

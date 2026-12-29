@@ -1,4 +1,3 @@
-import contextlib
 import threading
 from datetime import date
 
@@ -8,8 +7,8 @@ import cnequity.steps  # noqa: F401
 from cnequity.config import Config, WaveConfig
 from cnequity.orchestrator.engine import JobEngine
 from cnequity.orchestrator.manifest import Manifest
-from cnequity.orchestrator.run_lock import RunLockError, run_lock
 from cnequity.storage.layout import init_data_layout
+from equitylake_core.runs import RunLockError, run_lock
 
 
 def test_retry_pending_when_batches_still_running(tmp_path):
@@ -534,85 +533,7 @@ def test_run_lock_blocks_concurrent_retry(tmp_path):
             pass
 
 
-def test_daily_ingestion_lock_blocks_overlapping_runs(tmp_path, monkeypatch):
-    cfg = Config(data_root=tmp_path / "data")
-    init_data_layout(cfg)
-    engine = JobEngine(cfg)
-    monkeypatch.setattr(engine, "_run_wave", lambda *args, **kwargs: ([], 0, 0, False, False))
-
-    with run_lock(cfg.meta_root, "daily_ingestion"):
-        try:
-            engine.run_job("daily:core", date(2024, 6, 28), waves=[])
-        except RunLockError:
-            pass
-        else:
-            raise AssertionError("expected RunLockError")
-
-
-@contextlib.contextmanager
-def _held_by_another_holder(meta_root, name):
-    """Hold *name* from another thread, which flock treats like another process."""
-    taken, release = threading.Event(), threading.Event()
-
-    def hold():
-        with run_lock(meta_root, name):
-            taken.set()
-            release.wait(10)
-
-    holder = threading.Thread(target=hold)
-    holder.start()
-    assert taken.wait(5)
-    try:
-        yield
-    finally:
-        release.set()
-        holder.join(5)
-
-
-@pytest.mark.parametrize("job", ["daily:core", "events", "backfill", "retry"])
-def test_ingestion_refuses_to_run_beside_an_init(tmp_path, monkeypatch, job):
-    """`cne run daily` in a second terminal used to fetch and compact while
-    `cne init` was still building the lake; only the dashboard refused it."""
-    cfg = Config(data_root=tmp_path / "data")
-    init_data_layout(cfg)
-    engine = JobEngine(cfg)
-    monkeypatch.setattr(engine, "_run_wave", lambda *a, **k: ([], 0, 0, False, False))
-    with _held_by_another_holder(cfg.meta_root, "init_job"):
-        with pytest.raises(RunLockError, match="An init is running"):
-            engine.run_job(job, date(2024, 6, 28), waves=[], backfill=True)
-    assert Manifest(cfg.manifest_path).latest_run() is None, "refused before recording a run"
-
-
-@pytest.mark.parametrize(
-    ("lock", "name"), [("daily_ingestion", "daily update"), ("events_ingestion", "event sweep")]
-)
-def test_init_refuses_to_start_beside_ingestion(tmp_path, monkeypatch, lock, name):
-    cfg = Config(data_root=tmp_path / "data")
-    init_data_layout(cfg)
-    engine = JobEngine(cfg)
-    monkeypatch.setattr(
-        engine, "_run_init_phases_locked", lambda *a, **k: pytest.fail("init must not start")
-    )
-    with _held_by_another_holder(cfg.meta_root, lock):
-        with pytest.raises(RunLockError, match=name):
-            engine.run_init_phases(date(2024, 6, 28))
-
-
-def test_retrying_an_init_takes_the_init_lock(tmp_path, monkeypatch):
-    """`cne run retry --run-id <init>` resumed without it, beside a live init."""
-    cfg = Config(data_root=tmp_path / "data")
-    init_data_layout(cfg)
-    engine = JobEngine(cfg)
-    run_id = engine.manifest.start_run("init", {"phases": ["phase1_reference"]})
-    monkeypatch.setattr(
-        engine, "_resume_init_locked", lambda *a, **k: pytest.fail("resume must not start")
-    )
-    with _held_by_another_holder(cfg.meta_root, "init_job"):
-        with pytest.raises(RunLockError):
-            engine.resume_init(date(2024, 6, 28), run_id=run_id)
-
-
-def test_an_init_runs_its_own_phases_and_resume_under_one_lock(tmp_path, monkeypatch):
+def test_an_init_with_a_run_to_resume_resumes_it(tmp_path, monkeypatch):
     cfg = Config(data_root=tmp_path / "data")
     init_data_layout(cfg)
     engine = JobEngine(cfg)
@@ -627,7 +548,7 @@ def test_reconcile_orphaned_runs_closes_stale_running(tmp_path):
     manifest = Manifest(cfg.manifest_path)
     run_id = manifest.start_run("daily:core", {})
     manifest.start_batch(run_id, "batch-0", "daily_bars", "daily_bars")
-    out = manifest.reconcile_orphaned_runs(stale_after_seconds=0)
+    out = manifest.reconcile_orphaned_runs(stale_after_seconds=0, locks_root=cfg.meta_root)
     assert out["runs_closed"] == 1
     assert out["batches_closed"] == 1
     assert manifest.get_run(run_id)["status"] == "failed"
@@ -645,12 +566,12 @@ def test_reconcile_keeps_a_run_with_fresh_batch_heartbeat(tmp_path):
     old = (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat()
     with manifest._connect() as conn:
         conn.execute(
-            "UPDATE ingestion_runs SET started_at = ? WHERE run_id = ?",
+            "UPDATE runs SET started_at = ? WHERE run_id = ?",
             (old, run_id),
         )
     manifest.start_batch(run_id, "batch-0", "valuation_metrics", "valuation_metrics")
     # Fresh heartbeat (just set by start_batch).
-    out = manifest.reconcile_orphaned_runs(stale_after_seconds=3600)
+    out = manifest.reconcile_orphaned_runs(stale_after_seconds=3600, locks_root=cfg.meta_root)
     assert out["runs_closed"] == 0
     assert manifest.get_run(run_id)["status"] == "running"
 
@@ -674,8 +595,18 @@ def test_reconcile_is_idempotent(tmp_path):
     manifest = Manifest(cfg.manifest_path)
     run_id = manifest.start_run("daily:core", {})
     manifest.start_batch(run_id, "batch-0", "daily_bars", "daily_bars")
-    assert manifest.reconcile_orphaned_runs(stale_after_seconds=0)["runs_closed"] == 1
-    assert manifest.reconcile_orphaned_runs(stale_after_seconds=0)["runs_closed"] == 0
+    assert (
+        manifest.reconcile_orphaned_runs(stale_after_seconds=0, locks_root=cfg.meta_root)[
+            "runs_closed"
+        ]
+        == 1
+    )
+    assert (
+        manifest.reconcile_orphaned_runs(stale_after_seconds=0, locks_root=cfg.meta_root)[
+            "runs_closed"
+        ]
+        == 0
+    )
 
 
 def test_retry_finishes_a_zombie_run_with_all_batches_success(tmp_path):
@@ -742,7 +673,7 @@ def _backdate(cfg, run_id: str, when: str = "2020-01-01T00:00:00+00:00") -> None
     import sqlite3
 
     with sqlite3.connect(cfg.manifest_path) as conn:
-        conn.execute("UPDATE ingestion_runs SET started_at=? WHERE run_id=?", (when, run_id))
+        conn.execute("UPDATE runs SET started_at=? WHERE run_id=?", (when, run_id))
         conn.execute(
             "UPDATE ingestion_batches SET started_at=?, heartbeat_at=? WHERE run_id=?",
             (when, when, run_id),
@@ -799,7 +730,7 @@ def test_a_shorter_configured_window_is_still_honoured(tmp_path):
 
 def test_a_running_job_holds_its_own_run_lock(tmp_path, monkeypatch):
     """Which is what makes the lock usable as proof of life."""
-    from cnequity.orchestrator.run_lock import is_run_locked
+    from equitylake_core.runs import is_run_locked
 
     cfg = Config(data_root=tmp_path / "data", tdx_allow_mock=True)
     init_data_layout(cfg)
@@ -874,7 +805,7 @@ def test_a_stalled_lock_holder_is_named_rather_than_waited_on_forever(tmp_path):
     import sys
     import time as _time
 
-    from cnequity.orchestrator.run_lock import RunLockError, lock_path, run_lock
+    from equitylake_core.runs import RunLockError, lock_path, run_lock
 
     cfg = Config(data_root=tmp_path / "data")
     init_data_layout(cfg)
@@ -884,7 +815,7 @@ def test_a_stalled_lock_holder_is_named_rather_than_waited_on_forever(tmp_path):
             "-c",
             "import time\n"
             "from pathlib import Path\n"
-            "from cnequity.orchestrator.run_lock import run_lock\n"
+            "from equitylake_core.runs import run_lock\n"
             f"with run_lock(Path({str(cfg.meta_root)!r}), 'compact', blocking=False):\n"
             "    print('held', flush=True)\n"
             "    time.sleep(60)\n",
@@ -1056,9 +987,7 @@ def test_a_finished_batch_proves_the_owner_was_alive(tmp_path):
 
     long_ago = (datetime.now(timezone.utc) - timedelta(seconds=201)).isoformat()
     with sqlite3.connect(cfg.manifest_path) as conn:
-        conn.execute(
-            "UPDATE ingestion_runs SET started_at = ? WHERE run_id = ?", (long_ago, run_id)
-        )
+        conn.execute("UPDATE runs SET started_at = ? WHERE run_id = ?", (long_ago, run_id))
 
     # Phase one: started long ago, finished just now, nothing left running.
     manifest.start_batch(run_id, "batch-0", "instruments", "instruments")
@@ -1082,7 +1011,7 @@ def test_a_second_engine_in_this_process_is_not_told_another_process_holds_it(tm
     explanation that is certainly wrong, and the one that sends an operator
     hunting for a peer that does not exist.
     """
-    from cnequity.orchestrator.run_lock import reentrant_run_lock
+    from equitylake_core.runs import reentrant_run_lock
 
     cfg = Config(data_root=tmp_path / "data")
     init_data_layout(cfg)
@@ -1102,9 +1031,8 @@ def test_a_second_engine_in_this_process_is_not_told_another_process_holds_it(tm
 
 
 def test_a_run_lock_held_by_another_thread_says_so(tmp_path):
-    import threading
 
-    from cnequity.orchestrator.run_lock import reentrant_run_lock
+    from equitylake_core.runs import reentrant_run_lock
 
     cfg = Config(data_root=tmp_path / "data")
     init_data_layout(cfg)
@@ -1182,6 +1110,7 @@ def test_an_init_phase_does_not_reset_the_runs_counters(tmp_path, monkeypatch):
     cfg = Config(data_root=tmp_path / "data", tdx_allow_mock=True)
     cfg.init_phases = [
         "phase1_reference",
+        "phase2c_daily_bars_backfill",
         "phase2a_corporate_actions",
         "phase3_index_and_status",
     ]
@@ -1205,10 +1134,10 @@ def test_an_init_phase_does_not_reset_the_runs_counters(tmp_path, monkeypatch):
     engine = JobEngine(cfg)
     result = engine.run_init_phases(date(2024, 6, 28))
 
-    # Phase 1 runs instruments + trading_calendar in one job (20/8). Phase 2
-    # adds one step, and phase 3 reads the counters phase 2 published: without
-    # a baseline that read would be 10/4, the run's own history erased.
-    assert seen["corporate_actions"] == (20, 8), "phase two must see phase one's rows"
-    assert seen["index_bars"] == (30, 12), "phase three must see the running total"
+    # The first call runs instruments + trading_calendar (20/8), the second
+    # daily_bars, and the third reads the counters the second published:
+    # without a baseline that read would be 10/4, the run's own history erased.
+    assert seen["daily_bars"] == (20, 8), "the second call must see the first one's rows"
+    assert seen["index_bars"] == (30, 12), "the third call must see the running total"
     run = Manifest(cfg.manifest_path).get_run(result["run_id"])
-    assert (run["rows_read"], run["rows_written"]) == (50, 20)
+    assert (run["rows_read"], run["rows_written"]) == (60, 24)

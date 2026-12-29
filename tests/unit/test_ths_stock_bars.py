@@ -14,7 +14,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
-from cnequity.adapters.ths.stock_bars import (
+from cnequity.datasets.daily_bars.ths import (
     _STOCK_KLINE_URL,
     _parse_stock_kline,
     fetch_stock_bars,
@@ -64,7 +64,7 @@ def test_empty_payload_is_not_an_error():
 def test_missing_year_is_skipped_not_fatal(monkeypatch):
     """A year file absent means the symbol had not listed — normal for a window
     that starts before the IPO, and it must not abort the fetch."""
-    from cnequity.adapters.ths import stock_bars as mod
+    from cnequity.datasets.daily_bars import ths as mod
 
     def fake_get(url, *, config=None, timeout=20.0):
         if "2014" in url:
@@ -77,7 +77,7 @@ def test_missing_year_is_skipped_not_fatal(monkeypatch):
 
 
 def test_transport_error_is_not_treated_as_a_missing_year(monkeypatch):
-    from cnequity.adapters.ths import stock_bars as mod
+    from cnequity.datasets.daily_bars import ths as mod
 
     monkeypatch.setattr(mod, "_get", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("500")))
     with pytest.raises(RuntimeError, match="500"):
@@ -87,8 +87,8 @@ def test_transport_error_is_not_treated_as_a_missing_year(monkeypatch):
 def test_stock_year_reused_across_windows_and_damaged_or_expired_cache_refetched(
     tmp_path, monkeypatch
 ):
-    from cnequity.adapters.ths import stock_bars as mod
     from cnequity.config import Config
+    from cnequity.datasets.daily_bars import ths as mod
 
     cfg = Config(data_root=tmp_path / "lake")
     calls = []
@@ -121,8 +121,8 @@ def test_stock_year_reused_across_windows_and_damaged_or_expired_cache_refetched
 
 
 def test_wrong_year_and_empty_kline_are_not_cached(tmp_path, monkeypatch):
-    from cnequity.adapters.ths import stock_bars as mod
     from cnequity.config import Config
+    from cnequity.datasets.daily_bars import ths as mod
 
     cfg = Config(data_root=tmp_path / "lake")
     payloads = [
@@ -144,8 +144,9 @@ def test_wrong_year_and_empty_kline_are_not_cached(tmp_path, monkeypatch):
 
 
 def test_cache_write_failure_keeps_valid_stock_rows_and_bad_text_refetches(tmp_path, monkeypatch):
-    from cnequity.adapters.ths import stock_bars, year_cache
     from cnequity.config import Config
+    from cnequity.datasets.daily_bars import ths as stock_bars
+    from cnequity.sources import ths_year_cache as year_cache
 
     cfg = Config(data_root=tmp_path / "lake")
     calls = []
@@ -237,7 +238,8 @@ def test_calendar_derives_sessions_from_bars_and_closes_the_rest(tmp_path):
     """
     import polars as pl
 
-    from cnequity.adapters.calendar.exchange_calendar import build_trading_calendar
+    from cnequity.config import Config
+    from cnequity.datasets.trading_calendar.exchange_calendar import build_trading_calendar
 
     root = tmp_path / "curated" / "daily_bars"
     root.mkdir(parents=True)
@@ -250,7 +252,7 @@ def test_calendar_derives_sessions_from_bars_and_closes_the_rest(tmp_path):
     )
 
     cal = build_trading_calendar(
-        date(2010, 2, 10), date(2010, 2, 24), curated_root=tmp_path / "curated"
+        date(2010, 2, 10), date(2010, 2, 24), lake=Config(data_root=tmp_path)
     )
     trading = set(cal.filter(pl.col("is_trading"))["trade_date"].to_list())
     assert trading == set(sessions)
@@ -263,7 +265,8 @@ def test_seed_still_wins_inside_its_own_range(tmp_path):
     """A stray bar row must not flip a known holiday to a trading day."""
     import polars as pl
 
-    from cnequity.adapters.calendar.exchange_calendar import build_trading_calendar
+    from cnequity.config import Config
+    from cnequity.datasets.trading_calendar.exchange_calendar import build_trading_calendar
 
     root = tmp_path / "curated" / "daily_bars"
     root.mkdir(parents=True)
@@ -273,7 +276,7 @@ def test_seed_still_wins_inside_its_own_range(tmp_path):
     )
 
     cal = build_trading_calendar(
-        date(2024, 9, 30), date(2024, 10, 2), curated_root=tmp_path / "curated"
+        date(2024, 9, 30), date(2024, 10, 2), lake=Config(data_root=tmp_path)
     )
     row = cal.filter(pl.col("trade_date") == date(2024, 10, 1))
     assert not bool(row["is_trading"][0])
@@ -285,3 +288,15 @@ def test_zero_turnover_on_a_traded_bar_is_unknown_not_zero():
     assert rows[0]["amount"] is None
     # A suspension keeps the lake's volume-0 / amount-0 convention.
     assert rows[1]["amount"] == 0
+
+
+def test_fund_placeholders_do_not_fill_gaps_but_sub_lot_trades_do(monkeypatch):
+    first, last = date(2024, 1, 2), date(2024, 1, 3)
+    cached = [
+        {"trade_date": first, "volume": 0, "amount": 0.0},
+        {"trade_date": last, "volume": 20, "amount": 2000.0},
+    ]
+    monkeypatch.setattr("cnequity.datasets.daily_bars.ths.cached_year_rows", lambda *a, **k: cached)
+    for fund in ("160921.SZ", "511930.SH"):
+        assert fetch_stock_bars(fund, first, last) == cached[1:]
+    assert fetch_stock_bars("600519.SH", first, last) == cached

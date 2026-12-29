@@ -18,26 +18,28 @@ import polars as pl
 from cnequity.cli._root import cli, run
 from cnequity.cli._shared import (
     _cfg,
+    _result_exit_code,
     _run_status_exit_code,
     attach_log_file,
     config_option,
     emit_json,
     parse_date_option,
 )
+from cnequity.config.logging import logging_settings
+from cnequity.config.retention import revision_keep
 from cnequity.derive.adj_factors import compute_adj_factors
-from cnequity.domain.datasets import RESAMPLED_MINUTE_DATASETS
+from cnequity.domain.datasets import DATASETS, RESAMPLED_MINUTE_DATASETS
 from cnequity.domain.market_time import shanghai_today
 from cnequity.i18n import N_, _
 from cnequity.orchestrator.engine import JobEngine
 from cnequity.orchestrator.manifest import Manifest
 from cnequity.query.parquet_scan import scan_parquet_files
-from cnequity.storage.revisions import preview_revision_retention, retain_revision_generations
+from cnequity.storage.catalog_bridge import catalog_retention
 from cnequity.storage.source_snapshots import (
     DEFAULT_SNAPSHOT_RETENTION_DAYS,
     clean_source_snapshots,
 )
 from cnequity.storage.staging_cleanup import (
-    DEFAULT_LOG_RETENTION_DAYS,
     clean_run_logs,
     clean_stale_lock_files,
     preview_staging_cleanup,
@@ -52,7 +54,7 @@ from cnequity.storage.staging_cleanup import (
     help=N_("Publish only this run; by default handles all runs pending publication."),
 )
 def compact(config_path: str, run_id: str | None):
-    """Compact runs in staging that have finished but are not yet published into curated.
+    """Compact runs in staging that have finished but are not yet published into the lake.
 
     \b
     Without --run-id it handles every such run in turn: the process has ended, it has staged
@@ -147,6 +149,11 @@ def _derive_trading_status(cfg, *, start: date | None, end: date | None) -> dict
     try:
         derived = engine.run_step("trading_status_derive", trade_date, run_id, context)
         summary["rows_staged"] = derived.get("rows_written", 0)
+        if "input_gaps" in derived:
+            summary["input_gaps"] = derived["input_gaps"]
+            engine.manifest.mutate_run_metadata(
+                run_id, lambda meta: meta.update(input_gaps=derived["input_gaps"])
+            )
         summary["compact"] = engine.run_step("compact", trade_date, run_id)
     except Exception as exc:
         engine.manifest.finish_run(run_id, "failed", error_message=str(exc))
@@ -161,26 +168,74 @@ def _derive_trading_status(cfg, *, start: date | None, end: date | None) -> dict
         status = "degraded"
     else:
         status = "success"
+    # finish_run upgrades a completed skip with missing input to degraded.
+    aggregate = engine.manifest.aggregate_run_status(run_id)
+    if status != "failed" and aggregate["status"] == "degraded":
+        status = "degraded"
+    error_message = None
+    if status != "success":
+        error_message = (
+            derived.get("error_message")
+            or (summary.get("compact") or {}).get("error_message")
+            or _("trading_status derive finished {status}").format(status=status)
+        )
+        summary["error_message"] = error_message
     engine.manifest.finish_run(
         run_id,
         status,
         rows_written=summary["rows_staged"],
+        error_message=error_message,
     )
     persisted = engine.manifest.get_run(run_id)
     summary["status"] = str(persisted["status"]) if persisted is not None else status
+    if persisted is not None and persisted["error_message"] and not summary.get("error_message"):
+        summary["error_message"] = persisted["error_message"]
     summary.update(engine._public_outcome(run_id))
     return summary
+
+
+#: Targets `cne derive` accepts. Listing them writes nothing.
+_DERIVE_TARGETS = (
+    "adj_factors",
+    "adj_factor_source",
+    "industry_index",
+    "market_breadth",
+    "trading_status",
+    "futures_continuous",
+    "option_greeks",
+    *RESAMPLED_MINUTE_DATASETS,
+)
+
+
+def _list_derive_targets() -> None:
+    """Name every derive target. The daily update already computes some of them."""
+    click.echo(_("Derive targets (name one to write it):"))
+    for target in _DERIVE_TARGETS:
+        click.echo(f"  {target}")
+    click.echo(
+        _(
+            "The daily update already computes adj_factors, industry_index and trading_status; the weekly macro_risk group computes market_breadth. "
+            "A name is required to publish."
+        )
+    )
+
+
+def _exit_if_derive_degraded(outcome: dict) -> None:
+    """A degraded derive is a failed command; gaps in its input are only a note."""
+    if outcome.get("note"):
+        click.echo(outcome["note"], err=True)
+    if outcome.get("status") == "degraded":
+        if outcome.get("error_message"):
+            click.echo(outcome["error_message"], err=True)
+        raise SystemExit(1)
 
 
 def _require_minute_input(cfg, dataset: str) -> None:
     """Either minute dataset will do; `_published_derive` can only demand all."""
     from cnequity.orchestrator.outcomes import InputUnavailableError
-    from cnequity.query.parquet_scan import dataset_has_parquet
-    from cnequity.storage.read_context import read_root
+    from cnequity.query.parquet_scan import has_dataset
 
-    if not any(
-        dataset_has_parquet(read_root(cfg, name)) for name in ("minute_bars", "minute_bars_5m")
-    ):
+    if not any(has_dataset(cfg, name) for name in ("minute_bars", "minute_bars_5m")):
         raise InputUnavailableError(
             _(
                 "{dataset}: the lake has no minute_bars or minute_bars_5m; enable [minute_bars] and backfill minute bars first"
@@ -188,45 +243,54 @@ def _require_minute_input(cfg, dataset: str) -> None:
         )
 
 
+def _partial_inputs_message(dataset: str, inputs: dict) -> str | None:
+    """Which inputs made a published derive partial, and the command that fills each."""
+    partial = [name for name, row in inputs.items() if row.get("coverage_status") == "partial"]
+    if not partial:
+        return None
+    return _(
+        "{dataset} was published, but its inputs are incomplete: {inputs}. Fill them, then derive again."
+    ).format(
+        dataset=dataset,
+        inputs=", ".join(f"{name} (`cne backfill {name}`)" for name in partial),
+    )
+
+
 @contextmanager
 def _published_derive(cfg, dataset: str):
-    """Make CLI derives visible to revision-aware readers under the writer lock."""
-    from cnequity.file_lock import lake_mutation_lock
+    """Publish a CLI derive as one gated revision; only its commit takes the lake lock."""
     from cnequity.orchestrator.outcomes import (
         InputUnavailableError,
         step_outcome,
     )
-    from cnequity.orchestrator.run_lock import run_lock
-    from cnequity.query.parquet_scan import dataset_has_parquet
+    from cnequity.query.parquet_scan import has_dataset
     from cnequity.steps.finalize import (
-        _capture_derive_inputs,
-        _layer_file_identity,
-        _publish_derived_revision,
         _record_dataset_result,
+        capture_derive_inputs,
+        publish_derived_revision,
+        scope_factor_inputs,
     )
-    from cnequity.storage.revisions import RevisionStore
+    from cnequity.storage.derived_output import DerivedOutput
+    from equitylake_core.runs import run_lock
 
-    manifest = Manifest(cfg.manifest_path)
+    manifest = Manifest(cfg.manifest_path, config=cfg)
     run_id = manifest.start_run(f"derive:{dataset}", {"dataset": dataset})
-    outcome = {"status": "success", "rows_written": 0}
+    outcome = {"status": "success", "rows_written": 0, "error_message": None}
     try:
-        with run_lock(cfg.meta_root, run_id), lake_mutation_lock(cfg.meta_root):
-            store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root)
-            store.ensure_current(dataset)
-            store.materialize_current(dataset)
-            before = _layer_file_identity(cfg.derived_root / dataset)
-            inputs = _capture_derive_inputs(cfg, dataset)
+        with (
+            run_lock(cfg.meta_root, run_id),
+            DerivedOutput(cfg, dataset, run_id) as output,
+        ):
+            as_of = shanghai_today()
+            inputs = capture_derive_inputs(cfg, dataset, trade_date=as_of)
             required = {
                 "adj_factors": ("daily_bars",),
                 "industry_index": ("daily_bars", "industry_members"),
+                "market_breadth": ("daily_bars", "trading_calendar"),
                 "futures_continuous": ("futures_bars",),
                 "option_greeks": ("option_bars", "futures_bars"),
             }
-            missing = [
-                name
-                for name in required.get(dataset, ())
-                if not dataset_has_parquet(store.current_root(name))
-            ]
+            missing = [name for name in required.get(dataset, ()) if not has_dataset(cfg, name)]
             if missing:
                 from cnequity.research.packs import next_command_for_dataset
 
@@ -237,21 +301,32 @@ def _published_derive(cfg, dataset: str):
                 raise InputUnavailableError(
                     f"{dataset}: missing input {', '.join(missing)}; build it first with {remedies}"
                 )
-            yield outcome
-            revision = _publish_derived_revision(
+            yield outcome, output
+            records = outcome.pop("records", None)
+            factor_result = outcome.pop("factor_result", None)
+            if factor_result is not None:
+                scope_factor_inputs(cfg, inputs, factor_result, as_of)
+            revision = publish_derived_revision(
                 cfg,
                 dataset,
                 run_id,
-                shanghai_today(),
-                before,
+                as_of,
+                output,
                 input_revisions=inputs,
+                records=records,
                 coverage_status="partial"
                 if outcome["status"] in {"warning", "degraded"}
                 else "unknown",
             )
             if revision:
-                if revision["coverage_status"] == "partial":
-                    outcome["status"] = "degraded"
+                if revision["coverage_status"] == "partial" and outcome["status"] == "success":
+                    # Everything was derived; the gaps are the input's to fill.
+                    outcome["note"] = _partial_inputs_message(dataset, inputs)
+            if outcome["status"] in {"degraded", "warning"} and not outcome.get("error_message"):
+                outcome["error_message"] = _("{dataset} derive finished {status}").format(
+                    dataset=dataset, status=outcome["status"]
+                )
+            if revision:
                 _record_dataset_result(
                     cfg,
                     run_id,
@@ -273,8 +348,14 @@ def _published_derive(cfg, dataset: str):
                 criticality="research",
                 revision_id=revision["revision_id"] if revision else None,
                 rows_written=outcome["rows_written"],
+                error_message=outcome.get("error_message"),
             )
-            manifest.finish_run(run_id, outcome["status"], rows_written=outcome["rows_written"])
+            manifest.finish_run(
+                run_id,
+                outcome["status"],
+                rows_written=outcome["rows_written"],
+                error_message=outcome.get("error_message"),
+            )
             row = manifest.get_run(run_id)
             outcome.update(
                 {
@@ -310,7 +391,7 @@ def _published_derive(cfg, dataset: str):
 
 
 @cli.command()
-@click.argument("name", default="adj_factors")
+@click.argument("name", required=False, default=None)
 @config_option
 @click.option(
     "--full",
@@ -318,7 +399,7 @@ def _published_derive(cfg, dataset: str):
     default=False,
     help=(
         N_(
-            "Rewrite all partitions of adj_factors / industry_index / option_greeks / minute_bars_15m|30m|60m (default: incremental only)."
+            "Rewrite all partitions of adj_factors / industry_index / market_breadth / option_greeks / minute_bars_15m|30m|60m (default: incremental only)."
         )
     ),
 )
@@ -328,7 +409,7 @@ def _published_derive(cfg, dataset: str):
     default=None,
     help=(
         N_(
-            "industry_index / trading_status / option_greeks / minute_bars_15m|30m|60m: derive only this date (YYYY-MM-DD) and later."
+            "industry_index / market_breadth / trading_status / option_greeks / minute_bars_15m|30m|60m: derive only this date (YYYY-MM-DD) and later."
         )
     ),
 )
@@ -338,7 +419,7 @@ def _published_derive(cfg, dataset: str):
     default=None,
     help=(
         N_(
-            "industry_index / trading_status / option_greeks / minute_bars_15m|30m|60m: derive only this date (YYYY-MM-DD) and earlier."
+            "industry_index / market_breadth / trading_status / option_greeks / minute_bars_15m|30m|60m: derive only this date (YYYY-MM-DD) and earlier."
         )
     ),
 )
@@ -353,7 +434,7 @@ def _published_derive(cfg, dataset: str):
     ),
 )
 def derive(
-    name: str,
+    name: str | None,
     config_path: str,
     full: bool,
     start_str: str | None,
@@ -363,23 +444,25 @@ def derive(
     """Derive computed datasets.
 
     \b
+    Without a name, lists the targets and writes nothing. A name is required to publish.
     `adj_factors` and `industry_index` are already steps in the daily update (`derive_adj_factors`,
     `derive_industry_index`); the suspension derivation for `trading_status` runs automatically after init
     and after `cne backfill daily_bars`, and `cne backfill corporate_actions` also recomputes factors for the affected securities.
     So running them here is a repair or covers an earlier window, not part of a normal day.
-    `sector_routing` and `sector_code_map` are run by no schedule and only by hand.
-    `industry_taxonomy` writes one stable identity per industry (`system:version:code`, e.g. `sw:2021:480101`) to meta, also by hand.
-    `industry_crosswalk` adds member-overlap evidence between Shenwan and EastMoney industries for the latest day both have a full
-    snapshot (or the latest on or before `--end`); nothing is merged.
+    `market_breadth` is computed by the weekly `macro_risk` group, which checks only the last 45 days for changed inputs. Here every stored day is checked:
+    without options, days not computed yet or whose bars, status or factors changed since are recomputed; `--full` or a window recomputes all of them.
     `adj_factor_source` arbitrates conflicts between factors and corporate actions with Baostock; securities
     where Sina is shown wrong and Baostock agrees with the other events switch their whole factor to Baostock with `--apply`.
     `futures_continuous` and `option_greeks` update daily in the `derivatives` group.
     `futures_continuous` is recomputed in full every time; `option_greeks` detects changes in quotes, contracts, rates and model dependencies.
     After a derivatives backfill, contracts and derived data update automatically; `--full` recomputes everything explicitly.
-    `minute_bars_15m`, `minute_bars_30m` and `minute_bars_60m` are not computed by default and are only derived here:
+    `minute_bars_15m`, `minute_bars_30m` and `minute_bars_60m` are first built here and then maintained by the intraday schedule:
     a stock's day uses 1m when it has 1m, otherwise 5m. Without a window, only sessions not yet computed, or whose minute inputs changed, are recomputed.
 
     """
+    if not name:
+        _list_derive_targets()
+        return
     # Derive targets are lower case in the registry, and command names are
     # already case-insensitive; a target typed in caps should resolve the same.
     name = name.lower()
@@ -390,20 +473,22 @@ def derive(
     if start and end and start > end:
         raise click.ClickException(_("--start must be on or before --end"))
     if name == "adj_factors":
-        with _published_derive(cfg, name) as outcome:
-            result = compute_adj_factors(cfg, full=full)
+        with _published_derive(cfg, name) as (outcome, output):
+            result = compute_adj_factors(cfg, full=full, output=output)
+            outcome["factor_result"] = result
             outcome["rows_written"] = result.rows
             if result.failed:
                 outcome["status"] = "degraded"
+                shown = ", ".join(result.failed[:8])
+                extra = "" if len(result.failed) <= 8 else f" (+{len(result.failed) - 8})"
+                outcome["error_message"] = (
+                    f"{len(result.failed)} symbol×type fetches failed "
+                    f"({result.fail_ratio:.1%}): {shown}{extra}"
+                )
         click.echo(_("Derived {name}: {rows} rows").format(name=name, rows=result.rows))
         if result.failed:
-            click.echo(
-                _("Warning: {value} symbol×type fetches failed ({fail_ratio:.1%})").format(
-                    value=len(result.failed), fail_ratio=result.fail_ratio
-                ),
-                err=True,
-            )
             emit_json(outcome, indent=2, default=str, ensure_ascii=False)
+        _exit_if_derive_degraded(outcome)
     elif name == "adj_factor_source":
         from cnequity.derive.factor_arbitration import arbitrate_factor_sources
         from cnequity.storage.repairs.adj_factors import repair_adj_factors
@@ -421,10 +506,25 @@ def derive(
     elif name == "industry_index":
         from cnequity.derive.industry_index import derive_industry_index
 
-        with _published_derive(cfg, name) as outcome:
-            summary = derive_industry_index(cfg, start=start, end=end, full=full)
+        with _published_derive(cfg, name) as (outcome, output):
+            summary = derive_industry_index(cfg, start=start, end=end, full=full, output=output)
             outcome["rows_written"] = summary.get("rows", 0)
         emit_json(summary, indent=2, default=str)
+        _exit_if_derive_degraded(outcome)
+    elif name == "market_breadth":
+        from cnequity.derive.market_breadth import derive_market_breadth
+
+        with _published_derive(cfg, name) as (outcome, output):
+            summary = derive_market_breadth(cfg, start=start, end=end, full=full, output=output)
+            outcome["records"] = summary.pop("records", None)
+            outcome["rows_written"] = summary["rows"]
+            if without := summary.get("days_without_result"):
+                outcome["status"] = "degraded"
+                outcome["error_message"] = _(
+                    "market_breadth: {count} stored day(s) can no longer be computed from the lake's bars and were kept as they were; first {day}"
+                ).format(count=len(without), day=without[0])
+        emit_json(summary, indent=2, default=str)
+        _exit_if_derive_degraded(outcome)
     elif name == "futures_continuous":
         if start or end:
             raise click.ClickException(
@@ -434,70 +534,55 @@ def derive(
             )
         from cnequity.derive.futures_continuous import derive_futures_continuous
 
-        with _published_derive(cfg, name) as outcome:
-            summary = derive_futures_continuous(cfg)
+        with _published_derive(cfg, name) as (outcome, output):
+            summary = derive_futures_continuous(cfg, output=output)
             outcome["rows_written"] = summary.get("rows", 0)
         emit_json(summary, indent=2, default=str)
+        _exit_if_derive_degraded(outcome)
     elif name == "option_greeks":
         from cnequity.derive.option_greeks import derive_option_greeks
 
-        with _published_derive(cfg, name) as outcome:
-            summary = derive_option_greeks(cfg, start=start, end=end, full=full)
+        with _published_derive(cfg, name) as (outcome, output):
+            summary = derive_option_greeks(cfg, start=start, end=end, full=full, output=output)
             outcome["rows_written"] = summary.get("rows", 0)
         emit_json(summary, indent=2, default=str)
+        _exit_if_derive_degraded(outcome)
     elif name in RESAMPLED_MINUTE_DATASETS:
-        from cnequity.derive.minute_resample import derive_minute_resample
+        from cnequity.derive.minute_resample import derive_minute_resample, resample_has_gaps
+        from equitylake_core.runs import run_lock
 
-        with _published_derive(cfg, name) as outcome:
+        with (
+            run_lock(cfg.meta_root, f"derive-{name}", blocking=True),
+            _published_derive(cfg, name) as (outcome, output),
+        ):
             _require_minute_input(cfg, name)
-            summary = derive_minute_resample(cfg, name, start=start, end=end, full=full)
+            summary = derive_minute_resample(
+                cfg, name, start=start, end=end, full=full, output=output
+            )
             outcome["rows_written"] = summary.get("rows", 0)
             # Halts are expected gaps; a gap in a traded day, or input the
             # resampler rejects, is a data problem.
-            if any(
-                summary.get(key)
-                for key in ("skipped_incomplete_1m", "skipped_incomplete_5m", "skipped_invalid")
-            ):
+            if resample_has_gaps(summary):
                 outcome["status"] = "degraded"
+                outcome["error_message"] = _(
+                    "{dataset}: resample left incomplete or invalid sessions"
+                ).format(dataset=name)
         emit_json(summary, indent=2, default=str, ensure_ascii=False)
+        _exit_if_derive_degraded(outcome)
     elif name == "trading_status":
         summary = _derive_trading_status(cfg, start=start, end=end)
         emit_json(summary, indent=2, default=str)
-        exit_code = _run_status_exit_code(str(summary.get("status", "failed")))
+        status = str(summary.get("status", "failed"))
+        exit_code = _result_exit_code(summary) if status == "degraded" else 0
+        exit_code = exit_code or _run_status_exit_code(status, summary.get("reason_code"))
         if exit_code:
             raise SystemExit(exit_code)
-    elif name == "sector_routing":
-        from cnequity.derive.sector_routing import derive_sector_routing
-
-        try:
-            summary = derive_sector_routing(cfg)
-        except RuntimeError as exc:  # missing input or source: the message says what to do
-            raise click.ClickException(str(exc)) from exc
-        emit_json(summary, indent=2, default=str)
-    elif name == "sector_code_map":
-        from cnequity.derive.sector_code_map import derive_sector_code_map
-
-        try:
-            summary = derive_sector_code_map(cfg)
-        except RuntimeError as exc:  # missing input or source: the message says what to do
-            raise click.ClickException(str(exc)) from exc
-        emit_json(summary, indent=2, default=str)
-    elif name == "industry_taxonomy":
-        from cnequity.derive.industry_taxonomy import derive_industry_taxonomy
-
-        try:
-            summary = derive_industry_taxonomy(cfg)
-        except RuntimeError as exc:  # missing input: the message says what to do
-            raise click.ClickException(str(exc)) from exc
-        emit_json(summary, indent=2, default=str)
-    elif name == "industry_crosswalk":
-        from cnequity.derive.industry_crosswalk import derive_industry_crosswalk
-
-        try:
-            summary = derive_industry_crosswalk(cfg, as_of=end)
-        except RuntimeError as exc:  # no same-day evidence yet: the message says what to run
-            raise click.ClickException(str(exc)) from exc
-        emit_json(summary, indent=2, default=str, ensure_ascii=False)
+    elif name in ("industry_taxonomy", "industry_crosswalk"):
+        raise click.ClickException(
+            _(
+                '{name} is a SQL view now; read it with: cne query --sql "SELECT * FROM {name}"'
+            ).format(name=name)
+        )
     else:
         raise click.ClickException(_("Unknown derive target: {name}").format(name=name))
 
@@ -513,7 +598,7 @@ def derive(
     "--orphan-retention-days",
     default=7,
     show_default=True,
-    help=N_("Preview orphan staging, and offer run lock files, older than this many days."),
+    help=N_("Preview orphan staging, and offer lock files, older than this many days."),
 )
 @click.option(
     "--snapshot-retention-days",
@@ -521,7 +606,7 @@ def derive(
     show_default=True,
     help=(
         N_(
-            "Offer meta/source_snapshots run_id directories older than this many days (the latest one per dataset / source is always kept)."
+            "Offer meta/source_snapshots run_id directories older than this many days whose every reading a newer run repeats (the latest one per dataset / source is always kept)."
         )
     ),
 )
@@ -534,21 +619,19 @@ def derive(
 )
 @click.option(
     "--keep-revision-generations",
-    default=5,
-    show_default=True,
-    type=int,
+    type=click.IntRange(min=0),
     help=(
         N_(
-            "When a person confirms deletion, keep the latest this many generations plus the current version and holds. 0 skips version handling."
+            "Keep this many recent generations in addition to the current version and holds. Defaults to [storage.retention].keep_generations. 0 skips version handling."
         )
     ),
 )
 @click.option(
     "--log-retention-days",
-    default=DEFAULT_LOG_RETENTION_DAYS,
-    show_default=True,
-    type=int,
-    help=N_("Offer `logs/cne-*.log` older than this many days; 0 skips."),
+    type=click.IntRange(min=0),
+    help=N_(
+        "Offer `logs/cne-*.log` older than this many days. Defaults to [logging].retention_days. 0 skips."
+    ),
 )
 @click.option(
     "--reconcile-runs",
@@ -570,8 +653,8 @@ def clean(
     dry_run: bool,
     orphan_retention_days: int,
     snapshot_retention_days: int,
-    keep_revision_generations: int,
-    log_retention_days: int,
+    keep_revision_generations: int | None,
+    log_retention_days: int | None,
     force: bool,
     reconcile_runs: bool,
     reconcile_after_seconds: float | None,
@@ -580,13 +663,13 @@ def clean(
 
     \b
     A terminal and a scheduler see the same preview. Only an interactive terminal is asked,
-    and the default answer is no. Historical generations, staging, run logs, source snapshots
-    and stale run locks are separate questions. --dry-run never asks, so scheduled runs stay
-    preview-only.
+    and the default answer is no. Historical catalog snapshots, staging, run logs, source
+    snapshots and stale run locks are separate questions. --dry-run never asks, so scheduled
+    runs stay preview-only.
     Staging that is running, locked, unfinished, uncompacted, orphaned or held is never
     deleted, even when the answer is yes. The newest source snapshot per dataset and source,
-    held items, current versions and generations without a usable receipt are kept.
-    Backfill and the daily run never delete staging or the generation currently in use.
+    held items and current versions are kept.
+    Backfill and the daily run never delete staging or the version currently in use.
 
     """
     if dry_run and reconcile_runs:
@@ -599,11 +682,12 @@ def clean(
     # afterwards, one kind at a time; a scheduler has no terminal and is not asked.
     cfg = _cfg(config_path)
     attach_log_file(cfg, "run-clean")
-    generations = (
-        preview_revision_retention(cfg.meta_root, keep=keep_revision_generations)
-        if keep_revision_generations > 0
-        else []
+    log_days = (
+        logging_settings(cfg).retention_days if log_retention_days is None else log_retention_days
     )
+    keep = revision_keep(cfg, keep_revision_generations)
+    catalog_ret = catalog_retention(cfg, apply=False, keep=keep) if keep > 0 else None
+    catalog_snapshots = int(catalog_ret["snapshots_expired"]) if catalog_ret else 0
     reconciled: dict[str, int] | None = None
     if reconcile_runs:
         manifest = Manifest(cfg.manifest_path)
@@ -620,20 +704,20 @@ def clean(
     snaps = clean_source_snapshots(
         cfg.meta_root, retention_days=snapshot_retention_days, dry_run=True
     )
-    logs = clean_run_logs(cfg.data_root, retention_days=log_retention_days, dry_run=True)
+    logs = clean_run_logs(cfg.data_root, retention_days=log_days, dry_run=True)
     stale_locks = clean_stale_lock_files(
         cfg.meta_root, retention_days=orphan_retention_days, dry_run=True
     )
     selection = _Selection(
-        keep_revision_generations=keep_revision_generations,
-        generations=sum(len(item.candidate_revision_ids) for item in generations),
+        keep_revision_generations=keep,
         staging_run_ids=list(result.candidate_run_ids),
-        log_retention_days=log_retention_days,
+        log_retention_days=log_days,
         logs=len(logs.removed),
         snapshot_retention_days=snapshot_retention_days,
         snapshot_run_dirs=len(snaps.removed_run_dirs),
         lock_retention_days=orphan_retention_days,
         stale_locks=stale_locks,
+        catalog_snapshots=catalog_snapshots,
     )
     will_ask = not dry_run and _stdin_is_tty() and selection.any()
     payload = {
@@ -650,12 +734,7 @@ def clean(
         "staging_inventory": result.inventory,
         "staging_run_count": len(result.inventory),
         "bytes_freed": 0,
-        "logical_bytes_selected": (
-            result.bytes_selected
-            + snaps.bytes_freed
-            + logs.bytes_freed
-            + sum(item.logical_bytes_selected for item in generations)
-        ),
+        "logical_bytes_selected": (result.bytes_selected + snaps.bytes_freed + logs.bytes_freed),
         "source_snapshots": {
             "removed_run_dirs": [],
             "candidate_run_dirs": snaps.removed_run_dirs,
@@ -671,17 +750,7 @@ def clean(
             "logical_bytes_selected": logs.bytes_freed,
         },
         "stale_run_locks": {"removed": 0, "candidates": stale_locks},
-        "revision_generations": [
-            {
-                "dataset": item.dataset,
-                "removed": len(item.removed_revision_ids),
-                "kept": len(item.kept_revision_ids),
-                "bytes_freed": item.freed_bytes,
-                "candidates": len(item.candidate_revision_ids),
-                "logical_bytes_selected": item.logical_bytes_selected,
-            }
-            for item in generations
-        ],
+        "catalog_retention": catalog_ret,
     }
     emit_json(payload, indent=2)
     if will_ask:
@@ -693,7 +762,6 @@ class _Selection:
     """How much of each kind the preview offered, and the retention it used."""
 
     keep_revision_generations: int
-    generations: int
     staging_run_ids: list[str]
     log_retention_days: int
     logs: int
@@ -701,10 +769,11 @@ class _Selection:
     snapshot_run_dirs: int
     lock_retention_days: int
     stale_locks: int
+    catalog_snapshots: int = 0
 
     def any(self) -> bool:
         return bool(
-            self.generations
+            self.catalog_snapshots
             or self.staging_run_ids
             or self.logs
             or self.snapshot_run_dirs
@@ -725,9 +794,9 @@ def _confirm(text: str) -> bool:
 
 def _staging_in_use_reason(cfg, run_id: str, holds: set[str]) -> str | None:
     """Why this staging run is still part of the live lake, or None if it is redundant."""
-    from cnequity.file_lock import is_locked
     from cnequity.orchestrator.manifest import Manifest
     from cnequity.storage.staging_cleanup import run_ready_for_staging_cleanup
+    from equitylake_core.lock import is_locked
 
     if f"staging/{run_id}" in holds:
         return "hold"
@@ -768,26 +837,17 @@ def _delete_preview_selection(cfg, selection: _Selection) -> None:
                 ).format(run_id=run_id, reason=reason),
                 err=True,
             )
-    if selection.generations and selection.keep_revision_generations > 0:
+    if selection.catalog_snapshots and selection.keep_revision_generations > 0:
         agreed = _confirm(
             _(
-                "Delete {generations} historical generations from this preview? The generation "
-                "currently in use, holds, generations with an unusable receipt, and all staging "
-                "stay."
-            ).format(generations=selection.generations)
+                "Expire {snapshots} historical catalog snapshots from this preview? "
+                "Current data, retained revisions, and held revisions stay."
+            ).format(snapshots=selection.catalog_snapshots)
         )
         if agreed:
-            removed = retain_revision_generations(
-                cfg.meta_root, keep=selection.keep_revision_generations
-            )
-            deleted["revision_generations"] = [
-                {
-                    "dataset": item.dataset,
-                    "removed_revision_ids": list(item.removed_revision_ids),
-                    "freed_bytes": item.freed_bytes,
-                }
-                for item in removed
-            ]
+            outcome = catalog_retention(cfg, apply=True, keep=selection.keep_revision_generations)
+            if outcome is not None:
+                deleted["catalog_retention"] = outcome
     if idle:
         agreed = _confirm(
             _(
@@ -819,8 +879,9 @@ def _delete_preview_selection(cfg, selection: _Selection) -> None:
         deleted["run_logs"] = {"removed": len(logs.removed), "bytes_freed": logs.bytes_freed}
     if selection.snapshot_run_dirs and _confirm(
         _(
-            "Delete {count} source snapshot runs older than {days} days? The newest run per "
-            "dataset and source, and held runs, stay."
+            "Delete {count} source snapshot runs older than {days} days that newer runs repeat? "
+            "The newest run per dataset and source, held runs, and runs with a reading no "
+            "newer run repeats stay."
         ).format(count=selection.snapshot_run_dirs, days=selection.snapshot_retention_days)
     ):
         snaps = clean_source_snapshots(
@@ -831,7 +892,7 @@ def _delete_preview_selection(cfg, selection: _Selection) -> None:
             "bytes_freed": snaps.bytes_freed,
         }
     if selection.stale_locks and _confirm(
-        _("Delete {count} run lock files older than {days} days that no process holds?").format(
+        _("Delete {count} lock files older than {days} days that no process holds?").format(
             count=selection.stale_locks, days=selection.lock_retention_days
         )
     ):
@@ -895,7 +956,7 @@ def _stats_rebuild_if_stale(cfg, *, as_json: bool) -> None:
 )
 @click.option("--json", "as_json", is_flag=True, help=N_("Print the result as JSON."))
 def stats_rebuild(config_path: str, dataset_names: tuple[str, ...], if_stale: bool, as_json: bool):
-    """Recompute partition_stats / provenance_stats from curated and derived.
+    """Recompute partition_stats / provenance_stats from the published datasets.
 
     \b
     Recomputes unconditionally by default. For a timer use `--if-stale`: it returns at once when nothing changed,
@@ -953,24 +1014,24 @@ def stats_rebuild(config_path: str, dataset_names: tuple[str, ...], if_stale: bo
 
 
 def _scan_curated_datasets(cfg) -> list[dict]:
-    """Count curated Parquet on the spot — the former `cne catalog`.
+    """Count each dataset's published Parquet on the spot — the former `cne catalog`.
 
-    Every call walks the whole tree, which is why `cne stats rebuild` exists.
+    Every call reads every dataset's file footers, which is why `cne stats rebuild` exists.
     It stays as the answer for a lake that has never built its stats tables:
-    "what is in here" should not require a build step first.
+    "what is in here" should not require a build step first. The files are the
+    published revision's (the catalog's on a lake that reads only its catalog).
     """
+    from cnequity.query.parquet_scan import dataset_files
+
     entries = []
-    curated = cfg.curated_root
-    if not curated.exists():
-        return entries
-    for ds_dir in sorted(curated.iterdir()):
-        if not ds_dir.is_dir():
+    for name in sorted(DATASETS):
+        files = dataset_files(cfg, name)
+        if not files:
             continue
-        files = list(ds_dir.glob("**/*.parquet"))
         # lazy count(*) resolves from parquet metadata without decoding data
         # pages — cheap even on a 10-year lake.
-        rows = int(scan_parquet_files(files).select(pl.len()).collect().item()) if files else 0
-        entries.append({"dataset": ds_dir.name, "files": len(files), "rows": rows})
+        rows = int(scan_parquet_files(files).select(pl.len()).collect().item())
+        entries.append({"dataset": name, "files": len(files), "rows": rows})
     return entries
 
 
@@ -985,7 +1046,7 @@ def stats_show(config_path: str, dataset: str | None, by_source: bool, as_json: 
     \b
     When the stats lag the latest ingestion, they are recomputed by the rules of `cne stats rebuild --if-stale` before showing;
     stats that `--dataset` / `--by-source` need but that do not exist yet are generated first as well.
-    Otherwise a lake that never built stats falls back to counting curated Parquet on the spot: thinner
+    Otherwise a lake that never built stats falls back to counting published Parquet on the spot: thinner
     (no byte totals, no source mix, no per-partition detail) but able to answer
     "what is in this lake" without building anything first. That fallback is the former `cne catalog`, and `--json` is its output.
 
@@ -1030,7 +1091,7 @@ def stats_show(config_path: str, dataset: str | None, by_source: bool, as_json: 
             return
         click.echo(
             _(
-                "No stats tables: scanned curated directly; adding --dataset or --by-source generates the stats automatically"
+                "No stats tables: scanned the published files directly; adding --dataset or --by-source generates the stats automatically"
             )
         )
         click.echo(

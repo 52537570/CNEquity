@@ -8,10 +8,12 @@ from datetime import date, datetime
 import polars as pl
 import pytest
 
-from cnequity.adapters.ths import fund_flow as ths
-from cnequity.adapters.ths import hexin
 from cnequity.config import Config
+from cnequity.datasets.fund_flow_ths import ths as stocks
+from cnequity.datasets.sector_fund_flow_ths import ths as boards
 from cnequity.run_scope import set_backfill
+from cnequity.sources import ths_funds as ths
+from cnequity.sources import ths_hexin as hexin
 
 _STOCK_PAGE = """
 <table><thead><tr>
@@ -84,7 +86,7 @@ def test_garbage_output_is_not_a_token(monkeypatch, tmp_path):
 
 
 def test_stock_page_parses_units_and_ignores_commented_columns():
-    rows, pages = ths.parse_stock_page(_STOCK_PAGE, _D)
+    rows, pages = stocks.parse_stock_page(_STOCK_PAGE, _D)
     assert pages == 105
     first, bj = rows
     assert first == {
@@ -101,7 +103,7 @@ def test_stock_page_parses_units_and_ignores_commented_columns():
 
 
 def test_board_page_takes_the_code_from_the_link_and_reads_yi():
-    rows, pages = ths.parse_board_page(_BOARD_PAGE, _D, "industry")
+    rows, pages = boards.parse_board_page(_BOARD_PAGE, _D, "industry")
     assert pages == 2
     assert rows[0]["sector_code"] == "881280"
     assert rows[0]["inflow"] == 4543000000.0 and rows[0]["net_inflow"] == 706000000.0
@@ -110,7 +112,49 @@ def test_board_page_takes_the_code_from_the_link_and_reads_yi():
 
 def test_a_changed_layout_fails_loudly():
     with pytest.raises(ths.ThsFundFlowError, match="columns changed"):
-        ths.parse_stock_page(_STOCK_PAGE.replace("净额(元)", "净流入(元)"), _D)
+        stocks.parse_stock_page(_STOCK_PAGE.replace("净额(元)", "净流入(元)"), _D)
+
+
+# The empty table 同花顺 served for stock page 83/105 on 2026-11-23.
+_PLACEHOLDER_PAGE = """
+<table class="m-table J-ajax-table"><thead><tr>
+<th>序号</th><th>股票代码</th><th>股票简称</th><th>最新价</th><th>阶段涨跌幅</th>
+<th>连续换手率</th><th>资金流入净额(元)</th>
+</tr></thead><tbody> </tbody></table><div class="m-page J-ajax-page"> </div>
+"""
+
+
+def test_the_empty_placeholder_is_not_a_layout_change():
+    with pytest.raises(ths.ThsEmptyPage):
+        stocks.parse_stock_page(_PLACEHOLDER_PAGE, _D)
+    with pytest.raises(ths.ThsEmptyPage):
+        boards.parse_board_page(_PLACEHOLDER_PAGE, _D, "industry")
+
+
+def _sweep_with(monkeypatch, pages):
+    served = []
+
+    def fake_get_page(client, kind, page, config, *, recorder=None):
+        served.append(page)
+        return pages[len(served) - 1]
+
+    monkeypatch.setattr(ths, "_get_page", fake_get_page)
+    monkeypatch.setattr(ths, "_EMPTY_PAGE_RETRY_SECONDS", 0)
+    rows = ths._sweep("stock", lambda text: stocks.parse_stock_page(text, _D), None)
+    return rows, served
+
+
+def test_a_placeholder_page_is_asked_for_once_more(monkeypatch):
+    two = _STOCK_PAGE.replace("1/105", "1/2")
+    pages = [two, _PLACEHOLDER_PAGE, two]
+    rows, served = _sweep_with(monkeypatch, pages)
+    assert served == [1, 2, 2] and len(rows) == 4
+
+
+def test_a_placeholder_twice_still_fails_the_sweep(monkeypatch):
+    two = _STOCK_PAGE.replace("1/105", "1/2")
+    with pytest.raises(ths.ThsEmptyPage):
+        _sweep_with(monkeypatch, [two, _PLACEHOLDER_PAGE, _PLACEHOLDER_PAGE])
 
 
 # ---- session guard ----------------------------------------------------------------------
@@ -140,16 +184,19 @@ def test_a_fetch_for_another_session_is_refused():
 # ---- the fallback hook ---------------------------------------------------------------------
 
 
-def test_fund_flow_falls_back_to_ths_and_still_reports_the_push2_failure(tmp_path, monkeypatch):
-    from cnequity.adapters.eastmoney.em_auth import Push2PausedError
-    from cnequity.steps import capital, ths_fallback
+def test_fund_flow_falls_back_to_ths_and_still_reports_the_eastmoney_failure(tmp_path, monkeypatch):
+    from cnequity.orchestrator.outcomes import SourceUnavailableError
+    from cnequity.steps import capital
+    from cnequity.steps import fund_flow_ths as ths_fallback
 
-    def _push2(*a, **k):
-        raise Push2PausedError("paused")
+    def _eastmoney(*a, **k):
+        raise SourceUnavailableError("千股千评 unavailable")
 
-    monkeypatch.setattr(capital, "_run_capital_step", _push2)
+    monkeypatch.setattr(capital, "run_daily", _eastmoney)
     monkeypatch.setattr(
-        ths, "fetch_fund_flow_ths", lambda d, config=None: pl.DataFrame({"symbol": ["600000.SH"]})
+        stocks,
+        "fetch_fund_flow_ths",
+        lambda d, config=None: pl.DataFrame({"symbol": ["600000.SH"]}),
     )
     written: list[tuple] = []
     monkeypatch.setattr(
@@ -164,12 +211,12 @@ def test_fund_flow_falls_back_to_ths_and_still_reports_the_push2_failure(tmp_pat
         sources={"eastmoney": True, "ths": True},
         raw_archive_enabled=False,  # this hook test supplies normalized rows only
     )
-    with pytest.raises(Push2PausedError):
+    with pytest.raises(SourceUnavailableError):
         capital.step_fund_flow(cfg, _D, "run-1", {})
     assert written == [("fund_flow_ths", "ths")]
 
 
-@pytest.mark.parametrize("dataset", ["fund_flow_ths", "sector_fund_flow_ths"])
+@pytest.mark.parametrize("dataset", ["fund_flow_ths"])
 @pytest.mark.parametrize("fail_last_page", [False, True])
 def test_ths_fallback_archives_exact_pages_before_publishing(
     tmp_path, monkeypatch, dataset, fail_last_page
@@ -182,22 +229,23 @@ def test_ths_fallback_archives_exact_pages_before_publishing(
     from cnequity.config import WaveConfig
     from cnequity.orchestrator.engine import JobEngine
     from cnequity.query import load
-    from cnequity.steps import capital, rotation
+    from cnequity.steps import capital
     from cnequity.storage.raw_archive import RawPayloadArchive
 
     cfg = Config(data_root=tmp_path / "data", workers=1, max_retries=0)
     parent = dataset.removesuffix("_ths")
 
-    def push2(*args, **kwargs):
+    def eastmoney(*args, **kwargs):
         from cnequity.orchestrator.outcomes import SourceUnavailableError
 
-        raise SourceUnavailableError("push2 unavailable")
+        raise SourceUnavailableError("千股千评 unavailable")
 
-    monkeypatch.setattr(capital, "_run_capital_step", push2)
-    monkeypatch.setattr(rotation, "_step_sector_fund_flow", push2)
-    monkeypatch.setattr(ths, "require_closed_session", lambda day: None)
-    monkeypatch.setattr(ths, "hexin_v", lambda config: "test-token")
-    monkeypatch.setattr(ths, "source_request", lambda *args: nullcontext())
+    monkeypatch.setattr(capital, "run_daily", eastmoney)
+    monkeypatch.setattr(stocks, "require_closed_session", lambda day: None)
+    monkeypatch.setattr("cnequity.sources.ths_hexin.hexin_v", lambda config: "test-token")
+    monkeypatch.setattr(
+        "equitylake_core.rate_limit.source_request", lambda *args, **kwargs: nullcontext()
+    )
     served = []
 
     def get(self, url, **kwargs):
@@ -246,8 +294,8 @@ def test_a_failed_ths_fallback_never_masks_the_push2_error(tmp_path, monkeypatch
     def _ths(*a, **k):
         raise ths.ThsFundFlowError("401")
 
-    monkeypatch.setattr(capital, "_run_capital_step", _push2)
-    monkeypatch.setattr(ths, "fetch_fund_flow_ths", _ths)
+    monkeypatch.setattr(capital, "run_daily", _push2)
+    monkeypatch.setattr(stocks, "fetch_fund_flow_ths", _ths)
     cfg = Config(data_root=tmp_path / "data", sources={"eastmoney": True, "ths": True})
     with pytest.raises(RuntimeError, match="push2 502"):
         capital.step_fund_flow(cfg, _D, "run-1", {})
@@ -257,16 +305,16 @@ def test_no_fallback_on_a_backfill_or_when_push2_works(tmp_path, monkeypatch):
     from cnequity.steps import capital
 
     monkeypatch.setattr(
-        ths, "fetch_fund_flow_ths", lambda *a, **k: pytest.fail("同花顺 must not be asked")
+        stocks, "fetch_fund_flow_ths", lambda *a, **k: pytest.fail("同花顺 must not be asked")
     )
     cfg = Config(data_root=tmp_path / "data", sources={"eastmoney": True, "ths": True})
-    monkeypatch.setattr(capital, "_run_capital_step", lambda *a, **k: {"status": "success"})
+    monkeypatch.setattr(capital, "run_daily", lambda *a, **k: {"status": "success"})
     assert capital.step_fund_flow(cfg, _D, "run-1", {}) == {"status": "success"}
 
     def _push2(*a, **k):
         raise RuntimeError("push2 502")
 
-    monkeypatch.setattr(capital, "_run_capital_step", _push2)
+    monkeypatch.setattr(capital, "run_daily", _push2)
     set_backfill(cfg, active=True)
     with pytest.raises(RuntimeError, match="push2 502"):
         capital.step_fund_flow(cfg, _D, "run-1", {})
@@ -284,7 +332,7 @@ def test_the_ths_tables_are_never_stale_or_missing():
 
 
 def test_the_fallback_is_not_repeated_for_a_day_already_held(tmp_path, monkeypatch):
-    from cnequity.steps import ths_fallback
+    from cnequity.steps import fund_flow_ths as ths_fallback
 
     cfg = Config(data_root=tmp_path / "data", sources={"eastmoney": True, "ths": True})
     part = cfg.curated_root / "fund_flow_ths" / "trade_date=2026-09"
@@ -293,6 +341,6 @@ def test_the_fallback_is_not_repeated_for_a_day_already_held(tmp_path, monkeypat
         part / "part-0.parquet"
     )
     monkeypatch.setattr(
-        ths, "fetch_fund_flow_ths", lambda *a, **k: pytest.fail("already held; not refetched")
+        stocks, "fetch_fund_flow_ths", lambda *a, **k: pytest.fail("already held; not refetched")
     )
     assert ths_fallback.stage_ths_fallback(cfg, _D, "run-2300", "fund_flow_ths") is None

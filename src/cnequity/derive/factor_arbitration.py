@@ -27,10 +27,9 @@ from pathlib import Path
 import polars as pl
 
 from cnequity.config import Config
-from cnequity.domain.canonical import dedupe_lazy_by_primary_key
 from cnequity.domain.symbols import is_baostock_stock
-from cnequity.query.parquet_scan import scan_parquet_root
-from cnequity.storage.atomic import write_json_atomic
+from cnequity.query.parquet_scan import scan_dataset
+from equitylake_core.files import replace_with_retry, write_json_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +67,9 @@ def source_overrides(config: Config) -> dict[str, dict]:
     receipt = store.latest("adj_factors")
     if receipt is not None and "factor_source_overrides" in receipt.metadata:
         return receipt.metadata["factor_source_overrides"]
-    path = config.meta_root / "state" / "adj_factors.json"
+    from cnequity.meta_layout import DECISIONS
+
+    path = config.meta_root / DECISIONS / "adj_factors.json"
     payload = json.loads(path.read_text()) if path.exists() else {}
     overrides = payload.get(SOURCE_OVERRIDES_FIELD) or {}
     return overrides if isinstance(overrides, dict) else {}
@@ -88,11 +89,12 @@ def _level_steps(column: str) -> pl.Expr:
 
 def _lake_factors(config: Config, symbols: list[str]) -> pl.DataFrame:
     return (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(
-                config.derived_root / "adj_factors", partition_col="trade_date", symbols=symbols
-            ),
+        scan_dataset(
+            config,
             "adj_factors",
+            partition_col="trade_date",
+            symbols=symbols,
+            canonical="adj_factors",
         )
         .filter((pl.col("adjust_type") == "hfq") & pl.col("symbol").is_in(symbols))
         .select("symbol", "trade_date", pl.col("factor").alias("sina"))
@@ -151,7 +153,7 @@ def _cache_batch(config: Config, frame: pl.DataFrame, answered: list[str], end: 
     stem = f"{_CACHE_METHOD}-{fetched.strftime('%Y%m%dT%H%M%S%fZ')}"
     tmp = folder / f"{stem}.parquet.tmp"
     frame.write_parquet(tmp)
-    tmp.replace(folder / f"{stem}.parquet")
+    replace_with_retry(tmp, folder / f"{stem}.parquet")
     # The sidecar lands last, so a batch counts only once its rows are on disk.
     write_json_atomic(
         folder / f"{stem}.json",
@@ -205,14 +207,13 @@ def _baostock_factors(
 
 def _price_gaps(config: Config, symbols: list[str]) -> pl.DataFrame:
     """Keep market returns as hints; only native pre_close can prove a step."""
-    scanned = dedupe_lazy_by_primary_key(
-        scan_parquet_root(
-            config.curated_root / "daily_bars",
-            partition_col="trade_date",
-            traded_only=True,
-            symbols=symbols,
-        ),
+    scanned = scan_dataset(
+        config,
         "daily_bars",
+        partition_col="trade_date",
+        traded_only=True,
+        symbols=symbols,
+        canonical="daily_bars",
     )
     if "pre_close" not in scanned.collect_schema().names():
         scanned = scanned.with_columns(pl.lit(None, dtype=pl.Float64).alias("pre_close"))
@@ -245,14 +246,18 @@ def arbitrate_factor_sources(
     from cnequity.quality.cross_checks import factor_action_contradictions
 
     if fetch is None:
-        from cnequity.adapters.baostock.adj_factors import (
+        from cnequity.datasets.adj_factors.baostock import (
             fetch_adjust_factor_events_baostock_many as fetch,
         )
 
     contradictions, _ = factor_action_contradictions(config, symbols=symbols)
-    contradictions = contradictions.filter(
-        pl.col("symbol").map_elements(baostock_factor_symbol, return_dtype=pl.Boolean)
-    )
+    if not contradictions.is_empty():
+        eligible = [
+            s
+            for s in contradictions.get_column("symbol").unique().to_list()
+            if baostock_factor_symbol(s)
+        ]
+        contradictions = contradictions.filter(pl.col("symbol").is_in(eligible))
     if symbols:
         contradictions = contradictions.filter(pl.col("symbol").is_in(symbols))
     report: dict = {"contradictions": contradictions.height, "symbols": 0, "switch": []}

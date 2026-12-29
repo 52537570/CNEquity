@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 PREFIX_WHITELIST = {
@@ -29,11 +31,19 @@ CDR_PREFIXES = ("689",)
 # and TDX answered with a NAV series: 436,533 rows in `daily_bars` carrying a
 # close but zero volume and zero turnover on every single one, against 95-99%
 # non-zero volume for every genuine prefix beside it.
-SH_LOF_PREFIXES = ("501", "502")
+SH_LOF_PREFIXES = ("501", "502", "506")
+
+# Listed REITs. They trade and distribute like the funds above and are typed
+# ``etf`` with them.
+REIT_PREFIXES = {"SH": ("508",), "SZ": ("180", "181")}
+
+# Funds whose trading codes may end in any digit.
+_SH_ANY_ENDING = SH_LOF_PREFIXES + REIT_PREFIXES["SH"]
 
 ETF_PREFIXES = {
     "SH": (
         *SH_LOF_PREFIXES,
+        *REIT_PREFIXES["SH"],
         "510",
         "511",
         "512",
@@ -45,10 +55,11 @@ ETF_PREFIXES = {
         "518",
         "52",
         "53",
+        "551",
         "56",
         "58",
     ),
-    "SZ": ("15", "16"),
+    "SZ": ("15", "16", *REIT_PREFIXES["SZ"]),
 }
 
 # Temporary ETF subscription / allotment placeholders that TDX lists as if they
@@ -56,6 +67,53 @@ ETF_PREFIXES = {
 # that sees them vanish invents a delist_date, and they inflate the "delisted"
 # count with noise like ``认购款``. Drop at ingest; purge from curated.
 SUBSCRIPTION_PLACEHOLDER_NAMES = frozenset({"认购款", "申购款"})  # i18n-ignore: vendor names
+
+#: The exchanges' day markers in front of a short name: ex-dividend, ex-rights,
+#: both, a new listing's first day (N) and its next days without limits (C).
+_NAME_FLAG = re.compile(r"^(XD|XR|DR|N|C)(?=[^\x00-\x7f])")
+
+#: The exchanges' short-name field is eight GBK bytes, so a flag can push the
+#: end of a four-character name out of it: ``XD贵州茅`` is 贵州茅台.
+SHORT_NAME_BYTES = 8
+
+
+def split_name_flag(name: str | None) -> tuple[str | None, str | None]:
+    """``("贵州茅", "XD")`` from ``"XD贵州茅"``: the name and its day marker, if any."""
+    if not name:
+        return name, None
+    match = _NAME_FLAG.match(name)
+    if match is None:
+        return name, None
+    return name[match.end() :], match.group(1)
+
+
+def name_may_be_cut(name: str | None, flag: str | None) -> bool:
+    """True when *flag* left no room in the short-name field for another character."""
+    if not flag or not name:
+        return False
+    used = len(flag) + len(name.encode("gbk", errors="replace"))
+    return used > SHORT_NAME_BYTES - 2
+
+
+def uncut_name(name: str | None, flag: str | None, known: str | None) -> str | None:
+    """*known* where *flag* cost *name* its end, else *name*.
+
+    Only a flagged name is completed: an unflagged one that shortened is a
+    rename (``寒武纪-U`` to ``寒武纪``), and the vendor is right about it.
+    """
+    if flag and name and known and len(known) > len(name) and known.startswith(name):
+        return known
+    return name
+
+
+def unflag_names(names: list[str | None], symbols: list[str], known: Mapping[str, str]) -> list:
+    """*names* without their day markers, cut ones completed from *known* (symbol to name)."""
+    out = []
+    for name, symbol in zip(names, symbols, strict=True):
+        bare, flag = split_name_flag(name)
+        out.append(uncut_name(bare, flag, split_name_flag(known.get(symbol))[0]))
+    return out
+
 
 # Numeric bands the exchanges have actually issued equity codes from, as
 # ``(exchange, first, last_exclusive)``. Narrower than PREFIX_WHITELIST, which
@@ -137,6 +195,67 @@ def parse_symbol(symbol: str) -> SymbolInfo:
     return SymbolInfo(symbol=symbol, code=code, exchange=exchange)
 
 
+_CODE = re.compile(r"^(?P<code>\d{6})(?:\.(?P<suffix>SH|SZ|BJ|SS))?$", re.IGNORECASE)
+_PREFIXED = re.compile(r"^(?P<prefix>SH|SZ|BJ)(?P<code>\d{6})$", re.IGNORECASE)
+
+
+def infer_symbol(code: str, *, kind: str | None = None) -> str:
+    """The lake symbol of a bare six-digit *code*: a stock, fund or bond, or an index."""
+    if kind == "index":
+        if code.startswith("399"):
+            return f"{code}.SZ"
+        if code.startswith("899"):
+            return f"{code}.BJ"
+        return f"{code}.SH"
+    if code.startswith(PREFIX_WHITELIST["BJ"]):
+        return f"{code}.BJ"
+    # 117xxx are Shenzhen's exchangeable bonds; the other 11xxxx, 100xxx, 132xxx
+    # and 145xxx convertible and exchangeable bonds are Shanghai's.
+    if code.startswith("117"):
+        return f"{code}.SZ"
+    if code.startswith(("6", "5", "900", "11", "100", "132", "145")):
+        return f"{code}.SH"
+    return f"{code}.SZ"
+
+
+def spell_symbol(query: str, *, kind: str | None = None) -> str | None:
+    """``600519``, ``sh600519``, ``600519.sh`` or ``600519.SS`` as the lake spells it.
+
+    ``None`` when *query* is none of these: a name, or another market's symbol.
+    """
+    query = query.strip()
+    if match := _CODE.match(query):
+        suffix = (match.group("suffix") or "").upper()
+        if suffix:
+            return f"{match.group('code')}.{'SH' if suffix == 'SS' else suffix}"
+        return infer_symbol(match.group("code"), kind=kind)
+    if match := _PREFIXED.match(query):
+        return f"{match.group('code')}.{match.group('prefix').upper()}"
+    return None
+
+
+def lake_symbols(symbols: str | Iterable[str], *, kind: str | None = None) -> list[str]:
+    """*symbols* in the lake's spelling, in order and without repeats.
+
+    Anything with a dot that is not a six-digit code (``CU2501.SHF``) passes
+    unchanged. A string without one names no symbol the lake could hold, so it
+    raises :class:`ValueError` rather than match nothing.
+    """
+    queries = [symbols] if isinstance(symbols, str) else list(symbols)
+    out: list[str] = []
+    for query in queries:
+        spelled = spell_symbol(query, kind=kind)
+        if spelled is None:
+            if "." not in query:
+                raise ValueError(
+                    f"{query!r} is not a symbol; write it as 600519.SH "
+                    "(600519 and sh600519 are accepted too)"
+                )
+            spelled = query
+        out.append(spelled)
+    return list(dict.fromkeys(out))
+
+
 def format_symbol(code: str, exchange: str) -> str:
     return f"{code}.{exchange.upper()}"
 
@@ -207,7 +326,7 @@ def is_cdr_symbol(code: str, exchange: str) -> bool:
 
 
 def is_etf_symbol(code: str, exchange: str) -> bool:
-    """Whether *code* is an exchange-traded fund / LOF on SH/SZ."""
+    """Whether *code* is an exchange-traded fund, LOF or REIT on SH/SZ."""
     if not isinstance(code, str) or len(code) != 6 or not code.isdigit():
         return False
     prefixes = ETF_PREFIXES.get(exchange.upper(), ())
@@ -216,8 +335,14 @@ def is_etf_symbol(code: str, exchange: str) -> bool:
     # SSE ETF secondary-market codes end in 0. Codes ending in 1 and 3
     # identify creation/redemption and subscription respectively, even when
     # TDX gives them the fund's normal name and a padded quote series.
-    # This rule does not apply to Shanghai LOFs or Shenzhen ETF/LOF codes.
-    return exchange.upper() != "SH" or code.startswith(SH_LOF_PREFIXES) or code.endswith("0")
+    # This rule does not apply to Shanghai LOFs and REITs or to Shenzhen funds.
+    return exchange.upper() != "SH" or code.startswith(_SH_ANY_ENDING) or code.endswith("0")
+
+
+def is_reit_symbol(symbol: str) -> bool:
+    """Whether *symbol* is a listed REIT."""
+    code, _, exchange = symbol.partition(".")
+    return code.startswith(REIT_PREFIXES.get(exchange, ())) and is_etf_symbol(code, exchange)
 
 
 def is_subscription_placeholder(name: str | None, symbol: str | None = None) -> bool:
@@ -233,7 +358,7 @@ def is_subscription_placeholder(name: str | None, symbol: str | None = None) -> 
                 and len(info.code) == 6
                 and info.code.isdigit()
                 and info.code.startswith(ETF_PREFIXES["SH"])
-                and not info.code.startswith(SH_LOF_PREFIXES)
+                and not info.code.startswith(_SH_ANY_ENDING)
                 and info.code.endswith(("1", "3"))
             ):
                 return True

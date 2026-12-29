@@ -84,8 +84,11 @@ const DATASETS = {
   minute_bars_30m: ["30 分钟线", "30-minute bars"],
   minute_bars_60m: ["60 分钟线", "60-minute bars"],
   trade_ticks: ["分笔", "Trade ticks"],
+  quote_snapshots: ["盘中快照", "Quote snapshots"],
   adj_factors: ["复权因子", "Adjustment factors"],
   delisting_events: ["退市事件", "Delisting events"],
+  delisting_evidence: ["退市证据", "Delisting evidence"],
+  cell_decisions: ["订正记录", "Correction log"],
   corporate_actions: ["公司行为", "Corporate actions"],
   announcement_index: ["公告索引", "Announcements"],
   earnings_disclosure_schedule: ["预约披露", "Earnings schedule"],
@@ -98,6 +101,7 @@ const DATASETS = {
   fund_flow: ["资金流向", "Fund flow"],
   fund_flow_ths: ["同花顺资金流", "THS fund flow"],
   margin_trading: ["融资融券", "Margin trading"],
+  etf_shares: ["ETF 份额", "ETF shares"],
   northbound_holdings: ["北向持股", "Northbound holdings"],
   northbound_flows: ["北向资金", "Northbound flows"],
   dragon_tiger: ["龙虎榜", "Dragon-tiger list"],
@@ -128,7 +132,6 @@ const DATASETS = {
   option_bars: ["期权日线", "Option bars"],
   futures_continuous: ["期货连续", "Continuous futures"],
   option_greeks: ["期权希腊值", "Option greeks"],
-  futures_minute_bars: ["期货分钟线", "Futures minutes"],
   name_history: ["证券名称史", "Name history"],
   limit_prices: ["涨跌停价", "Limit prices"],
   limit_events: ["涨跌停与炸板", "Limit events"],
@@ -194,6 +197,8 @@ const STATUS = {
   fresh: ["最新", "Fresh"],
   stale: ["落后", "Stale"],
   empty: ["空", "Empty"],
+  "n/a": ["不按日更判定", "Not judged daily"],
+  none: ["暂无数据", "No data yet"],
   retired: ["源已停更", "Source retired"],
   sample: ["样例数据", "Sample data"],
   success: ["成功", "Success"],
@@ -201,7 +206,7 @@ const STATUS = {
   failed: ["失败", "Failed"],
   error: ["错误", "Error"],
   warning: ["警告", "Warning"],
-  degraded: ["降级", "Degraded"],
+  degraded: ["未取全", "Incomplete"],
   interrupted: ["中断", "Interrupted"],
   info: ["信息", "Info"],
 };
@@ -264,6 +269,11 @@ export function grainText(value) {
 
 export function statusText(status) {
   return pair(STATUS, status) || String(status ?? "");
+}
+
+/** A dataset's status word: one the daily gate does not judge says first whether it holds anything. */
+export function datasetStatus(d) {
+  return (d.freshness === "n/a" || d.freshness === "empty") && d.has_data === false ? "none" : d.freshness;
 }
 
 export function modeLabel(label) {

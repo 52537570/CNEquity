@@ -121,8 +121,8 @@ def _canonical(component: str) -> str:
     """Resolve a declared label to the vendor whose probes answer for it.
 
     Registry labels name routes as well as vendors — `commodity_bars` declares
-    its backfill as `eastmoney_kline+sina_global`, which is two routes over two
-    vendors that already have probes. Collapsing on the failure domain keeps
+    its backfill as `sina_kline+sina_global`, two routes over a vendor that
+    already has a probe. Collapsing on the failure domain keeps
     the report from listing a route as an unprobed source of its own.
     """
     domain = SOURCE_FAILURE_DOMAINS.get(component)
@@ -140,11 +140,11 @@ def _declared_sources(dataset: str) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
     labels = [
-        ("primary", spec.primary_source),
-        ("backup", spec.backup_source),
-        ("backfill", spec.backfill_source),
+        ("primary", spec.sources.primary_source),
+        ("backup", spec.sources.backup_source),
+        ("backfill", spec.sources.backfill_source),
     ]
-    labels.extend(("supplementary", label) for label in (spec.supplementary_sources or ()))
+    labels.extend(("supplementary", label) for label in (spec.sources.supplementary_sources or ()))
     for role, label in labels:
         for component in source_components(label):
             if component in NOT_FETCHED:

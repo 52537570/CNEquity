@@ -159,12 +159,29 @@ def _check_credentials(config, findings: list[Finding]) -> None:
 
 def _check_migrations(config, findings: list[Finding]) -> None:
     """One-off fixes for rows an older version wrote, not yet run on this lake."""
+    from cnequity.storage.lake_record import BRIDGE_VERSION, bridge_owed
     from cnequity.storage.migrations import owed
 
     meta_root = getattr(config, "meta_root", None)
     if meta_root is None or not Path(meta_root).is_dir():
         return
-    pending = owed(config)
+    missing = bridge_owed(config)
+    if missing:
+        findings.append(
+            Finding(
+                severity=Severity.ERROR,
+                title=Message(N_("This lake has not finished the %s upgrade"), BRIDGE_VERSION),
+                detail=N_(
+                    "It was built before 0.25.0, and this release cannot upgrade it: install "
+                    "cnequity 0.25.x, run `cne upgrade --apply`, then install this release again."
+                ),
+                fix="pip install 'cnequity>=0.25,<0.26' && cne upgrade --apply",
+            )
+        )
+        return
+    from cnequity.storage.migrations import format_owed
+
+    pending = [*format_owed(config), *owed(config)]
     if pending:
         findings.append(
             Finding(
@@ -173,10 +190,10 @@ def _check_migrations(config, findings: list[Finding]) -> None:
                     N_("%s lake migration(s) not yet checked on this lake"), len(pending)
                 ),
                 detail=N_(
-                    "Fixes for rows that an older version wrote. `cne migrate` previews what each "
-                    "would change; `--apply` runs them and records the result."
+                    "This lake was built by an earlier version. `cne upgrade` shows what it "
+                    "still needs; `cne upgrade --apply` does all of it in one step."
                 ),
-                fix="cne migrate",
+                fix="cne upgrade",
             )
         )
 
@@ -186,7 +203,7 @@ def _check_tushare(config, findings: list[Finding]) -> None:
 
     Doctor stays offline: the probe itself runs with the audit's peer checks.
     """
-    from cnequity.adapters.tushare.client import cached_permissions, tushare_enabled
+    from cnequity.sources.tushare import cached_permissions, tushare_enabled
 
     if not tushare_enabled(config):
         return
@@ -270,12 +287,214 @@ def _check_data_root(data_root: Path, findings: list[Finding]) -> None:
         )
 
 
+def _check_locks(meta_root: Path, findings: list[Finding]) -> None:
+    """File locks must work where the lake lives, and only one kernel may use it."""
+    from equitylake_core.lock_domain import (
+        SHARED_FILESYSTEMS,
+        filesystem_type,
+        overlapping_kernels,
+        self_test,
+    )
+
+    lock_dir = meta_root / "locks"
+    probe_dir = lock_dir if lock_dir.is_dir() else meta_root
+    if not probe_dir.is_dir():
+        return
+    result = self_test(probe_dir)
+    if not result.ok:
+        findings.append(
+            Finding(
+                severity=Severity.ERROR,
+                title=Message(N_("File locks do not work under %s"), probe_dir),
+                detail=Message(
+                    N_(
+                        "%s. Two cne processes could then write the lake at once. Move data.root to a local disk."
+                    ),
+                    result.problem,
+                ),
+                fix=N_("Set data.root to a directory on a local disk"),
+            )
+        )
+    kind = filesystem_type(probe_dir)
+    if kind in SHARED_FILESYSTEMS:
+        findings.append(
+            Finding(
+                severity=Severity.WARN,
+                title=Message(N_("data.root is on a shared filesystem (%s)"), kind),
+                detail=N_(
+                    "Locks there keep apart only the processes on this machine or VM. A cne on the other side of the mount (the host of a Docker container, another computer) may not see them."
+                ),
+                fix=N_(
+                    "Run every cne that writes this lake on the same machine, or in the same Docker VM"
+                ),
+            )
+        )
+    others = overlapping_kernels(lock_dir)
+    if others:
+        findings.append(
+            Finding(
+                severity=Severity.WARN,
+                title=N_(
+                    "This lake has been written from more than one machine or VM in the same period"
+                ),
+                detail=Message(
+                    N_(
+                        "Seen from: %s. File locks keep processes apart only within one kernel unless the filesystem passes them on (NFSv4 between Linux hosts does; Docker Desktop and OrbStack host mounts and SMB do not)."
+                    ),
+                    "; ".join(f"{use.host} ({use.platform})" for use in others),
+                ),
+                fix=N_(
+                    "Run every cne that writes this lake on one side, e.g. only in the container"
+                ),
+            )
+        )
+
+
+def _cpu_flags() -> set[str]:
+    """Instruction flags this CPU reports, lower case."""
+    machine = platform.machine().lower()
+    if machine not in {"x86_64", "amd64", "i386", "i686", "x86"}:
+        return set()
+    flags: set[str] = set()
+    if sys.platform == "linux":
+        try:
+            text = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return flags
+        for line in text.splitlines():
+            if line.lower().startswith("flags") or line.lower().startswith("features"):
+                flags.update(part.lower() for part in line.split(":", 1)[-1].split())
+        return flags
+    if sys.platform == "darwin":
+        import subprocess
+
+        for key in ("machdep.cpu.features", "machdep.cpu.leaf7_features"):
+            try:
+                out = subprocess.run(
+                    ["sysctl", "-n", key], capture_output=True, text=True, timeout=5
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if out.returncode == 0:
+                flags.update(part.lower() for part in out.stdout.split())
+        return flags
+    if sys.platform == "win32":
+        # The Polars wheel for Windows x86_64 requires AVX; without a portable
+        # flag reader, treat a missing check as unknown rather than a failure.
+        return {"avx"}
+    return flags
+
+
+def _check_cpu(findings: list[Finding]) -> None:
+    """Polars on x86_64 needs AVX; say so before a lake is built."""
+    machine = platform.machine().lower()
+    if machine not in {"x86_64", "amd64", "i386", "i686", "x86"}:
+        return
+    flags = _cpu_flags()
+    if flags and "avx" not in flags:
+        findings.append(
+            Finding(
+                severity=Severity.ERROR,
+                title=N_("This CPU has no AVX; Polars cannot run here"),
+                detail=N_(
+                    "The installed Polars build for x86_64 requires AVX. "
+                    "A lake cannot be built or read on this machine."
+                ),
+                fix=N_("Use a machine whose CPU supports AVX, or an ARM build of the packages."),
+            )
+        )
+
+
+def _check_scheduler(findings: list[Finding]) -> None:
+    """Whether this user can install the packaged timer."""
+    import shutil
+
+    if sys.platform == "darwin":
+        commands = ("launchctl",)
+        backend = "launchd"
+    elif sys.platform == "win32":
+        commands = ("schtasks", "powershell")
+        backend = "Windows Task Scheduler"
+    elif sys.platform.startswith("linux"):
+        commands = ("crontab",)
+        backend = "cron"
+    else:
+        findings.append(
+            Finding(
+                severity=Severity.WARN,
+                title=N_("This platform has no packaged system scheduler"),
+                detail=Message(N_("Platform: %s"), sys.platform),
+                fix=N_("Run `cne sync` from another scheduler, or update by hand."),
+            )
+        )
+        return
+    missing = [name for name in commands if shutil.which(name) is None]
+    if missing:
+        findings.append(
+            Finding(
+                severity=Severity.WARN,
+                title=Message(N_("This user cannot use the system scheduler (%s)"), backend),
+                detail=Message(N_("Missing: %s"), ", ".join(missing)),
+                fix=N_("Install the missing scheduler command, or run updates by hand."),
+            )
+        )
+
+
+def _check_duckdb_extensions(findings: list[Finding]) -> None:
+    """Report offline whether DuckDB already has the lake catalog extensions installed."""
+    import os
+
+    try:
+        import duckdb
+    except ImportError:
+        return
+    from equitylake_core.extensions import (
+        CATALOG_EXTENSIONS,
+        LOCAL_DIR_ENV,
+        MIRROR_ENV,
+        local_extension_file,
+    )
+
+    local_raw = os.environ.get(LOCAL_DIR_ENV)
+    local_dir = Path(local_raw).expanduser() if local_raw else None
+    missing: list[str] = []
+    with duckdb.connect(":memory:") as con:
+        for name in CATALOG_EXTENSIONS:
+            try:
+                con.execute(f"LOAD {name}")
+                continue
+            except Exception:
+                pass
+            if local_extension_file(name, local_dir) is not None:
+                continue
+            missing.append(name)
+    if missing:
+        findings.append(
+            Finding(
+                severity=Severity.WARN,
+                title=Message(
+                    N_("DuckDB catalog extensions not installed locally yet: %s"),
+                    ", ".join(missing),
+                ),
+                detail=N_(
+                    "The lake catalog downloads these DuckDB extensions on first publish. "
+                    "If the official DuckDB extension repository is unreachable from your network, "
+                    "first publish or upgrade will fail."
+                ),
+                fix=f"Set {LOCAL_DIR_ENV} (local .duckdb_extension directory) or {MIRROR_ENV}",
+            )
+        )
+
+
 def build_report(config=None, config_path: Path | None = None) -> Report:
     """Collect environment, package probes, and (when available) config checks."""
     statuses = probe_packages()
     findings: list[Finding] = []
 
     _check_packages(statuses, findings)
+    _check_cpu(findings)
+    _check_scheduler(findings)
+    _check_duckdb_extensions(findings)
 
     if config is None:
         findings.append(
@@ -283,14 +502,18 @@ def build_report(config=None, config_path: Path | None = None) -> Report:
                 severity=Severity.WARN,
                 title=N_("No config loaded — only the environment was checked"),
                 detail=N_("Without a config, data.root cannot be checked."),
-                fix="cne config create",
+                fix=N_("cne init --profile demo  (one-minute trial), or cne init  (the full lake)"),
             )
         )
     else:
         _check_data_root(Path(config.data_root), findings)
+        _check_locks(Path(getattr(config, "meta_root", Path(config.data_root) / "meta")), findings)
         _check_credentials(config, findings)
         _check_migrations(config, findings)
         _check_tushare(config, findings)
+        from cnequity.diagnostics.memory_check import check_memory
+
+        check_memory(config, findings)
 
     env = _environment()
     if config_path is not None:

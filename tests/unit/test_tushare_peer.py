@@ -7,10 +7,10 @@ import httpx
 import polars as pl
 import pytest
 
-from cnequity.adapters.tushare.client import TushareClient, cached_permissions
 from cnequity.config import Config
 from cnequity.quality import tushare_peer
 from cnequity.quality.tushare_peer import run_tushare_peer_checks
+from cnequity.sources.tushare import TushareClient, cached_permissions
 
 PRIOR, DAY = date(2026, 10, 30), date(2026, 11, 2)
 STAMP = datetime(2026, 11, 2, tzinfo=timezone.utc)
@@ -217,6 +217,27 @@ def test_a_failing_check_does_not_stop_the_others(tmp_path, monkeypatch):
     )
     assert saved["checks"]["broken"].startswith("error:")
     assert [f["check"] for f in findings] == ["tushare_peer_factor_step"]
+
+
+def test_an_unreachable_source_skips_every_check_and_caches_nothing(tmp_path, monkeypatch):
+    _only(monkeypatch, "adj_factors", "fund_flow")
+    cfg = _cfg(tmp_path)
+    cfg.retry_backoff_seconds = 0
+
+    def unresolved(request):
+        raise httpx.ConnectError("nodename nor servname provided, or not known")
+
+    client = TushareClient(cfg, client=httpx.Client(transport=httpx.MockTransport(unresolved)))
+    assert run_tushare_peer_checks(cfg, DAY, client=client) == []
+    saved = json.loads(
+        (cfg.meta_root / "quality/source_diffs/tushare-peer-2026-11-02.json").read_text()
+    )
+    assert set(saved["checks"]) == {"adj_factors", "fund_flow"}
+    assert all(
+        status.startswith("unreachable: ConnectError") for status in saved["checks"].values()
+    )
+    # Not a permission answer: the next audit probes again.
+    assert cached_permissions(cfg) == {}
 
 
 @pytest.mark.parametrize("enabled", [False, True])

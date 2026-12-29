@@ -9,6 +9,7 @@ import polars as pl
 from cnequity.config import Config
 from cnequity.domain.canonical import dedupe_by_primary_key
 from cnequity.domain.frames import with_columns_unless_blank
+from cnequity.query.parquet_scan import scan_dataset
 from cnequity.steps.bars import bar_scope
 from cnequity.steps.bars._base import _yearly_slices, logger
 
@@ -30,20 +31,20 @@ def repair_bse_tip_amounts_from_curated(
     non-null BSE amount are staged; no price, volume, or historical row is
     invented.
     """
-    from cnequity.query.parquet_scan import collect_parquet_root
     from cnequity.steps.http_common import write_fetched
 
     target = bar_scope._resolve_daily_bar_scope(config, symbols)
-    current = collect_parquet_root(
-        config.curated_root / "daily_bars",
+    current = scan_dataset(
+        config,
+        "daily_bars",
         partition_col="trade_date",
         start=trade_date,
         end=trade_date,
         symbols=target,
-    )
+    ).collect()
     current = dedupe_by_primary_key(current, "daily_bars")
     if current.is_empty():
-        raise RuntimeError(f"daily_bars {trade_date}: no curated rows found for the repair scope")
+        raise RuntimeError(f"daily_bars {trade_date}: no published rows found for the repair scope")
 
     observed = set(current.get_column("symbol").to_list())
     missing = sorted(set(target) - observed)
@@ -78,7 +79,7 @@ def repair_bse_tip_amounts_from_curated(
                 "severity": "warning",
                 "check": "daily_bars_bse_tip_repair_missing_rows",
                 "message": (
-                    f"{len(missing)} requested BJ symbol(s) have no curated row on "
+                    f"{len(missing)} requested BJ symbol(s) have no published row on "
                     f"{trade_date}: {preview}{suffix}"
                 ),
                 "source": "bse",
@@ -124,7 +125,7 @@ def _supplement_bj_amounts_from_tdx(
     Only `amount` is written. Keeping the stored volume costs nothing and saves
     the 7,270 rows where Sina is the finer of the two.
     """
-    from cnequity.adapters.tdx_protocol.client import fetch_daily_bars
+    from cnequity.datasets.daily_bars.tdx import fetch_daily_bars
 
     symbols = sorted(set(merged.get_column("symbol").to_list()))
     if not symbols:
@@ -285,19 +286,14 @@ def _repair_null_amounts_from_tdx(
     subject: str,
 ) -> dict:
     """Walk *start*..*end* a year at a time and stage rows *select* keeps."""
-    from cnequity.query.parquet_scan import collect_parquet_root
     from cnequity.steps.http_common import write_fetched
 
     rows_read = rows_written = 0
     findings: list[dict] = []
     for index, (lo, hi) in enumerate(_yearly_slices(start, end)):
-        current = collect_parquet_root(
-            config.curated_root / "daily_bars",
-            partition_col="trade_date",
-            start=lo,
-            end=hi,
-            symbols=symbols,
-        )
+        current = scan_dataset(
+            config, "daily_bars", partition_col="trade_date", start=lo, end=hi, symbols=symbols
+        ).collect()
         if current.is_empty():
             continue
         candidate = select(dedupe_by_primary_key(current, "daily_bars"))
@@ -375,9 +371,10 @@ def _supplement_bse_tip_amounts(
     """Fill only BJ tip turnover that passes an official OHLCV cross-check.
 
     Sina is the historical fallback for Beijing bars but does not expose
-    turnover. BSE's quotation endpoint is a current snapshot, so it is not a
-    history source: a row is eligible only when its session is the requested
-    date and every OHLCV field agrees exactly with the Sina row already staged.
+    turnover or the previous close. BSE's quotation endpoint is a current
+    snapshot, so it is not a history source: a row is eligible only when its
+    session is the requested date and every OHLCV field agrees exactly with the
+    Sina row already staged.
     A mismatch keeps the Sina row unchanged and becomes an audit finding.
     """
     from cnequity.domain.market_profile import served
@@ -386,7 +383,7 @@ def _supplement_bse_tip_amounts(
     if not bse_symbols or not config.sources.get("bse", False):
         return merged, []
 
-    from cnequity.adapters.bse.daily_quotes import fetch_daily_quotes
+    from cnequity.datasets.daily_bars.bse import fetch_daily_quotes
 
     try:
         bse = fetch_daily_quotes(trade_date, symbols=bse_symbols, config=config)
@@ -419,6 +416,12 @@ def _supplement_bse_tip_amounts(
 
     if "source" not in merged.columns:
         merged = with_columns_unless_blank(merged, pl.lit("sina").alias("source"))
+    if "pre_close" not in merged.columns:
+        merged = with_columns_unless_blank(
+            merged, pl.lit(None, dtype=pl.Float64).alias("pre_close")
+        )
+    if "pre_close" not in bse.columns:
+        bse = bse.with_columns(pl.lit(None, dtype=pl.Float64).alias("pre_close"))
     bse = bse.select(
         "symbol",
         "trade_date",
@@ -428,19 +431,12 @@ def _supplement_bse_tip_amounts(
         pl.col("close").alias("_bse_close"),
         pl.col("volume").alias("_bse_volume"),
         pl.col("amount").alias("_bse_amount"),
+        pl.col("pre_close").alias("_bse_pre_close"),
     )
     joined = merged.join(bse, on=["symbol", "trade_date"], how="left")
     bse_present = pl.col("_bse_amount").is_not_null()
-    exact_match = pl.all_horizontal(
-        pl.col(left) == pl.col(right)
-        for left, right in (
-            ("open", "_bse_open"),
-            ("high", "_bse_high"),
-            ("low", "_bse_low"),
-            ("close", "_bse_close"),
-            ("volume", "_bse_volume"),
-        )
-    )
+    fields = ("open", "high", "low", "close", "volume")
+    exact_match = pl.all_horizontal(pl.col(k) == pl.col(f"_bse_{k}") for k in fields)
     amount_missing = pl.col("amount").is_null()
     supplement = bse_present & exact_match & amount_missing
     mismatch = bse_present & ~exact_match
@@ -448,6 +444,10 @@ def _supplement_bse_tip_amounts(
     mismatched = joined.filter(mismatch)
     updated = joined.with_columns(
         pl.when(supplement).then(pl.col("_bse_amount")).otherwise(pl.col("amount")).alias("amount"),
+        pl.when(supplement)
+        .then(pl.coalesce("pre_close", "_bse_pre_close"))
+        .otherwise(pl.col("pre_close"))
+        .alias("pre_close"),
         pl.when(supplement).then(pl.lit("bse")).otherwise(pl.col("source")).alias("source"),
     ).drop(
         "_bse_open",
@@ -456,6 +456,7 @@ def _supplement_bse_tip_amounts(
         "_bse_close",
         "_bse_volume",
         "_bse_amount",
+        "_bse_pre_close",
     )
     findings: list[dict] = []
     if supplemented.height:
@@ -474,17 +475,39 @@ def _supplement_bse_tip_amounts(
             }
         )
     if mismatched.height:
+        # A price discrepancy and a difference in the scope of reported
+        # volume need different evidence. Keep the two readings for review.
+        samples = []
+        for row in mismatched.sort("symbol").head(8).iter_rows(named=True):
+            volume = row["volume"]
+            official = row["_bse_volume"]
+            samples.append(
+                {
+                    "symbol": row["symbol"],
+                    "trade_date": row["trade_date"].isoformat(),
+                    "source": row["source"],
+                    "differing_fields": [k for k in fields if row[k] != row[f"_bse_{k}"]],
+                    "volume": volume,
+                    "bse_volume": official,
+                    "bse_volume_delta": (
+                        official - volume if official is not None and volume is not None else None
+                    ),
+                }
+            )
         findings.append(
             {
                 "dataset": "daily_bars",
                 "severity": "warning",
                 "check": "daily_bars_bse_quote_mismatch",
                 "message": (
-                    f"BSE tip quote disagreed with Sina OHLCV for {mismatched.height} row(s) "
-                    f"on {trade_date}; Sina rows were retained"
+                    f"BSE tip quote disagreed with OHLCV for {mismatched.height} row(s) "
+                    f"on {trade_date}. Original rows retained for "
+                    + ", ".join(item["symbol"] for item in samples)
+                    + (" and others" if mismatched.height > len(samples) else "")
                 ),
                 "source": "bse",
                 "rows_mismatched": mismatched.height,
+                "sample_keys": samples,
             }
         )
     return updated, findings

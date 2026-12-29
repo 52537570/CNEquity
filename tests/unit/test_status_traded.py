@@ -6,6 +6,7 @@ from pathlib import Path
 import duckdb
 import polars as pl
 import pytest
+from tests.catalog_seed import commit_tree
 
 from cnequity.config import Config
 from cnequity.domain.canonical import dedupe_by_primary_key
@@ -28,7 +29,8 @@ FETCHED = datetime(2026, 7, 3, 8, tzinfo=timezone.utc)
 
 
 def _commit(cfg, dataset):
-    return RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root).commit(
+    return commit_tree(
+        RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root),
         dataset,
         run_id="seed",
         changed_files=sorted((cfg.curated_root / dataset).rglob("*.parquet")),
@@ -114,7 +116,12 @@ def lake(tmp_path):
 
 
 def _tree(root: Path):
-    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    # A reader of the lake catalog leaves SQLite's shared-memory files behind.
+    return {
+        str(p.relative_to(root)): p.read_bytes()
+        for p in root.rglob("*")
+        if p.is_file() and not p.name.endswith(("-shm", "-wal"))
+    }
 
 
 def test_preview_is_read_only_and_names_only_missing_listed_prints(lake):
@@ -137,26 +144,8 @@ def test_preview_of_an_empty_lake_creates_nothing(tmp_path):
     assert not cfg.data_root.exists()
 
 
-def test_cli_previews_and_rejects_a_reversed_window(lake, monkeypatch):
-    import json
-
-    from click.testing import CliRunner
-
-    from cnequity.cli.main import cli
-
-    monkeypatch.setattr("cnequity.cli.repair_cmds._cfg", lambda _: lake)
-    result = CliRunner().invoke(
-        cli, ["repair", "status-traded", "--start", str(D1), "--end", str(D2)]
-    )
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.output)["rows"] == 4
-    result = CliRunner().invoke(
-        cli, ["repair", "status-traded", "--start", str(D2), "--end", str(D1)]
-    )
-    assert result.exit_code != 0
-
-
-def test_apply_publishes_missing_month_keys_preserves_conflicts_and_old_revision(lake):
+def test_apply_publishes_missing_month_keys_preserves_conflicts_and_old_revision(lake, settle):
+    settle(lake)
     store = RevisionStore(lake.meta_root, lake.curated_root, lake.derived_root)
     before = store.current_pointer("trading_status")["revision"]
     report = repair_status_traded(lake, start=D1, end=D2, apply=True)
@@ -172,8 +161,7 @@ def test_apply_publishes_missing_month_keys_preserves_conflicts_and_old_revision
         rows.filter((pl.col("symbol") == "000001.SZ") & (pl.col("trade_date") == D1))["status"][0]
         == "suspended"
     )
-    old = store.current_root("trading_status", revision=before)
-    assert sum(pl.read_parquet(p).height for p in old.rglob("*.parquet")) == 2
+    assert load("trading_status", config=lake, revision=before).height == 2
     assert repair_status_traded(lake, start=D1, end=D2, apply=True)["rows"] == 0
 
 
@@ -207,14 +195,15 @@ def test_apply_works_without_any_prior_status_partition(lake):
     assert load("trading_status", config=cfg).height == 6
 
 
-def test_a_blocked_publication_never_moves_the_committed_pointer(lake, monkeypatch):
+def test_a_blocked_publication_never_moves_the_committed_pointer(lake, monkeypatch, settle):
+    settle(lake)
     store = RevisionStore(lake.meta_root, lake.curated_root, lake.derived_root)
     pointer = store.current_pointer("trading_status")
 
     def block(*args, **kwargs):
         raise RuntimeError("repair publication blocked")
 
-    monkeypatch.setattr("cnequity.storage.repairs.status_traded.check_repair_publication", block)
+    monkeypatch.setattr("cnequity.quality.publication.check_repair_publication", block)
     with pytest.raises(RuntimeError, match="blocked"):
         repair_status_traded(lake, start=D1, end=D2, apply=True)
     assert store.current_pointer("trading_status") == pointer
@@ -359,3 +348,111 @@ def test_the_daily_derive_fills_printed_keys_and_never_fails_on_it(tmp_path, mon
 
     monkeypatch.setattr(status_traded, "repair_status_traded", broken)
     assert finalize._fill_traded_status(cfg, date(2026, 10, 30))["severity"] == "warning"
+
+
+def test_stock_prints_gain_only_dated_designations_and_keep_derived_rank(lake):
+    repair_status_traded(lake, start=D1, end=D2, apply=True)
+    names = pl.DataFrame(
+        {
+            "symbol": ["000002.SZ", "000001.SZ", "920001.BJ", "510001.SH"],
+            "name": ["ST甲", "乙", "ST丙", "ST丁"],
+            "start_date": [D1] * 4,
+            "end_date": [D1, None, D1, None],
+            "announce_date": [D1, D1, D1, D1],
+            "change_reason": ["name"] * 4,
+            "risk_warning": [True, False, True, True],
+            "source": ["tushare"] * 4,
+            "data_version": ["v1"] * 4,
+            "fetched_at": [FETCHED] * 4,
+        }
+    )
+    root = lake.curated_root / "name_history"
+    root.mkdir(parents=True)
+    names.write_parquet(root / "part.parquet")
+    _commit(lake, "name_history")
+    plan = repair_status_traded(lake, start=D1, end=D2)
+    assert (plan["stock_rows_from_names"], plan["st_rows_from_names"]) == (2, 1)
+    report = repair_status_traded(lake, start=D1, end=D2, apply=True)
+    assert report["applied"] and report["rows"] == 0
+    data = load("trading_status", config=lake)
+    labels = {(r["symbol"], r["trade_date"]): r["risk_warning"] for r in data.to_dicts()}
+    assert labels["000002.SZ", D1] is True
+    assert labels["000001.SZ", D2] is False
+    assert labels["000001.SZ", D1] is None
+    assert labels["920001.BJ", D2] is None
+    assert labels["510001.SH", D1] is False
+    assert data.filter(pl.col("risk_warning"))["source"].to_list() == [DERIVED_TRADED_SOURCE]
+    assert repair_status_traded(lake, start=D1, end=D2)["stock_rows_from_names"] == 0
+
+
+def test_name_intervals_respect_observation_announcement_conflict_and_code_change():
+    from cnequity.storage.repairs.status_traded import _dated_labels
+
+    before, after = date(2018, 12, 25), date(2018, 12, 26)
+    names = pl.DataFrame(
+        {
+            "symbol": ["001872.SZ", "a", "b", "c", "c", "d"],
+            "start_date": [before] * 6,
+            "end_date": [None] * 6,
+            "announce_date": [before, D2, before, before, before, before],
+            "risk_warning": [False, True, True, False, True, None],
+            "fetched_at": [
+                FETCHED,
+                FETCHED,
+                datetime(2026, 6, 30, tzinfo=timezone.utc),
+                FETCHED,
+                FETCHED,
+                FETCHED,
+            ],
+        },
+        schema_overrides={"end_date": pl.Date},
+    )
+    stocks = pl.DataFrame(
+        {
+            "symbol": ["000022.SZ", "000022.SZ", "a", "b", "c", "d"],
+            "trade_date": [before, after, D1, D1, D1, D1],
+        }
+    )
+    assert _dated_labels(stocks, names).rows() == [("000022.SZ", before, False)]
+
+
+def test_unknown_st_on_an_otherwise_complete_market_still_warns(monkeypatch, lake):
+    from cnequity.quality import trading_status_coverage as coverage
+
+    report = dict(
+        traded_rows=1,
+        missing_rows=0,
+        excluded_rows=0,
+        contradictory_rows=0,
+        risk_warning_unknown_rows=1,
+    )
+    monkeypatch.setattr(coverage, "trading_state_coverage_report", lambda *a, **kw: report)
+    assert coverage.trading_state_coverage_findings(lake, D2)[0]["severity"] == "warning"
+    report["risk_warning_unknown_rows"] = 0
+    assert coverage.trading_state_coverage_findings(lake, D2)[0]["severity"] == "info"
+
+
+def test_beijing_legacy_labels_require_exact_pairs_and_prefer_own_history():
+    from cnequity.storage.repairs.status_traded import _dated_labels
+
+    before, day = date(2023, 12, 28), date(2023, 12, 29)
+    names = pl.DataFrame(
+        {
+            "symbol": ["920926.BJ", "920726.BJ", "920017.BJ", "430017.BJ"],
+            "start_date": [day, before, before, before],
+            "end_date": [day] * 4,
+            "announce_date": [before] * 4,
+            "risk_warning": [True, False, True, False],
+            "fetched_at": [FETCHED] * 4,
+        }
+    )
+    stocks = pl.DataFrame(
+        {
+            "symbol": ["870726.BJ", "870726.BJ", "430017.BJ", "439926.BJ"],
+            "trade_date": [before, day, day, day],
+        }
+    )
+    assert sorted(_dated_labels(stocks, names).rows()) == [
+        ("430017.BJ", day, False),
+        ("870726.BJ", day, True),
+    ]

@@ -13,15 +13,17 @@ from datetime import date, datetime, timezone
 
 import polars as pl
 import pytest
+from tests.catalog_seed import publish_rows
+from tests.coverage_fakes import covered
 
 from cnequity.config import Config
 from cnequity.derive.regulatory_events import (
     derive_regulatory_events,
     regulatory_events_from_announcements,
 )
+from cnequity.quality.planned_coverage import ANSWER_CHECK
 from cnequity.run_scope import set_backfill
 from cnequity.steps.macro_risk import step_regulatory_events
-from cnequity.storage.state import StateStore
 
 DAY = date(2024, 6, 28)
 
@@ -87,7 +89,6 @@ def _seed_announcements(cfg: Config, rows: list[tuple[str, str]], day: date = DA
         pl.lit(datetime(2024, 6, 28, tzinfo=timezone.utc)).alias("fetched_at"),
     )
     frame.write_parquet(part / "part-merged.parquet")
-    StateStore(cfg.meta_root).set_date("announcement_index", day)
 
 
 def test_the_derive_reads_the_committed_announcements(tmp_path):
@@ -137,10 +138,10 @@ def test_a_window_the_announcements_do_not_cover_yet_is_reported(tmp_path):
     assert finding["covered_through"] == "2024-06-20"
 
 
-def test_deriving_from_nothing_is_refused(tmp_path):
+def test_deriving_from_nothing_is_refused(tmp_path, monkeypatch):
     """An empty window is only an answer when there was something to search."""
     cfg = Config(data_root=tmp_path / "data", raw_archive_enabled=False)
-    StateStore(cfg.meta_root).set_date("announcement_index", DAY)
+    covered(monkeypatch, "announcement_index", DAY)
 
     with pytest.raises(RuntimeError, match="no rows in 2024"):
         step_regulatory_events(cfg, DAY, "run-empty", {})
@@ -209,11 +210,11 @@ def test_an_incremental_lookback_reaching_past_the_first_indexed_day_is_not_a_fi
     assert "context_updates" not in result
 
 
-def test_a_hole_inside_the_indexed_range_is_still_refused(tmp_path):
+def test_a_hole_inside_the_indexed_range_is_still_refused(tmp_path, monkeypatch):
     """Clamping the ends must not explain away a gap in the middle."""
     cfg = Config(data_root=tmp_path / "data", raw_archive_enabled=False)
     _seed_announcements(cfg, [("A1", "关于收到监管函的公告")], day=date(2016, 1, 4))
-    StateStore(cfg.meta_root).set_date("announcement_index", date(2024, 6, 28))
+    covered(monkeypatch, "announcement_index", date(2024, 6, 28))
     _backfill_slice(cfg, date(2020, 1, 1), date(2020, 1, 31))
 
     with pytest.raises(RuntimeError, match="no rows in 2020-01-01"):
@@ -272,3 +273,33 @@ def test_an_index_behind_the_last_session_is_still_reported(tmp_path):
 
     assert result["status"] == "degraded"
     assert result["context_updates"]["audit_findings"][0]["check"] == "pending_source_coverage"
+
+
+def test_a_searched_day_without_an_event_is_answered(tmp_path):
+    """Unsaid, a quiet day stayed owed however often its window was derived again."""
+    cfg = Config(data_root=tmp_path / "data", raw_archive_enabled=False)
+    quiet, unindexed = date(2024, 6, 26), date(2024, 6, 27)
+    publish_rows(
+        cfg,
+        "announcement_index",
+        pl.concat(
+            [
+                _announcements([("A1", "半年度报告")], day=quiet),
+                _announcements([("A2", "关于收到监管函的公告")]),
+            ]
+        ).with_columns(source=pl.lit("cninfo")),
+    )
+    _backfill_slice(cfg, quiet, DAY)
+
+    result = step_regulatory_events(cfg, DAY, "run-quiet-day", {})
+
+    answers = [
+        item
+        for item in result["context_updates"]["audit_findings"]
+        if item["check"] == ANSWER_CHECK
+    ]
+    assert [(item["periods"], item["outcome"]) for item in answers] == [
+        ([quiet.isoformat()], "empty")
+    ]
+    assert unindexed.isoformat() not in answers[0]["periods"]
+    assert result.get("status") != "degraded"

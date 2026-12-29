@@ -56,24 +56,72 @@ def test_empty_is_its_own_status(config):
     assert result.detail == "total=0"
 
 
+def _curl_reply(code: int):
+    """What a curl_cffi session returns for an HTTP *code*."""
+    from curl_cffi.requests import Response
+
+    reply = Response()
+    reply.status_code = code
+    reply.ok = 200 <= code < 400
+    return reply
+
+
+@pytest.mark.parametrize("client", ["httpx", "curl_cffi"])
 @pytest.mark.parametrize(
     ("code", "expected"),
     [
         (403, sh.ProbeStatus.BLOCKED),
+        (412, sh.ProbeStatus.BLOCKED),
         (429, sh.ProbeStatus.BLOCKED),
         (451, sh.ProbeStatus.BLOCKED),
         (502, sh.ProbeStatus.DOWN),
         (404, sh.ProbeStatus.DOWN),
     ],
 )
-def test_http_status_codes_split_blocked_from_down(config, code, expected):
+def test_http_status_codes_split_blocked_from_down(config, code, expected, client):
     def _raise(cfg):
+        if client == "curl_cffi":
+            _curl_reply(code).raise_for_status()
         request = httpx.Request("GET", "https://example.test")
-        raise httpx.HTTPStatusError(
-            "boom", request=request, response=httpx.Response(code, request=request)
-        )
+        httpx.Response(code, request=request).raise_for_status()
 
-    assert sh.run_probe(_probe(run=_raise), config).status == expected.value
+    result = sh.run_probe(_probe(run=_raise), config)
+    assert result.status == expected.value
+    assert result.detail == f"HTTP {code}"
+
+
+def test_curl_connection_failure_is_down_not_http_zero(config):
+    """curl_cffi attaches a response with status 0 to a connection that never answered."""
+    from curl_cffi.requests.exceptions import ConnectionError as CurlConnectionError
+
+    def _raise(cfg):
+        raise CurlConnectionError("Failed to connect", 7, _curl_reply(0))
+
+    result = sh.run_probe(_probe(run=_raise), config)
+    assert result.status == sh.ProbeStatus.DOWN.value
+    assert result.detail.startswith("ConnectionError")
+
+
+@pytest.mark.parametrize("key", ["bse", "exchange_sse", "exchange_szse"])
+def test_exchange_probe_reports_a_refusal_as_blocked(config, monkeypatch, key):
+    """These three read as Chrome through curl_cffi, whose errors are not httpx's (#83)."""
+    from cnequity.datasets.trading_status import exchange_names
+    from cnequity.sources import bse
+
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get(self, url, **kwargs):
+            return _curl_reply(403)
+
+    monkeypatch.setattr(bse, "session", Session)
+    monkeypatch.setattr(exchange_names, "_client", Session)
+    result = sh.run_probe(sh.PROBES_BY_KEY[key], config)
+    assert (result.status, result.detail) == (sh.ProbeStatus.BLOCKED.value, "HTTP 403")
 
 
 def test_unexpected_exception_is_reported_not_raised(config):
@@ -163,7 +211,7 @@ def test_manual_only_source_is_not_probed_by_default(config, monkeypatch):
 
 
 def test_futures_probe_reads_only_futures_and_at_most_two_sessions(config):
-    from cnequity.adapters.futures_exchange.common import FuturesDayUnavailable
+    from cnequity.sources.futures_exchange import FuturesDayUnavailable
 
     calls = []
 
@@ -181,19 +229,29 @@ def test_futures_probe_reads_only_futures_and_at_most_two_sessions(config):
 def test_bse_probe_only_requests_landing_and_first_page(config, monkeypatch):
     import httpx
 
+    from cnequity.sources import bse
+
     calls = []
-    original_client = httpx.Client
 
-    def respond(request):
-        calls.append((request.method, request.url.path))
-        if request.method == "GET":
-            return httpx.Response(200, text="landing")
-        return httpx.Response(200, json=[{"content": [{"hqzqdm": "920571"}], "totalElements": 580}])
+    class Session:
+        """The adapter's Chrome-impersonating session, answered offline."""
 
-    def client_with_mock(*args, **kwargs):
-        return original_client(*args, transport=httpx.MockTransport(respond), **kwargs)
+        def __enter__(self):
+            return self
 
-    monkeypatch.setattr(httpx, "Client", client_with_mock)
+        def __exit__(self, *exc):
+            return False
+
+        def get(self, url):
+            calls.append(("GET", url))
+            return httpx.Response(302, request=httpx.Request("GET", url))
+
+        def post(self, url, data):
+            calls.append(("POST", url))
+            body = [{"content": [{"hqzqdm": "920571"}], "totalElements": 580}]
+            return httpx.Response(200, json=body, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(bse, "session", Session)
     detail = sh._probe_bse(config)
     assert "remaining pages not checked" in detail
     assert len(calls) == 2
@@ -290,7 +348,7 @@ def test_page_keeps_vantages_side_by_side():
     page = render_page(
         [
             _report("cn", {}),
-            _report("overseas", {"eastmoney_push2his": sh.ProbeStatus.BLOCKED.value}),
+            _report("overseas", {"eastmoney_datacenter": sh.ProbeStatus.BLOCKED.value}),
         ]
     )
     assert "大陆出口" in page and "海外出口" in page
@@ -489,10 +547,82 @@ def test_a_sole_probe_names_the_core_datasets_its_source_serves():
     for probe in PROBES:
         probes[probe.config_key].append(probe)
     unlisted = sorted(
-        (spec.primary_source, name)
+        (spec.sources.primary_source, name)
         for name, spec in DATASETS.items()
         if spec.support == "core"
-        and len(probes.get(spec.primary_source, ())) == 1
-        and name not in probes[spec.primary_source][0].powers
+        and len(probes.get(spec.sources.primary_source, ())) == 1
+        and name not in probes[spec.sources.primary_source][0].powers
     )
     assert not unlisted
+
+
+def test_tdx_probe_reports_hosts_without_data_as_empty_not_down(config, monkeypatch):
+    """A session the hosts accept but serve nothing is `empty`, not `unreachable` (#72)."""
+    from cnequity.sources.tdx_protocol import client as tdx
+
+    monkeypatch.setattr(tdx, "discover_server", lambda config, settle_after: None)
+
+    def fetch(*args, **kwargs):
+        cause = tdx.TdxNoDataError("11 of 16 TDX host(s) connected but returned no bars")
+        raise tdx.TdxSourceError("daily_bars: TDX fetch failed") from cause
+
+    monkeypatch.setattr("cnequity.datasets.daily_bars.tdx.fetch_daily_bars", fetch)
+    with pytest.raises(sh.ProbeEmpty) as raised:
+        sh._probe_tdx(config)
+    assert sh._classify(raised.value)[0] is sh.ProbeStatus.EMPTY
+
+
+def test_tdx_probe_settles_empty_in_discovery_before_any_fetch(config, monkeypatch):
+    """Discovery names an empty scan inside the init preflight's budget (#76)."""
+    from cnequity.sources.tdx_protocol import client as tdx
+
+    settles: list[float] = []
+
+    def discover(config, settle_after):
+        settles.append(settle_after)
+        raise tdx.TdxNoDataError("3 of 16 TDX host(s) connected but returned no bars")
+
+    def fetch(*args, **kwargs):
+        raise AssertionError("a fetch would retry the empty scan")
+
+    monkeypatch.setattr(tdx, "discover_server", discover)
+    monkeypatch.setattr("cnequity.datasets.daily_bars.tdx.fetch_daily_bars", fetch)
+    with pytest.raises(sh.ProbeEmpty):
+        sh._probe_tdx(config)
+    assert settles == [sh.TDX_SETTLE_SECONDS]
+
+
+@pytest.mark.parametrize("where", ["discovery", "connect"])
+def test_tdx_probe_reports_a_refusal_in_the_hosts_words(config, monkeypatch, where):
+    from cnequity.sources.tdx_protocol import client as tdx
+    from cnequity.sources.tdx_protocol._wire.exceptions import TdxSessionRefused
+
+    words = "客户端与行情主站不匹配,不能使用!"
+
+    def discover(config, settle_after):
+        if where == "discovery":
+            raise tdx.TdxNoDataError("1 of 16 TDX host(s) ...", refusal=words)
+
+    def fetch(*args, **kwargs):
+        # A cached host refusing on connect, as `fetch_daily_bars` wraps it.
+        raise tdx.TdxSourceError("daily_bars: TDX fetch failed") from TdxSessionRefused(words)
+
+    monkeypatch.setattr(tdx, "discover_server", discover)
+    monkeypatch.setattr("cnequity.datasets.daily_bars.tdx.fetch_daily_bars", fetch)
+    with pytest.raises(sh.ProbeEmpty) as raised:
+        sh._probe_tdx(config)
+    assert words in str(raised.value)
+
+
+def test_tdx_probe_keeps_a_network_failure_down(config, monkeypatch):
+    from cnequity.sources.tdx_protocol import client as tdx
+
+    monkeypatch.setattr(tdx, "discover_server", lambda config, settle_after: None)
+
+    def fetch(*args, **kwargs):
+        raise tdx.TdxSourceError("daily_bars: TDX fetch failed: no TDX server responded")
+
+    monkeypatch.setattr("cnequity.datasets.daily_bars.tdx.fetch_daily_bars", fetch)
+    with pytest.raises(tdx.TdxSourceError) as raised:
+        sh._probe_tdx(config)
+    assert sh._classify(raised.value)[0] is sh.ProbeStatus.DOWN

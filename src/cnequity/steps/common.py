@@ -6,16 +6,22 @@ import logging
 import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import polars as pl
 
-from cnequity.adapters.tdx_protocol.client import fetch_instruments
 from cnequity.config import Config
-from cnequity.domain.datasets import DATASETS, calendar_scope_datasets, fetch_semantics
+from cnequity.datasets.instruments.tdx import fetch_instruments
+from cnequity.domain.datasets import (
+    BACKFILL_START,
+    DATASETS,
+    Reconcile,
+    calendar_scope_datasets,
+    fetch_semantics,
+)
 from cnequity.domain.frames import with_columns_unless_blank
+from cnequity.domain.market_time import last_closed_session, live_feed_ends, shanghai_today
 from cnequity.domain.schemas import data_version_for, with_provenance
-from cnequity.domain.symbols import is_subscription_placeholder
 from cnequity.orchestrator.outcomes import (
     CapabilityLimitError,
     SourcePayloadError,
@@ -24,18 +30,18 @@ from cnequity.orchestrator.outcomes import (
 )
 from cnequity.orchestrator.source_gaps import source_gap_dates
 from cnequity.run_scope import backfill_of
+from cnequity.sources.network import only_before
 from cnequity.storage import StagingWriter
 from cnequity.storage.instrument_catalog import load_bar_universe as load_bar_universe
 from cnequity.storage.instrument_catalog import load_curated_instruments as load_curated_instruments
 from cnequity.storage.instrument_catalog import (
     load_curated_trading_status as load_curated_trading_status,
 )
-from cnequity.storage.state import StateStore
+from cnequity.storage.instruments import without_subscription_placeholders
 
 logger = logging.getLogger(__name__)
 
 INCREMENTAL_LOOKBACK_DAYS = 5
-BACKFILL_START = date(2016, 1, 1)
 
 # These feeds are rolling *calendar*-date disclosures.  A weekend or exchange
 # holiday can still contain a publication, so using ``list_trading_dates``
@@ -50,6 +56,19 @@ CALENDAR_DATE_DATASETS = calendar_scope_datasets()
 
 class SnapshotBackfillError(CapabilityLimitError):
     """Raised when backfill is requested for a snapshot-only dataset."""
+
+
+def require_source(config: Config, dataset: str, source: str = "eastmoney") -> None:
+    if not config.sources.get(source, True):
+        raise SourceUnavailableError(f"{dataset}: {source} source disabled in config")
+
+
+def add_findings(result: dict, *findings: dict) -> dict:
+    """*result* with *findings* added to those it already reports."""
+    if findings:
+        updates = result.setdefault("context_updates", {})
+        updates["audit_findings"] = [*(updates.get("audit_findings") or []), *findings]
+    return result
 
 
 def write_simple(
@@ -70,10 +89,6 @@ def write_simple(
     if not report["rows_rejected"]:
         return result
     rejected_dates = report.get("rejected_dates", [])
-    if rejected_dates:
-        StateStore(config.meta_root).record_missing_dates(
-            dataset, [date.fromisoformat(day) for day in rejected_dates], reason="quarantined_rows"
-        )
     result.update(
         status="degraded",
         batch_settled=True,
@@ -99,24 +114,35 @@ def write_simple(
             }
         ]
     }
+    if rejected_dates:
+        from cnequity.quality.planned_coverage import answer_finding
+
+        # Rows were held back: the day is answered only in part, so it stays owed.
+        days = [date.fromisoformat(day) for day in rejected_dates]
+        result["context_updates"]["audit_findings"].append(
+            answer_finding(dataset, days, datetime.now(UTC), "partial")
+        )
     return result
 
 
-# StateStore field recording the day a tiered feed last completed its deep
-# sweep, so a job that runs several times on the deep day (the 6-hourly events
-# job ran announcement_index's 30-day sweep four times every Saturday — ~2 h of
-# CNINFO requests where one pass was the design) walks the full window once.
-_DEEP_RECONCILED_FIELD = "deep_reconciled_on"
-# Same for the shallow tail: the 6-hourly events job re-walked the last 7 days
-# of announcements on each of its four daily runs (~1,850 CNINFO requests a
-# day). The tail is walked once per day; later runs fetch from the watermark.
-_TAIL_RECONCILED_FIELD = "tail_reconciled_on"
+def owe_keys(config: Config, dataset: str, pairs, *, run_id: str, reason: str) -> int:
+    """How many (symbol, day) keys *dataset* still owes.
+
+    Nothing is recorded: a key without a published row is a gap the planner
+    sees, and the daily retry and ``cne backfill`` ask it again.
+    """
+    return len(set(pairs))
+
+
+def _reconcile(spec) -> Reconcile:
+    """The reconciliation settings of *spec*, or the defaults for no spec."""
+    return spec.reconcile if spec is not None else Reconcile()
 
 
 def _deep_reconciliation_due(config: Config, dataset: str, trade_date: date) -> bool:
     """Whether this run of a tiered feed should walk its full window."""
     spec = DATASETS.get(dataset)
-    if not int(getattr(spec, "shallow_reconciliation_lookback_days", 0) or 0):
+    if not int(getattr(_reconcile(spec), "shallow_reconciliation_lookback_days", 0) or 0):
         return False
     dow = int(getattr(config, "deep_reconciliation_dow", 6) or 0)
     if dow <= 0:
@@ -126,15 +152,14 @@ def _deep_reconciliation_due(config: Config, dataset: str, trade_date: date) -> 
     # day; one that runs only on sessions (daily_bars, Saturday never trades)
     # goes deep on its first session after it — before this, never.
     last_deep_day = trade_date - timedelta(days=(trade_date.isoweekday() - dow) % 7)
-    state = StateStore(config.meta_root)
-    done = state.get_date(dataset, field=_DEEP_RECONCILED_FIELD)
-    if done is None:
-        # First look at a lake without a record: start the weekly clock at the
-        # last deep day instead of sweeping deep now (on the deep day itself,
-        # go deep as the day-of-week rule always did).
-        done = last_deep_day - timedelta(days=7) if trade_date == last_deep_day else last_deep_day
-        state.set_date(dataset, done, field=_DEEP_RECONCILED_FIELD)
-    return done < last_deep_day
+    from cnequity.quality.planned_coverage import last_recheck
+
+    # The last clean deep sweep is on the ledger (``recheck_finding``). With
+    # none on record it is due now (once), then weekly from the record:
+    # waiting for the deep weekday itself would never come for a feed that
+    # does not run on it (daily_bars on Saturday).
+    done = last_recheck(config, dataset, "deep")
+    return done is None or done < last_deep_day
 
 
 def _reconciliation_depth(config: Config, dataset: str, trade_date: date) -> str | None:
@@ -143,14 +168,15 @@ def _reconciliation_depth(config: Config, dataset: str, trade_date: date) -> str
     None for a feed without a shallow tier (its full lookback every run).
     """
     spec = DATASETS.get(dataset)
-    if not int(getattr(spec, "shallow_reconciliation_lookback_days", 0) or 0):
+    if not int(getattr(_reconcile(spec), "shallow_reconciliation_lookback_days", 0) or 0):
         return None
     if _deep_reconciliation_due(config, dataset, trade_date):
         return "deep"
-    state = StateStore(config.meta_root)
-    if state.get_date(dataset, field=_TAIL_RECONCILED_FIELD) == trade_date:
-        return "tip"
-    return "tail"
+    from cnequity.quality.planned_coverage import last_recheck
+
+    # The tail is walked once a day: a run after today's sweep fetches the tip.
+    swept = {last_recheck(config, dataset, depth) for depth in ("deep", "tail")}
+    return "tip" if trade_date in swept else "tail"
 
 
 def reconciliation_depth(config: Config, dataset: str, trade_date: date) -> str | None:
@@ -158,20 +184,46 @@ def reconciliation_depth(config: Config, dataset: str, trade_date: date) -> str 
     return _reconciliation_depth(config, dataset, trade_date)
 
 
-def mark_reconciled(config: Config, dataset: str, trade_date: date, depth: str | None) -> None:
-    """Record that a run walked its *depth* window, so the next run can go shallower.
+def _lookback(config: Config, dataset: str, trade_date: date) -> tuple[int, str, str | None]:
+    """How many days this run of *dataset* asks again, their unit, and the tier.
 
-    ``fetch_incremental_daily`` records this for the by-date feeds. A feed with
-    its own fetch path must call it, or the weekly deep sweep stays due every
-    day: ``daily_bars`` never did, and from 2026-10-08 re-swept every symbol
-    over a week of sessions on each daily run (~30 min) instead of answering
-    the new session from the whole-board quotes (~8 min).
+    0 for a dataset that never re-reads settled days.
     """
-    state = StateStore(config.meta_root)
-    if depth == "deep":
-        state.set_date(dataset, trade_date, field=_DEEP_RECONCILED_FIELD)
-    if depth in {"deep", "tail"}:
-        state.set_date(dataset, trade_date, field=_TAIL_RECONCILED_FIELD)
+    spec = DATASETS.get(dataset)
+    lookback = max(int(getattr(_reconcile(spec), "reconciliation_lookback_days", 0) or 0), 0)
+    shallow = max(int(getattr(_reconcile(spec), "shallow_reconciliation_lookback_days", 0) or 0), 0)
+    depth = _reconciliation_depth(config, dataset, trade_date) if shallow else None
+    mode = getattr(_reconcile(spec), "reconciliation_lookback_mode", "calendar")
+    if depth == "tip":
+        # Tail already walked today: the run day alone.
+        lookback = 1
+    elif depth == "tail":
+        # The deep tail is swept once a week (see `_deep_reconciliation_due`);
+        # every other run walks the near tail only. Coverage over a week is
+        # unchanged — a late-indexed record is picked up by the next deep sweep
+        # instead of the next run — while the per-run page count drops with the
+        # window.
+        lookback = shallow
+    return lookback, mode, depth
+
+
+def _count_back(config: Config, anchor: date, lookback: int, mode: str) -> date:
+    """The first of the *lookback* sessions (or calendar days) ending at *anchor*."""
+    if mode != "trading_day":
+        return anchor - timedelta(days=lookback - 1)
+    # Probe a generously padded calendar interval. The calendar helper itself
+    # excludes weekends, exchange holidays, and any curated holiday overrides,
+    # so the returned count is a true session count rather than a weekday
+    # approximation.
+    probe_days = max(lookback * 4 + 14, lookback + 7)
+    sessions = [
+        day
+        for day in list_trading_dates(config, anchor - timedelta(days=probe_days), anchor)
+        if day <= anchor
+    ]
+    if sessions:
+        return sessions[max(0, len(sessions) - lookback)]
+    return anchor - timedelta(days=lookback - 1)
 
 
 def incremental_window(config: Config, dataset: str, trade_date: date) -> date:
@@ -187,13 +239,13 @@ def incremental_window(config: Config, dataset: str, trade_date: date) -> date:
     so a value of five fetches the latest five observations and then any new
     sessions after the watermark.
     """
-    state = StateStore(config.meta_root)
-    watermark = state.get_date(dataset)
+    # The watermark is read off the published rows.
+    from cnequity.quality.verify import covered_through
+
+    watermark = covered_through(config, dataset)
     spec = DATASETS.get(dataset)
-    lookback = max(int(getattr(spec, "reconciliation_lookback_days", 0) or 0), 0)
-    shallow = max(int(getattr(spec, "shallow_reconciliation_lookback_days", 0) or 0), 0)
-    depth = _reconciliation_depth(config, dataset, trade_date) if shallow else None
-    mode = getattr(spec, "reconciliation_lookback_mode", "calendar")
+    shallow = max(int(getattr(_reconcile(spec), "shallow_reconciliation_lookback_days", 0) or 0), 0)
+    lookback, mode, depth = _lookback(config, dataset, trade_date)
     if depth in {"tail", "tip"} and shallow == 1 and mode == "trading_day":
         # A one-session tier means the tip alone (daily_bars: a settled session
         # is not re-read daily — its tail is the weekly deep sweep). Counting
@@ -202,36 +254,9 @@ def incremental_window(config: Config, dataset: str, trade_date: date) -> date:
         if watermark is not None:
             return min(watermark + timedelta(days=1), trade_date)
         return trade_date
-    if depth == "tip":
-        # Tail already walked today: from the watermark day to the run day.
-        lookback = 1
-    elif depth == "tail":
-        # The deep tail is swept once a week (see `_deep_reconciliation_due`);
-        # every other run walks the near tail only. Coverage over a week is
-        # unchanged — a late-indexed record is picked up by the next deep sweep
-        # instead of the next run — while the per-run page count drops with the
-        # window.
-        lookback = shallow
-
     if lookback:
         anchor = min(watermark, trade_date) if watermark is not None else trade_date
-        if mode == "trading_day":
-            # Probe a generously padded calendar interval.  The calendar
-            # helper itself excludes weekends, exchange holidays, and any
-            # curated holiday overrides, so the returned count is a true
-            # session count rather than a weekday approximation.
-            probe_days = max(lookback * 4 + 14, lookback + 7)
-            probe_start = anchor - timedelta(days=probe_days)
-            sessions = [
-                day for day in list_trading_dates(config, probe_start, anchor) if day <= anchor
-            ]
-            if sessions:
-                start = sessions[max(0, len(sessions) - lookback)]
-            else:
-                start = anchor - timedelta(days=lookback - 1)
-        else:
-            start = anchor - timedelta(days=lookback - 1)
-        return min(start, trade_date)
+        return min(_count_back(config, anchor, lookback, mode), trade_date)
 
     if watermark is not None:
         return min(watermark + timedelta(days=1), trade_date)
@@ -239,7 +264,7 @@ def incremental_window(config: Config, dataset: str, trade_date: date) -> date:
 
 
 def _load_staged_instruments(config: Config) -> pl.DataFrame | None:
-    """Read all recoverable instrument fragments when curated data is absent."""
+    """Read all recoverable instrument fragments, which curated may not hold yet."""
     root = config.staging_root / "instruments"
     files = sorted(root.rglob("*.parquet")) if root.exists() else []
     if not files:
@@ -248,19 +273,6 @@ def _load_staged_instruments(config: Config) -> pl.DataFrame | None:
 
     frame = pl.concat([pl.read_parquet(path) for path in files], how="diagonal_relaxed")
     return dedupe_by_primary_key(frame, "instruments")
-
-
-def _without_subscription_placeholders(frame: pl.DataFrame) -> pl.DataFrame:
-    """Keep transport-level subscription stubs out of downstream universes."""
-    if frame.is_empty():
-        return frame
-    names = frame["name"].to_list() if "name" in frame.columns else [None] * frame.height
-    symbols = frame["symbol"].to_list() if "symbol" in frame.columns else [None] * frame.height
-    keep = [
-        not is_subscription_placeholder(name, symbol)
-        for name, symbol in zip(names, symbols, strict=True)
-    ]
-    return frame.filter(pl.Series(keep))
 
 
 def walks_calendar_days(dataset: str) -> bool:
@@ -288,6 +300,8 @@ def incremental_trade_dates(config: Config, dataset: str, trade_date: date) -> l
     every weekend into a warning for a lake whose news sweep runs on weekdays,
     which says nothing about the day being fetched.
     """
+    if fetch_semantics(dataset) == "by_date" and planner_decides(config, dataset, trade_date):
+        return planned_trade_dates(config, dataset, trade_date)
     start = incremental_window(config, dataset, trade_date)
     if walks_calendar_days(dataset):
         current = [
@@ -296,11 +310,67 @@ def incremental_trade_dates(config: Config, dataset: str, trade_date: date) -> l
     else:
         current = list_trading_dates(config, start, trade_date)
     if fetch_semantics(dataset) == "by_date":
-        # A max watermark can move beyond a failed interior day. The durable
-        # ledger keeps that day in the plan even after the normal tail expires.
-        owed = StateStore(config.meta_root).get_missing_dates(dataset)
-        return sorted(set(current) | {day for day in owed if day <= trade_date})
+        from cnequity.quality.planned_coverage import gap_days
+
+        # The tail, and every day the planner says is owed (a failed day is
+        # simply still a gap).
+        return sorted(set(current) | set(gap_days(config, dataset, trade_date)))
     return current
+
+
+def planner_decides(config: Config, dataset: str, trade_date: date) -> bool:
+    """Whether the planner alone decides which days a daily run of *dataset* asks for.
+
+    So far: a dataset stored as rows per session or calendar day, not per
+    security. The others still walk from their watermark.
+    """
+    from cnequity.quality.planned_coverage import coverage_of
+
+    spec = DATASETS.get(dataset)
+    if spec is None:
+        return False
+    coverage = coverage_of(spec, trade_date, config)
+    return (
+        coverage.by == "rows" and coverage.entity is None and coverage.grain in ("session", "day")
+    )
+
+
+def planned_trade_dates(config: Config, dataset: str, trade_date: date) -> list[date]:
+    """The days a daily run of *dataset* asks for: what the planner says it owes, and two redos.
+
+    The planner looks back ``SYNC_DAYS``, or to the watermark when the lake
+    has been idle longer than that. Asked again whatever the lake holds:
+
+    - the run day: the lake may hold only part of it, or a derived day made
+      from inputs this run has changed since;
+    - for a source that revises the days after it publishes them
+      (``Reconcile``), the last few days stored, counted back from the
+      watermark: the newest rows were the ones fetched soonest after their day.
+    """
+    from cnequity.quality.planned_coverage import SYNC_DAYS, owed_days
+    from cnequity.quality.verify import covered_through
+
+    def walk(first: date, last: date) -> list[date]:
+        if walks_calendar_days(dataset):
+            return [first + timedelta(days=n) for n in range((last - first).days + 1)]
+        return list_trading_dates(config, first, last)
+
+    start = trade_date - timedelta(days=SYNC_DAYS)
+    watermark = covered_through(config, dataset)
+    if watermark is not None and watermark < start:
+        start = watermark + timedelta(days=1)
+    days = set(owed_days(config, dataset, start, trade_date)) | set(walk(trade_date, trade_date))
+    from cnequity.quality import derived_inputs
+
+    if derived_inputs.tracked(dataset):
+        # Derived days whose input rows changed after they were derived.
+        first = trade_date - timedelta(days=derived_inputs.WINDOW_DAYS)
+        days.update(derived_inputs.revised_days(config, dataset, first, trade_date))
+    lookback, mode, _depth = _lookback(config, dataset, trade_date)
+    if lookback:
+        anchor = min(watermark, trade_date) if watermark is not None else trade_date
+        days.update(walk(_count_back(config, anchor, lookback, mode), anchor))
+    return sorted(days)
 
 
 #: How far back :func:`last_session_on_or_before` will look. The longest CN
@@ -430,7 +500,7 @@ def _reconciliation_window_retries(dataset: str) -> bool:
     advance the watermark over a hole nothing would ever revisit.
     """
     spec = DATASETS.get(dataset)
-    return int(getattr(spec, "reconciliation_lookback_days", 0) or 0) > 0
+    return int(getattr(_reconcile(spec), "reconciliation_lookback_days", 0) or 0) > 0
 
 
 def _validate_trade_date(
@@ -464,6 +534,19 @@ def _validate_trade_date(
             f"{dataset}: fetch for {trade_date.isoformat()} returned "
             f"{mismatched} row(s) with a different or invalid {column}"
         )
+
+
+def _live_feed_until(dataset: str, trade_date: date) -> float | None:
+    """When a sweep of *dataset* must stop asking (epoch seconds), or None for never.
+
+    Only for a snapshot of the session that has just closed: its feed describes
+    the next one once that opens. A sweep that starts mid-session, or reads by
+    date, has no such moment.
+    """
+    spec = DATASETS.get(dataset)
+    if spec is None or spec.fetch_semantics != "snapshot" or spec.session_scope == "calendar":
+        return None
+    return live_feed_ends(trade_date).timestamp() if last_closed_session() == trade_date else None
 
 
 def fetch_incremental_daily(
@@ -535,6 +618,22 @@ def fetch_incremental_daily(
     else:
         fetch_dates = dates
         findings = []
+    # A dataset owed per entity (daily_bars) answers per key, not per day.
+    planned = semantics == "by_date" and (
+        spec is None or spec.coverage is None or spec.coverage.entity is None
+    )
+    answered_empty: list[date] = []
+    answered_rows: list[date] = []
+    from cnequity.quality import derived_inputs
+
+    # What each derived day reads, taken before deriving it.
+    derived_from = (
+        derived_inputs.input_digests(config, dataset, fetch_dates)
+        if semantics == "by_date" and derived_inputs.tracked(dataset)
+        else {}
+    )
+    # Every day the source answered, rows or none: what a clean sweep walked.
+    walked: list[date] = []
 
     frames: list[pl.DataFrame] = []
     empty_days: list[date] = []
@@ -550,7 +649,11 @@ def fetch_incremental_daily(
     )
     for d in fetch_dates:
         try:
-            part = recovered_days[d] if recovered_days and d in recovered_days else fetch_fn(d)
+            if recovered_days and d in recovered_days:
+                part = recovered_days[d]
+            else:
+                with only_before(_live_feed_until(dataset, d)):
+                    part = fetch_fn(d)
             if (
                 part.is_empty()
                 and not allow_empty
@@ -566,8 +669,6 @@ def fetch_incremental_daily(
                 "capability_limit",
             }:
                 raise
-            if semantics == "by_date":
-                StateStore(config.meta_root).record_missing_dates(dataset, [d], reason=str(exc))
             if not tolerate_failed_day:
                 raise
             first_failure = first_failure or exc
@@ -575,6 +676,9 @@ def fetch_incremental_daily(
             logger.warning("%s: %s could not be fetched: %s", dataset, d.isoformat(), exc)
             continue
         fetched_days += 1
+        walked.append(d)
+        if part.is_empty() and planned:
+            answered_empty.append(d)
         if part.is_empty():
             if empty_day_is_expected(config, dataset, d):
                 # The exchanges never opened: nothing was filed market-wide and
@@ -583,10 +687,6 @@ def fetch_incremental_daily(
                 logger.debug("%s: %s is not a session and returned no rows", dataset, d)
                 continue
             if not allow_empty:
-                if semantics == "by_date":
-                    StateStore(config.meta_root).record_missing_dates(
-                        dataset, [d], reason="unexpected empty response"
-                    )
                 raise SourceUnavailableError(f"{dataset}: no rows returned for {d.isoformat()}")
             spec = DATASETS.get(dataset)
             if spec is not None and spec.coverage_mode == "session_dense":
@@ -599,20 +699,35 @@ def fetch_incremental_daily(
         if on_day is not None and not (recovered_days and d in recovered_days):
             on_day(d, part)
         frames.append(part)
+        answered_rows.append(d)
     if first_failure is not None and fetched_days == 0:
         # Nothing was readable: that is a source outage, not one bad day, and
         # there is no partial result worth keeping.
         raise first_failure
+    if answered_empty:
+        from cnequity.quality.planned_coverage import answer_finding
+
+        findings.append(answer_finding(dataset, answered_empty, datetime.now(UTC)))
+    if derived_from and walked:
+        findings.append(derived_inputs.finding(dataset, {day: derived_from[day] for day in walked}))
+    if planned and answered_rows:
+        from cnequity.quality.planned_coverage import clean_answer
+
+        # A clean answer settles a day an earlier answer left partial; a day
+        # with rows otherwise is covered by them. A day a source answered only
+        # in part is recorded so by ``record_source_gap``.
+        settled = clean_answer(config, dataset, answered_rows, datetime.now(UTC))
+        if settled is not None:
+            findings.append(settled)
     if empty_days:
         findings.append(_dense_empty_day_finding(dataset, empty_days))
     if failed_days:
         findings.append(_fetch_failed_day_finding(dataset, failed_days))
     elif depth in {"deep", "tail"} and not source_gap_dates(dataset):
+        from cnequity.quality.planned_coverage import recheck_finding
+
         # Only a clean sweep counts; a partial one is retried at the same depth.
-        state = StateStore(config.meta_root)
-        if depth == "deep":
-            state.set_date(dataset, trade_date, field=_DEEP_RECONCILED_FIELD)
-        state.set_date(dataset, trade_date, field=_TAIL_RECONCILED_FIELD)
+        findings.append(recheck_finding(dataset, walked, depth, datetime.now(UTC)))
     if not frames:
         return pl.DataFrame(), findings
     combined = pl.concat(frames, how="diagonal_relaxed")
@@ -624,29 +739,45 @@ def fetch_incremental_daily(
     return dedupe_by_primary_key(combined, dataset), findings
 
 
-def load_symbols(config: Config) -> list[str]:
-    """Universe symbols: curated instruments first, then staging, then source."""
+def _known_instruments(config: Config) -> pl.DataFrame | None:
+    """Curated instruments, plus staged rows for symbols curated does not have yet.
+
+    Curated alone is not the universe while a run's own instruments are still
+    staged. A fresh ``cne init`` publishes the 106 or so delisted symbols its
+    recovery fetched before the parent run publishes the market's ~7,700, and
+    daily bars then saw only those 106 and fetched nothing for listed stocks.
+    A curated row still wins over a staged one for the same symbol.
+    """
     curated_frame = load_curated_instruments(config)
     staged_frame = _load_staged_instruments(config)
-    if curated_frame is not None:
-        curated_frame = _without_subscription_placeholders(curated_frame)
-        return curated_frame["symbol"].drop_nulls().to_list()
-    if staged_frame is not None:
-        staged_frame = _without_subscription_placeholders(staged_frame)
-        return staged_frame["symbol"].drop_nulls().to_list()
+    if curated_frame is None or staged_frame is None or "symbol" not in staged_frame.columns:
+        return curated_frame if curated_frame is not None else staged_frame
+    known = set(curated_frame["symbol"].drop_nulls().to_list())
+    extra = staged_frame.filter(~pl.col("symbol").is_in(list(known)))
+    if extra.is_empty():
+        return curated_frame
+    return pl.concat([curated_frame, extra], how="diagonal_relaxed")
+
+
+def load_symbols(config: Config) -> list[str]:
+    """Universe symbols: curated and staged instruments (see above), else the source."""
+    frame = _known_instruments(config)
+    if frame is not None:
+        return without_subscription_placeholders(frame)["symbol"].drop_nulls().to_list()
     df = fetch_instruments(
         rate_limit=config.tdx_rate_limit_spec(),
         allow_mock=config.tdx_allow_mock,
         config=config,
     )
-    df = _without_subscription_placeholders(df)
+    df = without_subscription_placeholders(df)
     return df["symbol"].to_list()
 
 
 def instrument_metadata(config: Config) -> pl.DataFrame:
     """Disk-only symbol/listing spans used for deterministic routing."""
-    curated_frame = load_curated_instruments(config)
-    staged_frame = _load_staged_instruments(config)
+    from cnequity.storage.instruments import reconcile_beijing_delistings
+
+    known = _known_instruments(config)
     empty = pl.DataFrame(
         schema={
             "symbol": pl.Utf8,
@@ -655,12 +786,11 @@ def instrument_metadata(config: Config) -> pl.DataFrame:
             "asset_type": pl.Utf8,
         }
     )
-    if curated_frame is not None:
-        frame = _without_subscription_placeholders(curated_frame)
-    elif staged_frame is not None:
-        frame = _without_subscription_placeholders(staged_frame)
-    else:
+    if known is None:
         return empty
+    # Routing precedes compaction of today's instruments. Use the same
+    # published evidence here so the first recovery run can fetch the bars.
+    frame = reconcile_beijing_delistings(config, without_subscription_placeholders(known))
     if "symbol" not in frame.columns:
         return empty
     columns = [
@@ -679,28 +809,6 @@ def instrument_metadata(config: Config) -> pl.DataFrame:
     return out
 
 
-def _status_files_identity(config: Config) -> str:
-    """Digest of the committed trading_status files as they sit on disk.
-
-    Direct writes and legacy lakes must still invalidate a status-derived
-    absence claim, so the revision alone is not enough. Hashing every status
-    row was ~85s per call; paths, sizes and modification times change whenever
-    any row does, for a few stat calls.
-    """
-    from cnequity.storage.published import published
-
-    return published(config, "trading_status").identity()
-
-
-def negative_evidence_ttl_days(config: Config, dataset: str) -> int:
-    """Resolve deployment TTL, falling back to the dataset contract."""
-    configured = getattr(config, "negative_evidence_ttl_days", None)
-    if configured is not None:
-        return max(int(configured), 0)
-    spec = DATASETS.get(dataset)
-    return max(int(getattr(spec, "negative_evidence_ttl_days", 0) or 0), 0)
-
-
 def load_negative_evidence(
     config: Config,
     dataset: str,
@@ -713,15 +821,10 @@ def load_negative_evidence(
     Read-only apart from expiry: a claim whose basis changed is left out, not
     deleted, so ``cne check`` reading the cache cannot rewrite it.
     """
-    store = StateStore(config.meta_root)
-    # No absence claims means no identity can affect the routing decision.
-    # Check live entries first, avoiding a full trading-status scan on the
-    # normal empty-cache path.
-    live = store.get_negative_evidence(dataset, now=now)
-    if not live:
-        return []
-    identity = _NegativeEvidenceIdentity(config, dataset, metadata)
-    return [item for item in live if item.get("identity") == identity.of(item)]
+    # The listing spans already route every code such claims named (0 of
+    # 1,741 cached claims excused anything on 2026-11-19); a source's empty
+    # answer is a cell of the coverage ledger instead. Nothing is cached.
+    return []
 
 
 def record_negative_evidence(
@@ -737,94 +840,27 @@ def record_negative_evidence(
     details: dict | None = None,
     now: datetime | None = None,
 ) -> None:
-    """Persist a source-empty/no-data claim for each symbol in a window."""
+    """Record each symbol's empty answer for the sessions of a window, on the ledger."""
     unique = sorted({str(symbol).strip().upper() for symbol in symbols if str(symbol).strip()})
     if not unique:
         return
-    entries = [
-        {
-            "symbol": symbol,
-            "window_start": start.isoformat(),
-            "window_end": end.isoformat(),
-            "reason": reason,
-            "source": source,
-            **(details or {}),
-        }
-        for symbol in unique
-    ]
-    identity = _NegativeEvidenceIdentity(config, dataset, metadata)
-    for entry in entries:
-        entry["identity"] = identity.of(entry)
-    StateStore(config.meta_root).record_negative_evidence(
-        dataset,
-        entries,
-        ttl_days=negative_evidence_ttl_days(config, dataset),
-        now=now,
-    )
+    # The planner already excuses what listings and trading status prove; an
+    # answer the source gave (nothing for this code that session) is recorded
+    # per cell, so it is not asked again as if the fetch had failed.
+    if reason not in {"source_empty", "not_yet_listed"}:
+        return
+    from cnequity.quality.planned_coverage import record_cell_answers
 
-
-class _NegativeEvidenceIdentity:
-    """What one absence claim rests on, so only a change to that voids it.
-
-    The identity used to be the whole instruments table plus every committed
-    trading_status file. The same run's compact republishes trading_status
-    seconds after daily_bars certifies its source-empty symbols, and almost
-    every day lists or delists something somewhere, so no claim outlived its
-    run: `cne check` reported certified names as unexplained gaps and the next
-    run asked every vendor again (2026-10-23: 000016.SZ on its delisting day,
-    001381.SZ before its IPO).
-
-    A source-empty or not-yet-listed claim is about the vendors' answers for
-    one code, so it holds while that code's listing span holds. Only a claim
-    derived from status still follows the committed status files.
-    """
-
-    def __init__(self, config: Config, dataset: str, metadata: pl.DataFrame | None) -> None:
-        self._config = config
-        self._dataset = dataset
-        self._metadata = metadata
-        self._spans: dict[str, list] | None = None
-        self._status: dict | None = None
-
-    def of(self, entry: dict) -> dict:
-        symbol = str(entry.get("symbol", "")).strip().upper()
-        identity: dict = {"instrument": self._span(symbol)}
-        if entry.get("reason") == "verified_no_data":
-            identity["status"] = self._status_identity()
-        if self._dataset == "daily_bars":
-            # Before v2, EastMoney data:null could contribute an empty-source vote;
-            # before v3, unsupported fund codes could supply a Baostock empty vote.
-            # Old votes cannot certify absence after the response contract changes.
-            identity["source_response_contract"] = 3
-        return identity
-
-    def _span(self, symbol: str) -> list | None:
-        if self._spans is None:
-            frame = (
-                self._metadata if self._metadata is not None else instrument_metadata(self._config)
-            )
-            self._spans = {}
-            if frame is not None and not frame.is_empty() and "symbol" in frame.columns:
-                for row in frame.iter_rows(named=True):
-                    self._spans[str(row["symbol"]).strip().upper()] = [
-                        value.isoformat() if isinstance(value, date) else value
-                        for value in (
-                            row.get("list_date"),
-                            row.get("delist_date"),
-                            row.get("asset_type"),
-                        )
-                    ]
-        return self._spans.get(symbol)
-
-    def _status_identity(self) -> dict:
-        if self._status is None:
-            self._status = {
-                "trading_status_revision": StateStore(self._config.meta_root).get_revision(
-                    "trading_status"
-                ),
-                "trading_status_files": _status_files_identity(self._config),
-            }
-        return self._status
+    sessions = list_trading_dates(config, start, end)
+    try:
+        record_cell_answers(
+            config,
+            dataset,
+            [(day.isoformat(), symbol) for day in sessions for symbol in unique],
+            run=f"step:{reason}",
+        )
+    except Exception as exc:  # noqa: BLE001 - an unrecorded answer is only asked again
+        logger.warning("%s: could not record %s answers: %s", dataset, reason, exc)
 
 
 def negative_evidence_covers(
@@ -871,6 +907,10 @@ def _hold_undated(out: DailyBarOwnership, symbol: str, asset_type: str | None) -
     (out.probe if asset_type in {"stock", "cdr"} else out.placeholder).append(symbol)
 
 
+def _new_lake_undated_fund(list_date: date | None, asset_type: str | None, enabled: bool) -> bool:
+    return enabled and list_date is None and asset_type in {"etf", "lof"}
+
+
 def _never_started(symbol: str, list_date: date | None, bar_universe: set[str] | None) -> bool:
     """No listing date, and no traded bar in the lake's entire history."""
     return list_date is None and bar_universe is not None and symbol not in bar_universe
@@ -890,6 +930,7 @@ def classify_daily_bar_ownership(
     trading_sessions: Iterable[date] | None = None,
     negative_evidence: Iterable[dict] | None = None,
     no_print_keys: set[tuple[str, date]] | None = None,
+    probe_undated_funds: bool = False,
 ) -> DailyBarOwnership:
     """Route symbols using explicit metadata and evidence, never a ratio.
 
@@ -906,6 +947,12 @@ def classify_daily_bar_ownership(
     per-symbol fallback and out of the expected key set, without claiming its
     absence was proven. An equity is a ``probe``: asked for once, because a
     late list_date looks exactly the same and hides a real listing.
+
+    ``probe_undated_funds`` is for a lake with no traded bar yet, where no
+    code can be shown never to have started. An undated fund is then probed
+    like an equity rather than fetched as listed: TDX answers a pre-listing
+    fund code with flat zero-volume bars, which a fresh smoke lake published
+    for 79 such codes and then owed every earlier session as a gap (2026-12).
     """
     from cnequity.domain.symbols import is_etf_symbol, parse_symbol
     from cnequity.domain.trading_status import independent_suspension_keys
@@ -964,7 +1011,9 @@ def classify_daily_bar_ownership(
         if list_date is not None and list_date > end:
             out.expected_no_data.append(normalized)
             out.no_data_reasons[normalized] = "not_listed"
-        elif delist_date is not None and delist_date < start:
+        elif delist_date is not None and (
+            delist_date < start or (delist_date == start and asset_type in {"etf", "lof"})
+        ):
             out.expected_no_data.append(normalized)
             out.no_data_reasons[normalized] = "delisted_before_window"
         elif delist_date is not None and delist_date <= end:
@@ -1000,6 +1049,8 @@ def classify_daily_bar_ownership(
                 # coverage obligation, even if an old negative cache exists.
                 if len(span) >= 3 and asset_type is None:
                     out.unknown.append(normalized)
+                elif _new_lake_undated_fund(list_date, asset_type, probe_undated_funds):
+                    out.probe.append(normalized)
                 elif _never_started(normalized, list_date, normalized_bar_universe):
                     # Except when the security has not started trading. The
                     # status board publishes `is_trading` for a whole universe
@@ -1034,6 +1085,8 @@ def classify_daily_bar_ownership(
             # routed safely: treating it as an equity would either miss a
             # dedicated fallback or certify the wrong no-data reason.
             out.unknown.append(normalized)
+        elif _new_lake_undated_fund(list_date, asset_type, probe_undated_funds):
+            out.probe.append(normalized)
         elif _never_started(normalized, list_date, normalized_bar_universe):
             # Likely an issued-but-not-yet-listed code, but a delayed list_date
             # enrichment is indistinguishable here: the only list_date source
@@ -1064,16 +1117,6 @@ def classify_daily_bar_ownership(
     return out
 
 
-def _existing_dates(config: Config, dataset: str, date_col: str) -> set[date]:
-    root = config.curated_root / dataset
-    files = list(root.glob("**/*.parquet")) if root.exists() else []
-    if not files:
-        return set()
-    from cnequity.query.parquet_scan import scan_parquet_files
-
-    return set(scan_parquet_files(files).select(date_col).unique().collect()[date_col].to_list())
-
-
 def walk_day_backfill(
     config: Config,
     trade_date: date,
@@ -1083,7 +1126,7 @@ def walk_day_backfill(
     *,
     source: str,
     date_col: str = "trade_date",
-    floor: date = BACKFILL_START,
+    floor: date | None = BACKFILL_START,
     flush_days: int = 60,
     existing_dates_fn: Callable[[list[date]], set[date]] | None = None,
     calendar_days: bool = False,
@@ -1106,9 +1149,15 @@ def walk_day_backfill(
     measured safe at higher concurrency for these sources, and getting a
     correct sweep once is worth more than a faster wrong one.
     """
-    start = backfill_of(config).start or floor
-    end = backfill_of(config).end or trade_date
-    bounded_end = min(end, trade_date)
+    window = backfill_of(config)
+    spec = DATASETS.get(dataset)
+    earliest, latest = spec.history_bounds(shanghai_today(), config) if spec else (None, None)
+    start = window.start or floor or earliest or BACKFILL_START
+    if earliest is not None:
+        start = max(start, earliest)
+    bounded_end = min(window.end or trade_date, trade_date)
+    if latest is not None:
+        bounded_end = min(bounded_end, latest)
     if calendar_days:
         days = (
             [start + timedelta(days=offset) for offset in range((bounded_end - start).days + 1)]
@@ -1117,11 +1166,16 @@ def walk_day_backfill(
         )
     else:
         days = list_trading_dates(config, start, bounded_end)
-    have = (
-        existing_dates_fn(days)
-        if existing_dates_fn is not None
-        else _existing_dates(config, dataset, date_col)
-    )
+    redo = backfill_of(config).redo
+    if redo == "all":
+        have = set()
+    elif existing_dates_fn is not None:
+        have = existing_dates_fn(days)
+    else:
+        from cnequity.quality.planned_coverage import settled_days
+
+        # Covered, answered empty or not due: the planner's, not the rows'.
+        have = settled_days(config, dataset, start, bounded_end, redo=redo) if days else set()
     # A failed attempt can already have durable, validated chunks in this
     # run.  Curated-only resume would fetch them again; worse, the old
     # bf-0000 name would replace a longer successful chunk on the next
@@ -1139,9 +1193,6 @@ def walk_day_backfill(
         if staged_dates.null_count():
             raise RuntimeError(f"{dataset}: staged backfill part has invalid {date_col}: {path}")
         have.update(staged_dates.to_list())
-    # Rows already present can still represent an incomplete or quarantined
-    # day. Every recorded date gap must remain eligible for a fresh request.
-    have.difference_update(StateStore(config.meta_root).get_missing_dates(dataset))
     todo = [d for d in days if d not in have]
     if not todo:
         return {
@@ -1182,14 +1233,12 @@ def walk_day_backfill(
             # The callback owns the complete staging boundary.  In particular
             # it must validate any source evidence before writing ``part``.
             publish_fn(part, batch_id)
-        StateStore(config.meta_root).mark_staged_request_days(
-            dataset, run_id, part.get_column(date_col).cast(pl.Date).unique().to_list()
-        )
         n_parts += 1
         rows_written += part.height
         frames = []
 
     deferred_days: list[date] = []
+    fetched_rows: list[date] = []
     for i, d in enumerate(todo, 1):
         try:
             df = fetch_one(d)
@@ -1211,6 +1260,7 @@ def walk_day_backfill(
                         f"with a different or invalid {date_col}"
                     )
                 frames.append(df)
+                fetched_rows.append(d)
         except (KeyboardInterrupt, SystemExit):
             # Ctrl-C or a kill used to bypass the flush below and drop up to
             # ``flush_days - 1`` complete days. Stage them, then stop; a
@@ -1239,16 +1289,12 @@ def walk_day_backfill(
                 raise
             first_failure = first_failure or exc
             logger.warning("%s backfill: %s unavailable: %s", dataset, d, exc)
-            from cnequity.domain.http_policy import SourceCoolingDown
+            from equitylake_core.http_policy import SourceCoolingDown
 
             if isinstance(exc, SourceCoolingDown):
                 deferred_days = todo[i - 1 :]
-                StateStore(config.meta_root).record_missing_dates(
-                    dataset, deferred_days, reason="source_cooling_down"
-                )
                 break
             failed_days.append((d, str(exc)))
-            StateStore(config.meta_root).record_missing_dates(dataset, [d], reason=kind)
             continue
         if i % flush_days == 0:
             flush()
@@ -1268,10 +1314,6 @@ def walk_day_backfill(
         and not (allow_empty_days and empty_days)
     ):
         raise first_failure
-    if empty_days and not allow_empty_days:
-        StateStore(config.meta_root).record_missing_dates(
-            dataset, empty_days, reason="source_empty"
-        )
     if not rows_written and not have and not (allow_empty_days and empty_days):
         raise SourceUnavailableError(f"{dataset}: no usable requested backfill results")
 
@@ -1310,13 +1352,22 @@ def walk_day_backfill(
         result["status"] = "warning"
         result["coverage_status"] = "partial"
         result["reason_code"] = "source_scope_incomplete"
-        result.setdefault("context_updates", {}).setdefault("audit_findings", []).append(
-            _fetch_failed_day_finding(dataset, failed_days)
-        )
+        add_findings(result, _fetch_failed_day_finding(dataset, failed_days))
     if deferred_days:
         result.update(
             status="warning", coverage_status="partial", reason_code="source_cooling_down"
         )
+    if allow_empty_days and empty_days:
+        from cnequity.quality.planned_coverage import answer_finding
+
+        # Confirmed empty days go to the ledger, so the next backfill skips them.
+        add_findings(result, answer_finding(dataset, empty_days, datetime.now(UTC)))
+    from cnequity.quality.planned_coverage import clean_answer
+
+    # A day an earlier answer left partial, fetched whole now, is settled.
+    settled = clean_answer(config, dataset, fetched_rows, datetime.now(UTC))
+    if settled is not None:
+        add_findings(result, settled)
     return result
 
 

@@ -16,6 +16,7 @@ from cnequity.domain.schemas import DATASET_SCHEMAS
 from cnequity.storage import StagingWriter
 from cnequity.storage import parquet as parquet_module
 from cnequity.storage.parquet import _partitionwise_eligible, compact_dataset
+from cnequity.storage.staged_rows import staged_rows_for
 
 # Spans months, a quarter and a year boundary so every granularity splits.
 DAYS = [date(2024, 1, 2) + timedelta(days=37 * i) for i in range(6)] + [
@@ -31,6 +32,10 @@ CHOICES = {
     # Official and vendor books, primary and backup sources, an unranked one.
     "source": ["eastmoney", "exchange", "tdx_protocol", "sina"],
     "action_type": ["dividend"],
+    # financial_statement_items v2: stated evidence beside rows that predate it.
+    "evidence": [None, 1, 2, 3],
+    "consolidation": [None, "consolidated"],
+    "vintage_kind": [None, "original", "reconstructed"],
 }
 PRICES = {"open": 10.0, "high": 11.0, "low": 9.0, "close": 10.5}
 # A non-split corporate action carries the neutral unit factor.
@@ -107,6 +112,7 @@ def _compact(tmp: Path, dataset: str, seed: int, *, partitionwise: bool):
         "base",
         partition_col=PARTITION_COLS[dataset],
         partitionwise_min_bytes=None,
+        out_root=curated,
     )
     for index in range(4):
         writer.write_batch(dataset, "run", f"b{index}", _rows(dataset, 50, rng))
@@ -121,6 +127,7 @@ def _compact(tmp: Path, dataset: str, seed: int, *, partitionwise: bool):
         changed_files=changed,
         change_log=log,
         partitionwise_min_bytes=0 if partitionwise else None,
+        out_root=curated,
     )
     root = curated / dataset
     return (
@@ -181,6 +188,7 @@ def test_a_column_only_some_files_carry_reaches_every_partition(tmp_path):
             partition_col=PARTITION_COLS[dataset],
             staging_files=staged,
             partitionwise_min_bytes=0 if partitionwise else None,
+            out_root=lake / "curated",
         )
         outputs[partitionwise] = _tree(lake / "curated" / dataset)
     assert outputs[True].keys() == outputs[False].keys()
@@ -199,7 +207,7 @@ def test_the_spill_directory_is_removed(tmp_path):
     ["announcement_index", "news_headlines", "regulatory_events", "trading_status"],
 )
 def test_datasets_needing_the_whole_run_are_not_eligible(dataset):
-    assert not _partitionwise_eligible(dataset, PARTITION_COLS[dataset])
+    assert not _partitionwise_eligible(dataset, PARTITION_COLS[dataset], staged_rows_for(dataset))
 
 
 def test_small_runs_keep_the_whole_run_merge(tmp_path, monkeypatch):
@@ -212,8 +220,9 @@ def test_small_runs_keep_the_whole_run_merge(tmp_path, monkeypatch):
     StagingWriter(staging).write_batch(
         "fund_flow", "r2", "b0", _rows("fund_flow", 5, random.Random(9))
     )
+    curated = tmp_path / "whole" / "curated"
     compact_dataset(
-        staging, tmp_path / "whole" / "curated", "fund_flow", "r2", partition_col="trade_date"
+        staging, curated, "fund_flow", "r2", partition_col="trade_date", out_root=curated
     )
     assert called == [], "a few KB of staging is far below STREAMING_COMPACT_MIN_BYTES"
     assert parquet_module.STREAMING_COMPACT_MIN_BYTES >= 64 * 1024 * 1024

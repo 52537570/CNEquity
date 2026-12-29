@@ -14,7 +14,7 @@ const DAY_MINUTES = 1440;
 export function jobTone(state) {
   if (state === "succeeded" || state === "complete") return "ok";
   if (state === "partial" || state === "findings") return "warn";
-  if (state === "running" || state === "starting") return "live";
+  if (state === "running" || state === "queued") return "live";
   if (["failed", "lost", "cancelled", "error", "interrupted", "rejected"].includes(state)) return "bad";
   return "muted";
 }
@@ -22,7 +22,7 @@ export function jobTone(state) {
 export function laneOf(op = "") {
   if (op === "events.run") return "events";
   if (op === "daily.full" || op === "daily.group" || op.startsWith("init.")) return "daily";
-  if (op === "daily.stale" || op === "backfill.run" || op === "derive.run" || op.startsWith("run.")) return "fill";
+  if (op === "daily.stale" || op === "backfill.run" || op === "derive.run" || op.startsWith("run.") || op === "terminal") return "fill";
   if (op.startsWith("snapshot.")) return "backup";
   return "checks";
 }
@@ -62,6 +62,11 @@ const REASONS = {
   coverage_gap: () => tr("覆盖有缺口", "coverage gap"),
   breaker_open: () => tr("熔断中", "circuit breaker open"),
   coverage_limited: () => tr("覆盖受限", "coverage limited"),
+  offline: () => tr("本机断网", "this machine was offline"),
+  gap_over_tolerance: () => tr("缺失证券超过容忍上限", "more securities missing than tolerated"),
+  partial_fetch: () => tr("部分请求失败", "some requests failed"),
+  publish_incomplete: () => tr("部分暂存数据未发布", "some staged data was held back"),
+  input_unavailable: () => tr("缺少输入", "its input is missing"),
   source_payload_invalid: () => tr("源返回的数据无效", "invalid data from the source"),
 };
 
@@ -80,6 +85,8 @@ export function jobReasons(job) {
   const parts = [summary, ...(Array.isArray(summary.groups) ? summary.groups : []), summary.events];
   const found = [];
   for (const part of parts) {
+    // A group that got its day may still list older gaps; they are not why the job fell short.
+    if (part?.run_state === "ok") continue;
     for (const item of Array.isArray(part?.fallback) ? part.fallback : []) {
       if (item?.dataset) found.push({ dataset: item.dataset, codes: Array.isArray(item.reason_codes) ? item.reason_codes : [] });
     }
@@ -113,12 +120,17 @@ function runLinks(job) {
 export function groupText(job) {
   const groups = job?.result?.summary?.groups;
   if (!Array.isArray(groups) || !groups.length) return "";
-  const pick = (statuses) => groups.filter((group) => statuses.includes(group.status)).map((group) => group.group);
+  const offline = groups.filter((group) => group.run_state === "offline");
+  const pick = (statuses) => groups.filter((group) => statuses.includes(group.status) && !offline.includes(group)).map((group) => dailyGroupText(group.group));
   const failed = pick(["failed", "interrupted", "blocked"]);
   const degraded = pick(["degraded", "warning", "partial"]);
   const parts = [];
   if (failed.length) parts.push(tr(`失败：${failed.join("、")}`, `Failed: ${failed.join(", ")}`));
-  if (degraded.length) parts.push(tr(`降级：${degraded.join("、")}`, `Degraded: ${degraded.join(", ")}`));
+  if (degraded.length) parts.push(tr(`未取全：${degraded.join("、")}`, `Incomplete: ${degraded.join(", ")}`));
+  if (offline.length) {
+    const names = offline.map((group) => dailyGroupText(group.group));
+    parts.push(tr(`断网：${names.join("、")}`, `Offline: ${names.join(", ")}`));
+  }
   return parts.join(" · ");
 }
 
@@ -189,6 +201,51 @@ function stamp(job) {
 const title = (job) => (tr(job.title, job.title_en || job.title) || job.op || "");
 const stateLabel = (job) => tr(job.label || job.state, job.label_en || job.label || job.state);
 
+function commandName(command) {
+  if (/^cne repair bar-turnover\b/.test(command)) return tr("修复日线成交额", "Repair daily turnover");
+  if (/^cne repair adj-factors\b/.test(command)) return tr("修复复权因子", "Repair adjustment factors");
+  if (/^cne repair session-rows\b/.test(command)) return tr("清理交易日残留行", "Remove leftover session rows");
+  if (/^cne derive\b/.test(command)) return tr("重算派生", "Recompute derived");
+  if (/^cne backfill\b/.test(command)) return tr("回填", "Backfill");
+  if (/^cne run compact\b/.test(command)) return tr("合并发布", "Compact");
+  if (/^cne run maintain\b/.test(command)) return tr("运行维护", "Maintain");
+  return "";
+}
+
+/** A terminal job's title is the whole command. The list needs a short name; the detail page keeps the command. */
+export function jobHeadline(job) {
+  const raw = title(job);
+  const command = String(job?.command || raw);
+  if (job?.op !== "terminal" && !command.startsWith("cne ")) return raw;
+  const named = commandName(command);
+  const name = named || command.replace(/\s+--config\s+\S+/g, "").split(/\s+/).slice(0, 3).join(" ");
+  const bits = [name];
+  if (named === tr("回填", "Backfill") || named === tr("重算派生", "Recompute derived") || named === tr("清理交易日残留行", "Remove leftover session rows")) {
+    const target = command.match(/\bcne (?:backfill|derive|repair session-rows)\s+(\S+)/);
+    if (target) bits.push(ds(target[1]) === target[1] ? target[1] : ds(target[1]));
+  }
+  const start = command.match(/--start\s+(\S+)/);
+  const end = command.match(/--end\s+(\S+)/);
+  if (start && end) bits.push(`${start[1]} → ${end[1]}`);
+  else if (start) bits.push(start[1]);
+  const symbols = command.match(/--symbols\s+(\S+)/);
+  if (symbols) {
+    const n = symbols[1].split(",").filter(Boolean).length;
+    bits.push(n > 3 ? tr(`${n} 只`, `${n} symbols`) : symbols[1]);
+  }
+  return bits.join(" · ");
+}
+
+function outcomeText(job) {
+  const tone = jobTone(job?.state);
+  if (tone !== "warn" && tone !== "bad") return "";
+  const message = String(job?.outcome?.message || "");
+  if (!message) return "";
+  if (/OutOfMemory|out of memory/i.test(message)) return tr("内存不足", "Out of memory");
+  if (/did not pass|findings, not a failed command/i.test(message)) return tr("检查未通过", "Check did not pass");
+  return message.split("\n")[0].slice(0, 80);
+}
+
 /**
  * Rows for the recent-jobs list, newest first. Event streams run every hour or
  * so and would bury everything else, so each Beijing day's event jobs fold
@@ -202,27 +259,29 @@ export function digestJobs(jobs) {
     if (!job || seen.has(job.job_id)) continue;
     seen.add(job.job_id);
     const at = parsed(job.created_at) ?? 0;
-    if (job.op === "events.run") {
+    if (job.op === "events.run" || job.op === "daily.maintain") {
       const day = beijingDate(at);
-      if (!events.has(day)) {
-        const row = { kind: "events", day, at, jobs: [], tally: {}, missing: new Map() };
-        events.set(day, row);
+      const key = `${job.op}:${day}`;
+      if (!events.has(key)) {
+        const row = { kind: job.op === "events.run" ? "events" : "maintain", day, at, jobs: [], tally: {}, missing: new Map() };
+        events.set(key, row);
         rows.push(row);
       }
-      const row = events.get(day);
+      const row = events.get(key);
       row.jobs.push(job);
       row.at = Math.max(row.at, at);
       const tone = jobTone(job.state);
       row.tally[tone] = (row.tally[tone] || 0) + 1;
+      if (job.op === "daily.maintain") continue;
       for (const reason of jobReasons(job)) {
         const entry = row.missing.get(reason.dataset) || { dataset: reason.dataset, codes: new Set(), count: 0 };
         entry.count += 1;
         for (const code of reason.codes) entry.codes.add(code);
         row.missing.set(reason.dataset, entry);
       }
-    } else {
-      rows.push({ kind: "job", at, job });
+      continue;
     }
+    rows.push({ kind: "job", at, job });
   }
   return rows.sort((a, b) => b.at - a.at);
 }
@@ -230,11 +289,12 @@ export function digestJobs(jobs) {
 export function rowMatches(row, filter) {
   if (filter === "all") return true;
   if (filter === "problem") {
-    if (row.kind === "events") return Boolean(row.tally.warn || row.tally.bad);
+    if (row.kind === "events" || row.kind === "maintain") return Boolean(row.tally.warn || row.tally.bad);
     const tone = jobTone(row.job.state);
     return tone === "warn" || tone === "bad";
   }
   if (row.kind === "events") return filter === "events";
+  if (row.kind === "maintain") return filter === "checks";
   const lane = laneOf(row.job.op);
   return filter === lane || (filter === "checks" && lane === "backup");
 }
@@ -257,7 +317,7 @@ function toneWord(tone) {
 function jobRow(job) {
   const tone = jobTone(job.state);
   const failed = failedBatches(job);
-  const reasons = [groupText(job) || reasonText(jobReasons(job)), failed.length && !groupText(job) && !jobReasons(job).length ? tr("失败：", "Failed: ") + reasonText(failed) : ""]
+  const reasons = [groupText(job) || reasonText(jobReasons(job)), failed.length && !groupText(job) && !jobReasons(job).length ? tr("失败：", "Failed: ") + reasonText(failed) : "", outcomeText(job)]
     .filter(Boolean)
     .join(" · ");
   const meta = [
@@ -269,7 +329,7 @@ function jobRow(job) {
   ].join("");
   return `<li class="ops-job-row" data-tone="${tone}">
     <i class="ops-dot tone-${tone}" aria-hidden="true"></i>
-    <div class="ops-job-main"><a href="#/ops/jobs/${encodeURIComponent(job.job_id)}">${esc(title(job))}</a>
+    <div class="ops-job-main"><a href="#/ops/jobs/${encodeURIComponent(job.job_id)}" title="${esc(job.command || title(job))}">${esc(jobHeadline(job))}</a>
       ${reasons ? `<div class="ops-job-why">${esc(reasons)}</div>` : ""}</div>
     <span class="meta-row">${toneChip(tone, stateLabel(job))}${meta}</span>
   </li>`;
@@ -296,20 +356,51 @@ function eventsRow(row) {
   </li>`;
 }
 
+function maintainRow(row) {
+  const total = row.jobs.length;
+  const worst = row.tally.bad ? "bad" : row.tally.warn ? "warn" : row.tally.live ? "live" : "ok";
+  const tallies = ["bad", "warn", "ok", "live", "muted"]
+    .filter((tone) => row.tally[tone])
+    .map((tone) => toneChip(tone, toneWord(tone), row.tally[tone]))
+    .join("");
+  const why = [...new Set(row.jobs.map(outcomeText).filter(Boolean))].slice(0, 2).join(tr("；", "; "));
+  const list = row.jobs.map(jobRow).join("");
+  return `<li class="ops-job-row ops-job-events" data-tone="${worst}">
+    <i class="ops-dot tone-${worst}" aria-hidden="true"></i>
+    <details class="ops-job-main"><summary>${tr(`运行维护 · ${row.day} · ${total} 次`, `Maintain · ${row.day} · ${total} runs`)}</summary>
+      <ul class="ops-jobs ops-jobs-nested">${list}</ul></details>
+    <span class="meta-row">${tallies}</span>
+    ${why ? `<div class="ops-job-why">${esc(why)}</div>` : ""}
+  </li>`;
+}
+
 const SHOWN_ROWS = 12;
+
+function problemJobCount(rows) {
+  let n = 0;
+  for (const row of rows) {
+    if (!rowMatches(row, "problem")) continue;
+    if (row.kind === "job") n += 1;
+    else n += (row.tally.bad || 0) + (row.tally.warn || 0);
+  }
+  return n;
+}
 
 export function recentHtml(rows, filter = "all", expanded = false) {
   const matching = rows.filter((row) => rowMatches(row, filter));
+  if (filter === "all") {
+    matching.sort((a, b) => Number(rowMatches(b, "problem")) - Number(rowMatches(a, "problem")) || b.at - a.at);
+  }
   const shown = expanded ? matching : matching.slice(0, SHOWN_ROWS);
   const chips = FILTERS.map((id) => {
-    const n = rows.filter((row) => rowMatches(row, id)).length;
+    const n = id === "problem" ? problemJobCount(rows) : rows.filter((row) => rowMatches(row, id)).length;
     return `<button type="button" class="ops-filter${id === filter ? " on" : ""}" data-job-filter="${id}" aria-pressed="${id === filter}">${esc(filterLabel(id))} <b>${n}</b></button>`;
   }).join("");
   const more = matching.length > shown.length
     ? `<button type="button" class="button button-ghost" data-job-more>${tr(`显示全部 ${matching.length} 条`, `Show all ${matching.length}`)}</button>`
     : "";
   const body = shown.length
-    ? `<ul class="ops-jobs">${shown.map((row) => (row.kind === "events" ? eventsRow(row) : jobRow(row.job))).join("")}</ul>${more}`
+    ? `<ul class="ops-jobs">${shown.map((row) => (row.kind === "events" ? eventsRow(row) : row.kind === "maintain" ? maintainRow(row) : jobRow(row.job))).join("")}</ul>${more}`
     : `<p class="muted">${tr("这个分类下没有任务。", "No jobs in this view.")}</p>`;
   return `<section class="surface-panel report-panel ops-recent">
     <div class="panel-header"><h2>${tr("最近的任务", "Recent jobs")}</h2></div>
@@ -411,6 +502,25 @@ function cellTone(status) {
   return "muted";
 }
 
+export function dailyGroupText(group) {
+  return (
+    {
+      core: tr("核心", "Core"),
+      capital: tr("资金", "Capital"),
+      signals: tr("信号", "Signals"),
+      fundamentals: tr("基本面", "Fundamentals"),
+      macro_risk: tr("宏观与风险", "Macro and risk"),
+      research: tr("研究", "Research"),
+      derivatives: tr("衍生品", "Derivatives"),
+      intraday: tr("盘中", "Intraday"),
+      actions_sweep: tr("公司行为扫尾", "Actions sweep"),
+      audit: tr("审计", "Audit"),
+      stale: tr("补抓", "Catch-up"),
+      finalize: tr("收尾", "Finalize"),
+    }[group] || group
+  );
+}
+
 export function matrixHtml(matrix) {
   const sessions = matrix?.sessions || [];
   const groups = matrix?.groups || [];
@@ -431,14 +541,14 @@ export function matrixHtml(matrix) {
           return `<td><a class="ops-cell tone-${tone}${cell.attempts > 1 ? " retried" : ""}" href="#/runs/${encodeURIComponent(cell.run_id)}" title="${esc(tip)}" aria-label="${esc(tip)}"></a></td>`;
         })
         .join("");
-      return `<tr><th scope="row" title="${esc(group)}"><span>${esc(group)}</span></th>${tds}</tr>`;
+      return `<tr><th scope="row" title="${esc(group)}"><span>${esc(dailyGroupText(group))}</span></th>${tds}</tr>`;
     })
     .join("");
   return `<div class="ops-matrix-wrap"><table class="ops-matrix"><thead><tr><th></th>${head}</tr></thead><tbody>${body}</tbody></table></div>
     <div class="ops-legend"><span><i class="ops-cell tone-ok"></i>${tr("成功", "Success")}</span><span><i class="ops-cell tone-warn"></i>${tr("降级", "Degraded")}</span><span><i class="ops-cell tone-bad"></i>${tr("失败", "Failed")}</span><span><i class="ops-cell tone-none"></i>${tr("没有运行", "Did not run")}</span><span><i class="ops-cell tone-ok retried"></i>${tr("重试过", "Retried")}</span></div>`;
 }
 
-// --- stale datasets ----------------------------------------------------------
+// --- coverage and freshness -------------------------------------------------
 
 function daysBetween(from, to) {
   const a = Date.parse(`${from}T00:00:00Z`);
@@ -447,52 +557,113 @@ function daysBetween(from, to) {
   return Math.round((b - a) / 86400000);
 }
 
-function nextDay(text) {
-  const at = Date.parse(`${text}T00:00:00Z`);
-  return Number.isFinite(at) ? new Date(at + 86400000).toISOString().slice(0, 10) : "";
+function opsAction(op, label, params = {}) {
+  return { op, params, label, href: `#/ops?${new URLSearchParams({ op, ...params })}` };
 }
 
-/** Stale datasets with how far behind they are and the action that can fix them. */
+function actionHtml(action, canRun, accessibleLabel = null) {
+  return action && canRun(action)
+    ? `<a class="button button-ghost" href="${esc(action.href)}"${accessibleLabel ? ` aria-label="${esc(accessibleLabel)}"` : ""}>${esc(action.label)}</a>`
+    : "";
+}
+
+function dataStatusRow({ dataset, status, detail, tone, action }) {
+  return `<li class="ops-data-row"><div>
+      <div class="ops-data-title"><a class="ds-link" href="#/dataset/${encodeURIComponent(dataset)}">${esc(ds(dataset))}</a>
+        <span class="ops-data-state" data-tone="${tone}">${esc(status)}</span></div>
+      ${detail ? `<p class="ops-data-detail">${esc(detail)}</p>` : ""}
+    </div>${action || ""}</li>`;
+}
+
+export function barCoverageHtml(report, canRun) {
+  if (report.status === "sample") {
+    return `<p class="muted">${tr("样例或演示湖不评估近期覆盖。", "Recent coverage is not assessed for sample or demo lakes.")}</p>`;
+  }
+  if (report.status === "unavailable" || !report.datasets.length) {
+    return `<p class="muted">${tr("当前湖没有可用的日线覆盖计划。", "No daily bar coverage plan is available for this lake.")}</p>`;
+  }
+  const fmt = (value) => value.toLocaleString(locale());
+  const rows = report.datasets.map((row) => {
+    const counts = row.counts;
+    const name = ds(row.dataset);
+    const countText = (value) => row.dataset === "daily_bars"
+      ? tr(`${fmt(value)} 个证券日`, `${fmt(value)} instrument-session${value === 1 ? "" : "s"}`)
+      : tr(`${fmt(value)} 个交易日`, `${fmt(value)} session${value === 1 ? "" : "s"}`);
+    const range = row.first_gap === row.last_gap ? row.first_gap : `${row.first_gap} – ${row.last_gap}`;
+    let status = tr("覆盖未能判定", "Coverage unknown");
+    let tone = "muted";
+    if (counts?.gap) {
+      status = tr(`待补 ${countText(counts.gap)}`, `${countText(counts.gap)} to backfill`);
+      tone = "warn";
+    } else if (counts?.blocked) {
+      status = tr("覆盖受阻", "Coverage blocked");
+      tone = "warn";
+    } else if (counts) {
+      status = tr("无待补缺口", "No gaps to backfill");
+      tone = "ok";
+    }
+    const preview = counts?.gap && opsAction("backfill.run", tr("预览回填", "Preview backfill"), {
+      dataset: row.dataset, start: row.first_gap, end: row.last_gap,
+    });
+    const notes = [];
+    if (counts?.gap) notes.push(range);
+    if (row.dataset === "daily_bars" && row.gap_days > 1) notes.push(tr(`涉及 ${fmt(row.gap_days)} 个交易日`, `across ${fmt(row.gap_days)} sessions`));
+    if (counts?.empty) notes.push(tr(`已确认无数据 ${countText(counts.empty)}`, `${countText(counts.empty)} confirmed empty`));
+    if (counts?.blocked) notes.push(tr(`依赖阻塞 ${countText(counts.blocked)}`, `${countText(counts.blocked)} blocked by inputs`));
+    if (counts?.not_due) notes.push(tr(`未到期 ${countText(counts.not_due)}`, `${countText(counts.not_due)} not due`));
+    const actionLabel = tr(`预览回填 ${name}`, `Preview backfill for ${name}`);
+    return dataStatusRow({ dataset: row.dataset, status, tone, detail: notes.join(" · "), action: actionHtml(preview, canRun, actionLabel) });
+  }).join("");
+  const period = `${report.start} – ${report.end}`;
+  return `<p class="ops-hint">${esc(tr(`检查范围 ${period}`, `Window ${period}`))}</p><ul class="ops-data-list">${rows}</ul>`;
+}
+
 export function staleRows(health, datasets) {
   const byName = new Map((datasets || []).map((item) => [item.dataset, item]));
   const anchor = health?.anchor || "";
   return (health?.stale_datasets || []).map((name) => {
     const item = byName.get(name) || {};
-    const watermark = item.watermark || item.coverage_end || "";
-    const lag = watermark && anchor ? daysBetween(watermark, anchor) : null;
+    const latest = item.watermark || item.coverage_end || "";
+    const lag = latest && anchor ? daysBetween(latest, anchor) : null;
     const snapshot = item.history_mode === "snapshot_only";
-    const action = snapshot
-      ? { op: "daily.stale", href: "#/ops?op=daily.stale", label: tr("补抓落后", "Catch up") }
-      : {
-          op: "backfill.run",
-          href: `#/ops?op=backfill.run&dataset=${encodeURIComponent(name)}${watermark ? `&start=${nextDay(watermark)}` : ""}${anchor ? `&end=${anchor}` : ""}`,
-          label: tr("回填", "Backfill"),
-        };
-    return { dataset: name, watermark, lag, snapshot, action };
+    const action = opsAction("daily.stale", tr("补抓", "Catch up"), { datasets: [name] });
+    return { dataset: name, latest, watermarked: Boolean(item.watermark), lag, snapshot, action };
   }).sort((a, b) => (b.lag ?? -1) - (a.lag ?? -1));
 }
 
-export function staleHtml(rows, anchor = "", disabled = false) {
+export function coverageQuiet(report) {
+  if (!report || report.status === "sample") return true;
+  if (report.status === "unavailable" || !(report.datasets || []).length) return false;
+  return report.datasets.every((row) => row.counts && !row.counts.gap && !row.counts.blocked);
+}
+
+export function problemCounts(jobs) {
+  const seen = new Set();
+  let bad = 0;
+  let warn = 0;
+  for (const job of jobs || []) {
+    if (!job || seen.has(job.job_id)) continue;
+    seen.add(job.job_id);
+    const tone = jobTone(job.state);
+    if (tone === "bad") bad += 1;
+    else if (tone === "warn") warn += 1;
+  }
+  return { bad, warn, total: seen.size };
+}
+
+export function staleHtml(rows, anchor, canRun) {
   if (!rows.length) {
     return `<p class="ops-ok-line"><i class="ops-dot tone-ok"></i>${tr("没有落后的数据集。", "No dataset is stale.")}</p>`;
   }
-  const most = Math.max(1, ...rows.map((row) => row.lag || 0));
   const items = rows
     .map((row) => {
-      const width = row.lag ? Math.max(6, Math.round((Math.min(row.lag, most) / most) * 100)) : 0;
       const lag = row.lag != null ? tr(`落后 ${row.lag} 天`, `${row.lag} ${row.lag === 1 ? "day" : "days"} behind`) : tr("没有水位", "No watermark");
       const note = row.snapshot ? tr("快照：漏掉的日子补不回来", "Snapshot: missed days cannot be refetched") : "";
-      const action = disabled
-        ? ""
-        : `<a class="button button-ghost" href="${esc(row.action.href)}">${esc(row.action.label)}</a>`;
-      return `<li class="ops-stale-row">
-        <div class="ops-stale-name"><a class="ds-link" href="#/dataset/${encodeURIComponent(row.dataset)}">${esc(ds(row.dataset))}</a>
-          <span class="muted">${esc(row.watermark || "—")}${note ? ` · ${esc(note)}` : ""}</span></div>
-        <div class="ops-stale-bar" title="${esc(lag)}"><i style="width:${width}%"></i><span>${esc(lag)}</span></div>
-        <div class="ops-actions">${action}</div>
-      </li>`;
+      const dateLabel = row.watermarked ? tr("水位", "Watermark") : tr("覆盖至", "Covered through");
+      const detail = [row.latest ? `${dateLabel} ${row.latest}` : "", note].filter(Boolean).join(" · ");
+      return dataStatusRow({ dataset: row.dataset, status: lag, tone: "warn", detail, action: actionHtml(row.action, canRun) });
     })
     .join("");
   const head = anchor ? `<p class="ops-hint">${tr(`以最近交易日 ${anchor} 为准。`, `Measured against the last session, ${anchor}.`)}</p>` : "";
-  return `${head}<ul class="ops-stale">${items}</ul>`;
+  return `${head}<ul class="ops-data-list">${items}</ul>`;
 }

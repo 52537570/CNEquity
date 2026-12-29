@@ -24,16 +24,20 @@ from cnequity.cli._shared import (
     DEMO_CONFIG,
     SAMPLE_CONFIG,
     _run_status_exit_code,
+    config_argument,
+    python_path,
+    shell_path,
     star_hint_once,
 )
 from cnequity.config import Config, WaveConfig
-from cnequity.domain.market_time import shanghai_today
+from cnequity.domain.market_time import shanghai_now, shanghai_today
 from cnequity.domain.schemas import validate_dataframe, with_provenance
 from cnequity.i18n import _
 from cnequity.orchestrator.engine import JobEngine
 from cnequity.run_scope import set_backfill
-from cnequity.storage.atomic import replace_with_retry, write_parquet_atomic
 from cnequity.storage.layout import init_data_layout
+from equitylake_core.files import replace_with_retry
+from equitylake_core.lock import LockIOError, LockUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +51,7 @@ DEFAULT_SYMBOLS = (
 DEFAULT_DAYS = 30
 RESEARCH_MIN_DAYS = 756  # roughly three trading years; enough to cross corporate actions
 
-MCP_GUIDE_URL = "https://rootsunc.github.io/CNEquity/reference/mcp/"
+MCP_GUIDE_URL = "https://rootsunc.github.io/CNEquity/query/mcp/"
 
 
 def _banner(step: str, title: str) -> None:
@@ -121,7 +125,7 @@ batch_size = 50
 [tdx_protocol]
 enabled = true
 allow_mock = false
-min_interval_ms = 100
+min_interval_ms = 20
 servers = "auto"
 """
     _write_demo_config(path, text, force=force)
@@ -164,7 +168,7 @@ def _demo_config(
         batch_size=50,
         tdx_enabled=True,
         tdx_allow_mock=False,
-        tdx_min_interval_ms=100,
+        tdx_min_interval_ms=20,
         tdx_servers="auto",
         # Prefer known-good CN hosts (same pool as the example config).
         tdx_host_pool=[
@@ -186,20 +190,9 @@ def _demo_config(
     )
 
 
-def _configure_logging() -> None:
-    from cnequity.cli._shared import terminal_formatter
-
-    handler = logging.StreamHandler()
-    handler.setFormatter(terminal_formatter(handler.stream))
-    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
-    # Keep httpx noise down; TDX/session logs stay visible.
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("httpcore").setLevel(logging.WARNING)
-
-
 def _probe_tdx(cfg: Config) -> None:
-    from cnequity.adapters.tdx_protocol.client import _quotes_client
-    from cnequity.adapters.tdx_protocol.session import close_quotes_client
+    from cnequity.sources.tdx_protocol.client import _quotes_client
+    from cnequity.sources.tdx_protocol.session import close_quotes_client
 
     t0 = time.perf_counter()
     click.echo(_("Probing TDX hosts (the first server to connect wins)…"))
@@ -214,8 +207,67 @@ def _probe_tdx(cfg: Config) -> None:
         close_quotes_client(client)
 
 
+def _publish_demo_frames(
+    cfg: Config,
+    frames: dict[str, pl.DataFrame],
+    *,
+    run_id: str,
+    message: str,
+) -> dict[str, object]:
+    """Publish demo/sample DataFrames through the lake catalog like any real run."""
+    from cnequity.query import catalog_read
+    from cnequity.storage.lake_write import publish_frames
+
+    # A cached read connection would keep answering from before this publish.
+    catalog_read.close(cfg)
+    try:
+        return publish_frames(cfg, frames, run_id=run_id, message=message)
+    finally:
+        catalog_read.close(cfg)
+
+
+def _holds_sample_lake(data_root: Path) -> bool:
+    """Whether *data_root* already holds a synthetic sample lake (catalog or legacy)."""
+    if any((data_root / "curated").rglob("part-sample.parquet")):
+        return True
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core.catalog import CATALOG_FILE
+
+    cfg = Config(data_root=data_root)
+    if not (lake_root(cfg) / CATALOG_FILE).is_file():
+        return False
+    from cnequity.storage import revision_records
+
+    records = revision_records.records_for(cfg.meta_root)
+    if records is not None and any(
+        getattr(rev, "run_id", None) == "sample" for rev in records.current.values()
+    ):
+        return True
+    return False
+
+
+def _keep_market_listing(cfg: Config, lists: dict[str, pl.DataFrame] | None) -> None:
+    """Save the security lists just read for today's market ranking, which needs every symbol.
+
+    Fetching it again took the Quotes page about a minute. A failure costs only that.
+    """
+    if lists is None:
+        return
+    from cnequity.realtime.market import live_listing, session_at, store_listing
+
+    try:
+        store_listing(live_listing(cfg, lists=lists), session_at(shanghai_now()).date)
+    except (OSError, pl.exceptions.PolarsError) as exc:
+        logger.info("the market listing was not kept: %s", exc)
+
+
 def _write_demo_instruments(cfg: Config, symbols: list[str]) -> list[str]:
-    from cnequity.adapters.tdx_protocol.client import fetch_instruments, normalize_with_source
+    from cnequity.datasets.instruments.tdx import (
+        SecurityListError,
+        fetch_instruments,
+        security_lists,
+    )
+    from cnequity.domain.schemas import normalize_with_source
 
     click.echo(
         _("Fetching the full symbol list, then keeping only the {value} demo symbols…").format(
@@ -223,11 +275,17 @@ def _write_demo_instruments(cfg: Config, symbols: list[str]) -> list[str]:
         )
     )
     sys.stdout.flush()
+    try:
+        lists = security_lists(config=cfg)
+    except SecurityListError:
+        lists = None  # the call below tries once more and reports the failure
     raw = fetch_instruments(
         rate_limit=cfg.tdx_rate_limit_spec(),
         allow_mock=False,
         config=cfg,
+        lists=lists,
     )
+    _keep_market_listing(cfg, lists)
     raw = normalize_with_source(raw, "tdx_protocol")
     wanted = set(symbols)
     kept = raw.filter(pl.col("symbol").is_in(list(wanted)))
@@ -248,9 +306,13 @@ def _write_demo_instruments(cfg: Config, symbols: list[str]) -> list[str]:
         with_provenance(kept, source="tdx_protocol", data_version="v1"),
         "instruments",
     )
-    out = cfg.curated_root / "instruments" / "part-merged.parquet"
-    write_parquet_atomic(out, df, compression="zstd")
-    click.echo(_("Wrote {height} instruments → {out}").format(height=df.height, out=out))
+    _publish_demo_frames(
+        cfg,
+        {"instruments": df},
+        run_id="demo-instruments",
+        message="demo: publish instruments",
+    )
+    click.echo(_("Published {height} instruments to the demo lake").format(height=df.height))
     return df["symbol"].to_list()
 
 
@@ -332,12 +394,29 @@ def _run_research_demo(
     from cnequity.query.reader import MissingAdjustmentError, load
 
     click.echo(_("Deriving hfq adjustment factors for the demo symbols from Sina…"))
-    result = compute_adj_factors(
-        cfg,
-        adjust_type="hfq",
-        refresh_symbols=symbols,
-        full=True,
-    )
+    from cnequity.steps.finalize import capture_derive_inputs, publish_derived_revision
+    from cnequity.storage.derived_output import DerivedOutput
+
+    with DerivedOutput(cfg, "adj_factors", "demo-research") as output:
+        input_revisions = capture_derive_inputs(cfg, "adj_factors", trade_date=end)
+        result = compute_adj_factors(
+            cfg,
+            adjust_type="hfq",
+            refresh_symbols=symbols,
+            full=True,
+            output=output,
+        )
+        if output.changed():
+            publish_derived_revision(
+                cfg,
+                "adj_factors",
+                "demo-research",
+                end,
+                output,
+                input_revisions=input_revisions,
+                coverage_status="partial" if result.failed else "unknown",
+                factor_findings=result.findings,
+            )
     # A vendor gap on one of five symbols is not a reason to abandon the whole
     # demonstration: Sina serves the factor series per symbol, and the point
     # here is to show one raw-vs-adjusted comparison. Name what was missed and
@@ -430,7 +509,7 @@ def _intraday_hint(summary: dict | None, cfg: Config, symbol: str) -> str:
     if summary is None:
         return ""
     return f"""
-  minutes = load("minute_bars", symbols=["{symbol}"], data_root="{cfg.data_root}")
+  minutes = load("minute_bars", symbols=["{symbol}"], data_root="{python_path(cfg.data_root)}")
 
 Intraday capture is opt-in in a real lake — see `[minute_bars]` in the config.
 The source keeps ~95 trading days of 1m and ~491 of 5m (minute_bars_5m), so
@@ -445,7 +524,7 @@ def _run_intraday_demo(cfg: Config, engine, symbols: list[str], end: date, days:
     240-bar session visible, not to seed anything. The source only keeps ~95
     trading days of 1m, so the window is clamped to what the demo asks for.
     """
-    from cnequity.adapters.tdx_protocol.minute_bars import bars_per_session
+    from cnequity.datasets.minute_bars.source import bars_per_session
 
     intraday_days = min(days, 5)
     start = _start_for_days(cfg, end, intraday_days)
@@ -461,7 +540,7 @@ def _run_intraday_demo(cfg: Config, engine, symbols: list[str], end: date, days:
         waves=[WaveConfig(name="intraday", parallel=False, steps=["minute_bars", "compact"])],
         backfill=True,
     )
-    if _run_status_exit_code(result.get("status")):
+    if _run_status_exit_code(result.get("status"), result.get("reason_code")):
         raise click.ClickException(_("minute_bars failed: {result}").format(result=result))
 
     from cnequity.query.reader import load
@@ -517,8 +596,8 @@ def _ai_hint(config_out: Path) -> str:
     must be absolute; printing it here saves the user from building that path.
     """
     return _(
-        "\nConnect an AI (read-only MCP, Claude Code as the example):\n  claude mcp add cnequity -- cne mcp --config {value}\nChatGPT, Codex, Cursor, VS Code and others: {MCP_GUIDE_URL}\n"
-    ).format(value=config_out.resolve(), MCP_GUIDE_URL=MCP_GUIDE_URL)
+        "\nConnect an AI (read-only MCP, Claude Code as the example):\n  claude mcp add cnequity -- cne mcp --config {value}\nCodex, Cursor, Claude Desktop, VS Code and others: `cne mcp --print-config <client>`\nChatGPT and the full guide: {MCP_GUIDE_URL}\n"
+    ).format(value=shell_path(config_out.resolve()), MCP_GUIDE_URL=MCP_GUIDE_URL)
 
 
 def _rebuild_demo_stats(cfg: Config) -> None:
@@ -662,22 +741,12 @@ def run_sample_demo(
         ),
     )
     instruments, bars = _sample_frames(symbols, sessions)
-    write_parquet_atomic(
-        cfg.curated_root / "instruments" / "part-sample.parquet",
-        instruments,
-        compression="zstd",
+    _publish_demo_frames(
+        cfg,
+        {"instruments": instruments, "daily_bars": bars},
+        run_id="sample",
+        message="sample: publish synthetic instruments and daily_bars",
     )
-    # Same period as every other writer (month for daily_bars), so a fresh
-    # sample lake does not start out with a layout the audit calls mixed.
-    from cnequity.domain.datasets import DATASETS
-
-    spec = DATASETS["daily_bars"]
-    periods = bars.with_columns(
-        pl.col("trade_date").map_elements(spec.partition_for, return_dtype=pl.Utf8).alias("_p")
-    )
-    for (period,), frame in periods.partition_by("_p", as_dict=True).items():
-        out = cfg.curated_root / "daily_bars" / f"{spec.partition_col}={period}"
-        write_parquet_atomic(out / "part-sample.parquet", frame.drop("_p"), compression="zstd")
     ensure_duckdb_views(cfg)
     _rebuild_demo_stats(cfg)
 
@@ -688,10 +757,11 @@ def run_sample_demo(
         click.echo(sample.select("symbol", "trade_date", "close", "volume", "source"))
     click.echo(
         _(
-            '\nOffline sample ready: {data_root}\nConfig written to:    {config_out}\nEvery row has source={MOCK_SOURCE}; never use it for research or production.\n\nNext steps:\n  cne query --config {config_out} --sql "\n    SELECT symbol, trade_date, close, volume, source\n    FROM daily_bars\n    ORDER BY trade_date DESC\n    LIMIT 10\n  "\n\nWith network access, run `cne init --profile demo` to fetch real TDX data.\n{value}'
+            '\nOffline sample ready: {data_root}\nConfig written to:    {config_out}\nEvery row has source={MOCK_SOURCE}; never use it for research or production.\n\nNext steps:\n  cne serve{config_arg}    # browse it in your browser\n  cne query{config_arg} --sql "\n    SELECT symbol, trade_date, close, volume, source\n    FROM daily_bars\n    ORDER BY trade_date DESC\n    LIMIT 10\n  "\n\nWith network access, run `cne init --profile demo` to fetch real TDX data.\n{value}'
         ).format(
             data_root=cfg.data_root,
             config_out=config_out,
+            config_arg=config_argument(config_out),
             MOCK_SOURCE=MOCK_SOURCE,
             value=_ai_hint(config_out),
         )
@@ -721,14 +791,16 @@ def run_demo(
     force: bool = False,
 ) -> dict:
     """Run the mini real-source demo. Returns a small summary dict."""
-    _configure_logging()
+    from cnequity.cli._shared import _progress_logging, attach_log_file
+
+    _progress_logging()
     symbols = [s.strip().upper() for s in symbols if s.strip()]
     if not symbols:
         raise click.ClickException(_("--symbols needs at least one symbol"))
     if days < 1:
         raise click.ClickException(_("--days must be >= 1"))
 
-    if any((data_root / "curated").rglob("part-sample.parquet")):
+    if _holds_sample_lake(data_root):
         raise click.ClickException(
             _(
                 "{data_root} holds the synthetic sample lake (source=mock). Real data is not written over it: pass another --data-root, or delete that directory first."
@@ -740,6 +812,7 @@ def run_demo(
     _write_demo_toml(config_out, data_root, force=force)
     cfg = _demo_config(data_root, config_path=config_out.resolve(), research=research)
     init_data_layout(cfg)
+    attach_log_file(cfg, "init-demo")
     click.echo(f"data_root = {cfg.data_root}")
     click.echo(f"config    = {config_out}")
     click.echo(
@@ -751,6 +824,8 @@ def run_demo(
     _banner(f"2/{steps}", _("Probing TDX"))
     try:
         _probe_tdx(cfg)
+    except (LockUnavailable, LockIOError) as exc:
+        raise click.ClickException(_("Local file lock failed: {exc}").format(exc=exc)) from exc
     except Exception as exc:
         raise click.ClickException(
             _(
@@ -776,7 +851,7 @@ def run_demo(
         waves=[WaveConfig(name="calendar", parallel=False, steps=["trading_calendar", "compact"])],
         backfill=True,
     )
-    if _run_status_exit_code(cal.get("status")):
+    if _run_status_exit_code(cal.get("status"), cal.get("reason_code")):
         raise click.ClickException(_("trading_calendar failed: {cal}").format(cal=cal))
     end = _last_trading_day(cfg, as_of)
     window_days = max(days, RESEARCH_MIN_DAYS) if research else days
@@ -807,7 +882,7 @@ def run_demo(
         waves=[WaveConfig(name="bars", parallel=False, steps=["daily_bars", "compact"])],
         backfill=True,
     )
-    if _run_status_exit_code(bars.get("status")):
+    if _run_status_exit_code(bars.get("status"), bars.get("reason_code")):
         # Name the step's own reason rather than guessing one. This blamed TDX
         # connectivity for every failure, sending people to debug a network
         # that was fine.
@@ -886,10 +961,9 @@ def run_demo(
     research_summary = None
     if research:
         _banner(f"7/{steps}", _("Research view: unadjusted vs hfq returns"))
-        from cnequity.query.parquet_scan import dataset_has_parquet
-        from cnequity.storage.read_context import read_root
+        from cnequity.query.parquet_scan import has_dataset
 
-        if dataset_has_parquet(read_root(cfg, "daily_bars")):
+        if has_dataset(cfg, "daily_bars"):
             research_summary = _run_research_demo(cfg, kept, start, end)
         else:
             click.echo(
@@ -910,10 +984,12 @@ def run_demo(
     _rebuild_demo_stats(cfg)
     click.echo(
         _(
-            '\nDemo lake ready: {data_root}\nConfig written to: {config_out}\n\nNext steps:\n  cne query --config {config_out} --sql "\n    SELECT symbol, trade_date, close, volume, source\n    FROM daily_bars\n    WHERE symbol = \'{sample_symbol}\'\n    ORDER BY trade_date DESC\n    LIMIT 10\n  "\n\nPython:\n  from cnequity.query import load\n  bars = load("daily_bars", symbols=["{sample_symbol}"], data_root="{data_root}")\n{value}{value2}\nA whole-market init (hours to days) is a different thing: run `cne init` directly.\nDo not run production against this demo\'s data_root.\n'
+            '\nDemo lake ready: {data_root}\nConfig written to: {config_out}\n\nNext steps:\n  cne serve{config_arg}    # browse it in your browser\n  cne query{config_arg} --sql "\n    SELECT symbol, trade_date, close, volume, source\n    FROM daily_bars\n    WHERE symbol = \'{sample_symbol}\'\n    ORDER BY trade_date DESC\n    LIMIT 10\n  "\n\nPython:\n  from cnequity.query import load\n  bars = load("daily_bars", symbols=["{sample_symbol}"], data_root="{data_root_py}")\n{value}{value2}\nA whole-market init (hours to days) is a different thing: run `cne init` directly.\nDo not run production against this demo\'s data_root.\n'
         ).format(
             data_root=cfg.data_root,
             config_out=config_out,
+            config_arg=config_argument(config_out),
+            data_root_py=python_path(cfg.data_root),
             sample_symbol=sample_symbol,
             value=_intraday_hint(intraday_summary, cfg, sample_symbol),
             value2=_ai_hint(config_out),

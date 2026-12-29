@@ -2,7 +2,7 @@
 
 import json
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from email.utils import format_datetime
 
 import httpx
@@ -11,19 +11,20 @@ from click.testing import CliRunner
 
 from cnequity.cli.main import cli
 from cnequity.config import Config, load_config, validate_config
-from cnequity.domain.http_policy import (
+from equitylake_core.http_policy import (
     SourceCoolingDown,
     record_http_response,
     record_request_event,
     retry_after_seconds,
 )
-from cnequity.domain.rate_limit import RateLimiter
+from equitylake_core.rate_limit import RateLimiter
 
 
+@pytest.mark.real_backoff
 def test_queued_wait_rechecks_new_cooldown(tmp_path, monkeypatch):
     now = [100.0]
     limiter = RateLimiter("source", 1.0, tmp_path)
-    monkeypatch.setattr("cnequity.domain.rate_limit.time.time", lambda: now[0])
+    monkeypatch.setattr("equitylake_core.rate_limit.time.time", lambda: now[0])
     sleeps = []
 
     def sleep(seconds):
@@ -32,18 +33,19 @@ def test_queued_wait_rechecks_new_cooldown(tmp_path, monkeypatch):
             limiter.defer(30)
         now[0] += seconds
 
-    monkeypatch.setattr("cnequity.domain.rate_limit.time.sleep", sleep)
+    monkeypatch.setattr("equitylake_core.rate_limit.time.sleep", sleep)
     limiter.wait()
     limiter.wait()
     assert sleeps == [1.0, 29.0]
     assert now[0] == 130.0
 
 
+@pytest.mark.real_backoff
 def test_zero_interval_still_honors_explicit_cooldown(tmp_path, monkeypatch):
     now = [100.0]
-    monkeypatch.setattr("cnequity.domain.rate_limit.time.time", lambda: now[0])
+    monkeypatch.setattr("equitylake_core.rate_limit.time.time", lambda: now[0])
     monkeypatch.setattr(
-        "cnequity.domain.rate_limit.time.sleep",
+        "equitylake_core.rate_limit.time.sleep",
         lambda seconds: now.__setitem__(0, now[0] + seconds),
     )
     limiter = RateLimiter("source", 0, tmp_path)
@@ -53,7 +55,7 @@ def test_zero_interval_still_honors_explicit_cooldown(tmp_path, monkeypatch):
 
 
 def test_pacing_happens_after_capacity_is_acquired(tmp_path, monkeypatch):
-    from cnequity.adapters.throttle import SourceRateLimiters
+    from cnequity.sources.throttle import SourceRateLimiters
 
     cfg = Config(data_root=tmp_path)
     limiters = SourceRateLimiters(cfg)
@@ -71,6 +73,7 @@ def test_pacing_happens_after_capacity_is_acquired(tmp_path, monkeypatch):
     assert events == ["capacity", "paced", "request"]
 
 
+@pytest.mark.real_backoff
 def test_tdx_and_http_use_same_explicit_egress_root(tmp_path, monkeypatch):
     shared = tmp_path / "egress"
     monkeypatch.setenv("CNE_RATE_LIMIT_ROOT", str(shared))
@@ -109,14 +112,14 @@ def test_extra_request_events_are_scoped_and_reported(tmp_path):
     from cnequity.diagnostics.source_limits import build_source_limits
 
     cfg = Config(data_root=tmp_path / "lake")
-    record_request_event(cfg, "eastmoney_push2", "fallback")
-    record_request_event(cfg, "eastmoney_push2", "retry")
-    assert build_source_limits(cfg)["sources"]["eastmoney_push2"]["request_events_today"] == {
+    record_request_event(cfg, "eastmoney_dc", "fallback")
+    record_request_event(cfg, "eastmoney_dc", "retry")
+    assert build_source_limits(cfg)["sources"]["eastmoney_dc"]["request_events_today"] == {
         "retry": 1,
         "fallback": 1,
     }
     with pytest.raises(ValueError, match="unknown request event"):
-        record_request_event(cfg, "eastmoney_push2", "ordinary")
+        record_request_event(cfg, "eastmoney_dc", "ordinary")
 
 
 def test_optional_response_meter_failure_does_not_hide_refusal(tmp_path, monkeypatch):
@@ -125,7 +128,7 @@ def test_optional_response_meter_failure_does_not_hide_refusal(tmp_path, monkeyp
     def fail_meter(*_args, **_kwargs):
         raise OSError("meter unavailable")
 
-    monkeypatch.setattr("cnequity.domain.http_policy._record_wire_response", fail_meter)
+    monkeypatch.setattr("equitylake_core.http_policy._record_wire_response", fail_meter)
     record_http_response(cfg, "sina", httpx.Response(429))
     with pytest.raises(SourceCoolingDown):
         with cfg.source_request("sina"):
@@ -167,14 +170,16 @@ def test_auth_refusal_does_not_block_other_credentials(tmp_path, status, headers
 
 
 def test_public_ths_401_cools_other_public_ths_lanes(tmp_path, monkeypatch):
-    from cnequity.adapters.ths import boards, corporate_actions, fund_flow
+    from cnequity.datasets.corporate_actions import ths as corporate_actions
+    from cnequity.datasets.sector_bars import ths as boards
+    from cnequity.sources import ths, ths_funds
 
     cfg = Config(data_root=tmp_path, source_intervals={"ths": 0, "ths_pages": 0})
     calls = []
     monkeypatch.setattr(
-        boards.httpx,
+        httpx.Client,
         "get",
-        lambda *args, **kwargs: calls.append(1) or httpx.Response(401),
+        lambda self, url, **kwargs: calls.append(url) or httpx.Response(401),
     )
     with pytest.raises(boards.ThsError, match="401"):
         boards._get("https://q.10jqka.com.cn/thshy/", config=cfg)
@@ -183,10 +188,9 @@ def test_public_ths_401_cools_other_public_ths_lanes(tmp_path, monkeypatch):
         boards._get("https://d.10jqka.com.cn/v6/line/bk_881121/01/last.js", config=cfg)
     with pytest.raises(SourceCoolingDown):
         corporate_actions._fetch_page("920001", config=cfg)
-    monkeypatch.setattr(fund_flow, "hexin_v", lambda _cfg: "token")
-    with httpx.Client(transport=httpx.MockTransport(lambda _req: pytest.fail("network"))) as client:
-        with pytest.raises(SourceCoolingDown):
-            fund_flow._get_page(client, "stock", 1, cfg)
+    monkeypatch.setattr("cnequity.sources.ths_hexin.hexin_v", lambda _cfg: "token")
+    with pytest.raises(SourceCoolingDown):
+        ths_funds._get_page(ths.fetcher(cfg), "stock", 1, cfg)
     assert len(calls) == 1
 
 
@@ -200,10 +204,10 @@ def test_html_challenge_on_json_endpoint_starts_shared_cooldown(tmp_path):
 
 
 def test_only_one_recovery_probe_runs_and_success_reopens_source(tmp_path, monkeypatch):
-    from cnequity.domain.http_policy import cooldown_status
+    from equitylake_core.http_policy import cooldown_status
 
     now = [100.0]
-    monkeypatch.setattr("cnequity.domain.http_policy.time.time", lambda: now[0])
+    monkeypatch.setattr("equitylake_core.http_policy.time.time", lambda: now[0])
     cfg = Config(data_root=tmp_path, source_intervals={"sina": 0})
     record_http_response(cfg, "sina", httpx.Response(429))
     now[0] = 401
@@ -219,10 +223,10 @@ def test_only_one_recovery_probe_runs_and_success_reopens_source(tmp_path, monke
 
 
 def test_failed_recovery_probe_restarts_cooldown(tmp_path, monkeypatch):
-    from cnequity.domain.http_policy import cooldown_status
+    from equitylake_core.http_policy import cooldown_status
 
     now = [100.0]
-    monkeypatch.setattr("cnequity.domain.http_policy.time.time", lambda: now[0])
+    monkeypatch.setattr("equitylake_core.http_policy.time.time", lambda: now[0])
     cfg = Config(data_root=tmp_path, source_intervals={"sina": 0})
     record_http_response(cfg, "sina", httpx.Response(429))
     now[0] = 401
@@ -235,10 +239,10 @@ def test_failed_recovery_probe_restarts_cooldown(tmp_path, monkeypatch):
 
 
 def test_dead_recovery_probe_owner_does_not_block_next_attempt(tmp_path, monkeypatch):
-    from cnequity.domain.http_policy import cooldown_status
+    from equitylake_core.http_policy import cooldown_status
 
     now = [100.0]
-    monkeypatch.setattr("cnequity.domain.http_policy.time.time", lambda: now[0])
+    monkeypatch.setattr("equitylake_core.http_policy.time.time", lambda: now[0])
     cfg = Config(data_root=tmp_path, source_intervals={"sina": 0})
     record_http_response(cfg, "sina", httpx.Response(429))
     path = cfg.rate_limit_root / "circuit-sina.json"
@@ -253,10 +257,10 @@ def test_dead_recovery_probe_owner_does_not_block_next_attempt(tmp_path, monkeyp
 
 
 def test_recovery_probe_auth_error_does_not_recool_shared_egress(tmp_path, monkeypatch):
-    from cnequity.domain.http_policy import cooldown_status
+    from equitylake_core.http_policy import cooldown_status
 
     now = [100.0]
-    monkeypatch.setattr("cnequity.domain.http_policy.time.time", lambda: now[0])
+    monkeypatch.setattr("equitylake_core.http_policy.time.time", lambda: now[0])
     cfg = Config(data_root=tmp_path, source_intervals={"ths_official": 0})
     record_http_response(cfg, "ths_official", httpx.Response(429))
     now[0] = 401
@@ -275,7 +279,7 @@ def test_recovery_probe_auth_error_does_not_recool_shared_egress(tmp_path, monke
 
 def test_http_guard_expires_and_does_not_block_unrelated_source(tmp_path, monkeypatch):
     now = [100.0]
-    monkeypatch.setattr("cnequity.domain.http_policy.time.time", lambda: now[0])
+    monkeypatch.setattr("equitylake_core.http_policy.time.time", lambda: now[0])
     cfg = Config(data_root=tmp_path, source_intervals={"sina": 0})
     record_http_response(cfg, "sina", httpx.Response(429))
     with cfg.source_request("ths_official"):
@@ -367,7 +371,8 @@ def test_generic_backfill_plan_is_offline_and_does_not_create_lake(tmp_path, mon
     assert plan["cold_request_lower_bound"] == 1
     assert plan["broad_tip_snapshots"]["exchange"] == "skip"
     assert plan["tdx_history_window"]["strategy"] == "exponential-bracket-binary-seek-then-scan"
-    assert plan["checkpoint"]["outstanding_keys"] == 0
+    # What is owed is the planner's to say once the run starts; a plan only names the watermark.
+    assert plan["checkpoint"] == {"watermark": None}
     assert plan["writes"] is False
     assert not cfg.data_root.exists()
 
@@ -375,12 +380,12 @@ def test_generic_backfill_plan_is_offline_and_does_not_create_lake(tmp_path, mon
 def test_source_limits_reports_shared_budget_without_creating_a_lake(tmp_path, monkeypatch):
     shared = tmp_path / "egress"
     monkeypatch.setenv("CNE_RATE_LIMIT_ROOT", str(shared))
-    cfg = Config(data_root=tmp_path / "lake", eastmoney_push2_daily_budget=4)
+    cfg = Config(data_root=tmp_path / "lake", eastmoney_datacenter_daily_budget=4)
     monkeypatch.setattr("cnequity.cli.quality_cmds._cfg", lambda _: cfg)
     report = CliRunner().invoke(cli, ["sources", "limits"])
     assert report.exit_code == 0, report.output
     payload = json.loads(report.output)
-    assert payload["eastmoney"]["push2"]["budget_remaining"] == 4
+    assert payload["eastmoney"]["datacenter"]["budget_remaining"] == 4
     assert payload["sources"]["tdx_protocol"]["enabled"] is True
     assert payload["latest_run_metrics"] is None
     assert not cfg.data_root.exists()
@@ -399,7 +404,7 @@ def test_source_limits_tolerates_legacy_non_object_metrics(tmp_path, monkeypatch
     run_id = Manifest(cfg.manifest_path).start_run("fixture")
     with sqlite3.connect(cfg.manifest_path) as conn:
         conn.execute(
-            "UPDATE ingestion_runs SET metadata_json = ? WHERE run_id = ?",
+            "UPDATE runs SET metadata_json = ? WHERE run_id = ?",
             (metadata_json, run_id),
         )
     monkeypatch.setattr("cnequity.cli.quality_cmds._cfg", lambda _: cfg)
@@ -414,29 +419,27 @@ def test_source_limits_tolerates_legacy_non_object_metrics(tmp_path, monkeypatch
     }
 
 
-def test_tdx_limits_use_daily_wire_width_when_global_workers_is_one(tmp_path):
+def test_the_tdx_cap_is_not_a_worker_count(tmp_path):
     from cnequity.diagnostics.source_limits import effective_source_policy
 
     cfg = Config(data_root=tmp_path / "lake", workers=1, tdx_daily_workers=4)
     policy = effective_source_policy(cfg, "tdx_protocol")
-    assert policy["configured_max_concurrency"] == 4
+    assert policy["configured_max_concurrency"] == 16
 
     with cfg.source_request("tdx_protocol"):
         state = json.loads((cfg.rate_limit_root / "concurrency-tdx_protocol.json").read_text())
-        assert state["limit"] == 4
+        assert state["limit"] == 16
 
 
 def test_source_limits_reports_effective_same_day_shared_policy(tmp_path, monkeypatch):
     import time
 
-    from cnequity.domain.rate_limit import _policy_day
+    from equitylake_core.rate_limit import _policy_day
 
     shared = tmp_path / "egress"
     shared.mkdir()
     day = _policy_day(time.time())
-    (shared / "concurrency-sina.json").write_text(
-        json.dumps({"policy_day": day, "limit": 2, "leases": []})
-    )
+    (shared / "concurrency-sina.json").write_text(json.dumps({"policy_day": day, "limit": 2}))
     (shared / "sina.json").write_text(json.dumps({"policy_day": day, "min_interval": 1.2}))
     monkeypatch.setenv("CNE_RATE_LIMIT_ROOT", str(shared))
     cfg = Config(
@@ -461,10 +464,12 @@ def test_source_limits_reads_recorded_run_and_repair_keys(tmp_path, monkeypatch)
     manifest = Manifest(cfg.manifest_path)
     run_id = manifest.start_run("fixture")
     manifest.record_stage_metrics(run_id, "fixture", 0.01, {"requests": 2, "request_retries": 1})
-    state = cfg.meta_root / "state" / "daily_bars.json"
-    state.parent.mkdir(parents=True, exist_ok=True)
-    state.write_text(
-        json.dumps({"outstanding_keys": [{"symbol": "000001.SZ", "trade_date": "2026-09-01"}]})
+    # The planner owes one daily_bars key (a fetch left it unanswered).
+    monkeypatch.setattr(
+        "cnequity.quality.planned_coverage.gap_keys",
+        lambda config, dataset, day: (
+            [("000001.SZ", date(2026, 9, 1))] if dataset == "daily_bars" else []
+        ),
     )
     monkeypatch.setattr("cnequity.cli.quality_cmds._cfg", lambda _: cfg)
     report = CliRunner().invoke(cli, ["sources", "limits"])
@@ -521,7 +526,7 @@ def test_explicit_source_switch_is_enforced_at_request_boundary(tmp_path, disabl
 
 
 def test_actual_cninfo_http_refusal_is_not_retried(tmp_path):
-    from cnequity.adapters.cninfo.announcements import post_with_retry
+    from cnequity.datasets.announcement_index.cninfo_query import post_with_retry
 
     calls = []
 
@@ -541,7 +546,7 @@ def test_actual_cninfo_http_refusal_is_not_retried(tmp_path):
 def test_interrupted_dump_keeps_existing_file_and_cleans_temporary(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    from cnequity.adapters.ths_official.corporate_actions import download_adjustment_factor_dump
+    from cnequity.datasets.corporate_actions.ths_official import download_adjustment_factor_dump
 
     target = tmp_path / "dump.parquet"
     target.write_bytes(b"previous complete dump")

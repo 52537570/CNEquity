@@ -1,27 +1,28 @@
-"""What is already going on, and whether this operation may start.
+"""What is already going on, and whether this operation may be queued.
 
-The answers are advisory. The job process takes the slot and, where the
-operation writes, the scheduler lock; the engine takes its own locks again.
-A check that passed here can still be rejected a moment later, and that
-rejection is the one that counts.
+A job that collides with other work waits in the lake's queue rather than
+being refused; the executor starts it when it can. The answers here are
+advisory: the worker takes the scheduler lock where the operation writes,
+the engine takes its own locks again, and a refusal there is the one that
+counts.
 """
 
 from __future__ import annotations
 
+import logging
 import re
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import duckdb
+
+from cnequity.config.keyed_sources import KEYED_SOURCES
 from cnequity.domain.market_time import shanghai_now, shanghai_today
-from cnequity.i18n import N_, _
+from cnequity.i18n import _
 from cnequity.ops.catalog import OpSpec
-from cnequity.ops.records import live_holder, slot_path
-from cnequity.orchestrator.run_lock import (
-    DAILY_INGESTION_LOCK,
-    EVENTS_INGESTION_LOCK,
-    INIT_JOB_LOCK,
-    is_run_locked,
-)
+from cnequity.ops.records import active_jobs, public_record
 from cnequity.orchestrator.run_window import (
     due_session,
     is_done,
@@ -29,23 +30,12 @@ from cnequity.orchestrator.run_window import (
     parse_run_at,
     pending_session,
 )
-from cnequity.orchestrator.scheduler_lock import lock_directory, scheduler_lock_holder
-from cnequity.serve.display import en, local
+from cnequity.serve.display import local
 from cnequity.sqlite_readonly import connect_readonly
-from cnequity.storage.key_checks import last_check
+from cnequity.storage.key_checks import key_usable, last_check
+from equitylake_core.runs import is_run_locked
 
-ENGINE_TEXT = {
-    DAILY_INGESTION_LOCK: N_(
-        "A daily update is running (all schedule groups share one ingest lock)."
-    ),
-    EVENTS_INGESTION_LOCK: N_("An event stream is running."),
-    INIT_JOB_LOCK: N_("An init is running."),
-}
-SCHEDULER_TEXT = {
-    "daily": N_("A scheduled daily update or closing catch-up is running."),
-    "events": N_("A scheduled event stream is running."),
-}
-
+logger = logging.getLogger(__name__)
 
 _TOML_AT = re.compile(r"\s*\(at line (\d+), column (\d+)\)\s*$")
 
@@ -93,99 +83,93 @@ def drift_blocker(drift: dict) -> str:
     )
 
 
-def engine_names(lock_class: str) -> tuple[str, ...]:
-    if lock_class == "ingest-daily":
-        return (DAILY_INGESTION_LOCK, INIT_JOB_LOCK)
-    if lock_class == "ingest-events":
-        return (EVENTS_INGESTION_LOCK, INIT_JOB_LOCK)
-    if lock_class in {"lake-write", "init"}:
-        return (DAILY_INGESTION_LOCK, EVENTS_INGESTION_LOCK, INIT_JOB_LOCK)
-    return ()
-
-
-def scheduler_names(lock_class: str) -> tuple[str, ...]:
-    if lock_class == "ingest-daily":
-        return ("daily",)
-    if lock_class == "ingest-events":
-        return ("events",)
-    if lock_class in {"lake-write", "init"}:
-        return ("daily", "events")
-    return ()
-
-
-def engine_blockers(config, lock_class: str) -> list[str]:
-    if config is None:
-        return []
-    return [
-        _(ENGINE_TEXT[name])
-        for name in engine_names(lock_class)
-        if is_run_locked(config.meta_root, name)
-    ]
-
-
-def scheduler_blockers(config, lock_class: str) -> list[str]:
-    if config is None:
-        return []
-    root = lock_directory(config)
-    return [
-        _(SCHEDULER_TEXT[name])
-        for name in scheduler_names(lock_class)
-        if scheduler_lock_holder(root, name)
-    ]
-
-
 def blockers(config, spec: OpSpec, *, storage_busy: bool, lock_class: str) -> list[str]:
     found: list[str] = []
-    from cnequity.file_lock import is_locked
-
     # The job reads the config file itself; started now it would work on a
     # lake other than the one every check below and the page are looking at.
     drift = config_drift(config)
     if drift:
         found.append(drift_blocker(drift))
-    if is_locked(slot_path(config)):
-        holder = live_holder(config)
-        if holder:
-            title = local(holder.get("title")) or holder.get("op")
-            found.append(_('The dashboard is running "{title}".').format(title=title))
-        else:
-            found.append(_("The dashboard is already running another task."))
-    found.extend(scheduler_blockers(config, lock_class))
-    found.extend(engine_blockers(config, lock_class))
     if storage_busy and lock_class != "read":
         found.append(_("Storage maintenance is running; wait for it to finish before starting."))
     return found
 
 
+def waits(config, lock_class: str, ahead=None) -> list[str]:
+    """What a job would wait for in the queue: console jobs and terminal commands.
+
+    *ahead*, the core's own list of the jobs it waits for, replaces the guess
+    from every active job (which would include the job itself once queued).
+    """
+    from cnequity.ops.executor import conflicts_between
+
+    if ahead is None:
+        shown = [
+            job
+            for job in active_jobs(config)
+            if conflicts_between(lock_class, str(job.get("lock_class") or ""))
+        ]
+    else:
+        shown = [public_record(config, job) for job in ahead]
+    return [
+        _('It waits for "{title}" to finish.').format(title=_job_title(job))
+        if job["state"] == "running"
+        else _('It waits behind the queued "{title}".').format(title=_job_title(job))
+        for job in shown
+    ]
+
+
+def _job_title(job: dict) -> str:
+    return local(job.get("title")) or job.get("command") or job.get("op") or job["job_id"]
+
+
+def _key_hint(key: str | None) -> str | None:
+    """The last four characters, enough to tell two keys apart and no more."""
+    if not key:
+        return None
+    key = str(key).strip()
+    return "…" + key[-4:] if len(key) >= 12 else "…"
+
+
 def source_status(config) -> dict:
-    """push2 pause, today's breakers, request counts, keys and failures per source.
+    """Today's breakers, request counts, keys and failures per source.
 
     ``readable`` is false when the breaker ledger cannot be read; the page
     still opens. ``requests`` holds the EastMoney host profiles the ledger
     counts. ``keys`` says whether each paid source has a credential, never the
     credential, and ``key_checks`` holds the last check of that credential
-    (see ``cnequity.storage.key_checks``). ``failures`` counts today's failed batches by the primary
-    source of their dataset.
+    (see ``cnequity.storage.key_checks``). ``failures`` counts today's failed batches by the
+    route for which evidence was recorded.
     """
     if config is None:
-        return {"push2_paused": False, "breakers": [], "readable": True}
-    paused = bool(getattr(config, "eastmoney_push2_paused", False))
+        return {"breakers": [], "readable": True}
     shown = {
-        "push2_paused": paused,
         "breakers": [],
+        # When each of them next lets a request through to test the host.
+        "breakers_until": {},
         "readable": True,
         "requests": {},
         "keys": {
-            "tushare": bool(getattr(config, "tushare_token", None)),
-            "ths_official": bool(getattr(config, "ths_official_api_key", None)),
+            keyed.id: bool(getattr(config, keyed.attr, None)) for keyed in KEYED_SOURCES.values()
         },
-        "key_checks": {
-            source: last_check(config, source) for source in ("tushare", "ths_official")
+        "key_checks": {source: last_check(config, source) for source in KEYED_SOURCES},
+        # env / file / inline / none — never the credential itself.
+        "key_origins": dict(getattr(config, "credential_origins", {}) or {}),
+        "key_hints": {
+            keyed.id: _key_hint(getattr(config, keyed.attr, None))
+            for keyed in KEYED_SOURCES.values()
+        },
+        "key_files": {keyed.id: str(keyed.default_key_file()) for keyed in KEYED_SOURCES.values()},
+        # Tushare's daily switch, and whether it is in effect right now.
+        "tushare_daily": {
+            "requested": bool(getattr(config, "tushare_daily", False)),
+            "active": bool(getattr(config, "tushare_daily", False))
+            and key_usable(config, "tushare"),
         },
         "failures": _failures_today(config),
     }
     try:
-        from cnequity.adapters.eastmoney.host_guard import status
+        from cnequity.sources.eastmoney_host_guard import resting_until, status
 
         ledger = status(config)
     except (OSError, ValueError):
@@ -194,8 +178,9 @@ def source_status(config) -> dict:
     for name, section in ledger.items():
         if not isinstance(section, dict):
             continue
-        if section.get("breaker"):
+        if section.get("breaker_state") == "open":
             shown["breakers"].append(name)
+            shown["breakers_until"][name] = resting_until(section).isoformat()
         if "requests" in section:
             shown["requests"][name] = {
                 "requests": int(section.get("requests") or 0),
@@ -205,41 +190,59 @@ def source_status(config) -> dict:
 
 
 def _failures_today(config) -> dict[str, dict]:
-    """Failed batches since Beijing midnight, grouped by their dataset's primary source."""
+    """Failed batches since Beijing midnight, grouped by recorded route evidence."""
     path = Path(config.manifest_path)
     if not path.exists():
         return {}
+    import json
     import sqlite3
     from contextlib import closing
     from datetime import time
-    from zoneinfo import ZoneInfo
 
-    from cnequity.domain.datasets import DATASETS
+    from cnequity.domain.market_time import SHANGHAI_TZ
 
     since = (
-        datetime.combine(shanghai_today(), time(0), tzinfo=ZoneInfo("Asia/Shanghai"))
+        datetime.combine(shanghai_today(), time(0), tzinfo=SHANGHAI_TZ)
         .astimezone(timezone.utc)
         .isoformat()
     )
     try:
         with closing(connect_readonly(path)) as conn:
+            columns = {column[1] for column in conn.execute("PRAGMA table_info(ingestion_batches)")}
+            routes = "source_routes_json" if "source_routes_json" in columns else "NULL"
             rows = conn.execute(
-                "SELECT dataset, COUNT(*) FROM ingestion_batches WHERE status = 'failed' "
-                "AND COALESCE(finished_at, started_at) >= ? GROUP BY dataset",
+                f"SELECT dataset, {routes}, COUNT(*) FROM ingestion_batches WHERE status = 'failed' "
+                f"AND COALESCE(finished_at, started_at) >= ? GROUP BY dataset, {routes}",
                 (since,),
             ).fetchall()
     except sqlite3.Error:
         return {}
     grouped: dict[str, dict] = {}
-    for dataset, count in rows:
-        spec = DATASETS.get(dataset)
-        source = getattr(spec, "primary_source", None) or "unknown"
-        entry = grouped.setdefault(source, {"batches": 0, "datasets": []})
+    for dataset, encoded, count in rows:
+        try:
+            evidence = json.loads(encoded) if encoded else {}
+        except (ValueError, TypeError):
+            evidence = {}
+        failed = (
+            [
+                name
+                for name, events in evidence.items()
+                if isinstance(events, list) and "failed" in events
+            ]
+            if isinstance(evidence, dict)
+            else []
+        )
+        source = failed[0] if len(failed) == 1 else "multiple" if failed else "unknown"
+        entry = grouped.setdefault(source, {"batches": 0, "datasets": set()})
         entry["batches"] += int(count)
-        entry["datasets"].append(dataset)
+        entry["datasets"].add(dataset)
     for entry in grouped.values():
-        entry["datasets"].sort()
+        entry["datasets"] = sorted(entry["datasets"])
     return grouped
+
+
+def _beijing_clock(stamp: str) -> str:
+    return shanghai_now(datetime.fromisoformat(stamp)).strftime("%m-%d %H:%M")
 
 
 def hints(config, spec: OpSpec, params: dict) -> list[str]:
@@ -263,18 +266,14 @@ def hints(config, spec: OpSpec, params: dict) -> list[str]:
                     ).format(daily_run_at=config.daily_run_at)
                 )
     sources = source_status(config)
-    if sources["push2_paused"]:
-        notes.append(
-            _("push2 is paused (config push2_paused); related datasets will degrade or be missing.")
-        )
     if not sources["readable"]:
         notes.append(_("Could not read the source circuit-breaker state."))
     else:
         for name in sources["breakers"]:
             notes.append(
                 _(
-                    "The {name} circuit breaker already tripped today; related requests will fail until tomorrow."
-                ).format(name=name)
+                    "The {name} circuit breaker is resting after refusals; related requests fail until {time} (Beijing time), when one request tests the source again."
+                ).format(name=name, time=_beijing_clock(sources["breakers_until"][name]))
             )
     if spec.id not in {"init.start", "init.resume", "diag.doctor"}:
         pending = incomplete_init(config)
@@ -284,9 +283,16 @@ def hints(config, spec: OpSpec, params: dict) -> list[str]:
                     "An init did not finish ({run_id}). Continuing init from the dashboard resumes it; this operation can still go ahead."
                 ).format(run_id=pending["run_id"])
             )
-    if lock_class_waits_for_compact(spec) and is_run_locked(config.meta_root, "compact"):
+    if lock_class_waits_for_compact(spec) and _lake_locked(config.meta_root):
         notes.append(_("The publish lock is held; the publish phase will queue and wait."))
     return notes
+
+
+def _lake_locked(meta_root) -> bool:
+    from cnequity.meta_layout import lake_dir
+    from equitylake_core.lock import is_locked, lake_lock_path
+
+    return is_locked(lake_lock_path(lake_dir(meta_root)))
 
 
 def lock_class_waits_for_compact(spec: OpSpec) -> bool:
@@ -307,13 +313,20 @@ def incomplete_init(config) -> dict | None:
     return {
         "run_id": row["run_id"],
         "status": row["status"],
-        "running": is_run_locked(config.meta_root, INIT_JOB_LOCK),
+        "running": is_run_locked(config.meta_root, str(row["run_id"])),
     }
 
 
 def lake_empty(config) -> bool:
     if config is None:
         return True
+    from cnequity.storage import revision_records
+    from cnequity.storage.revisions import is_lake_meta
+
+    if is_lake_meta(config.meta_root):
+        records = revision_records.records_for(config.meta_root)
+        return records is None or not any(records.current.values())
+    # A folder of Parquet that is not a lake is read as it is.
     curated = Path(config.curated_root)
     if not curated.exists():
         return True
@@ -323,59 +336,98 @@ def lake_empty(config) -> bool:
 def schedule_view(config) -> dict:
     if config is None:
         return {}
-    from cnequity.domain.datasets import _is_exchange_session
+    from cnequity.config.trial import refuses_daily_update
+    from cnequity.query.calendar import is_trading_day
 
     now = datetime.now(timezone.utc)
+    daily_off = refuses_daily_update(config)
     local = shanghai_now(now)
     today = shanghai_today(now)
     run_at = parse_run_at(config.daily_run_at)
-    due = due_session(now, run_at)
-    pending = pending_session(config, "daily", now)
+    due = due_session(now, run_at, config=config)
+    pending = None if daily_off else pending_session(config, "daily", now)
     return {
+        "daily_off": daily_off,
         "daily_run_at": config.daily_run_at,
         "stale_run_at": config.stale_run_at,
         "daily_due": due.isoformat() if due else None,
         "daily_pending": pending.isoformat() if pending else None,
         "daily_done": bool(due) and is_done(config.meta_root, "daily", due, config),
         "today": today.isoformat(),
-        "today_is_session": _is_exchange_session(today),
+        "today_is_session": is_trading_day(config, today),
         "before_daily_run_at": local.time() < run_at,
     }
 
 
-def occupancy(config, *, storage_busy: bool) -> dict:
-    holder = live_holder(config)
-    engines = []
-    schedulers = []
+_settled_lock = threading.Lock()
+_settled: dict[str, tuple[tuple, tuple]] = {}
+
+
+def _settled_state(config) -> tuple:
+    """``lake_empty``, ``incomplete_init`` and ``schedule_view``, kept per lake version.
+
+    Each reads the catalog, the manifest or the trading calendar, about a
+    second together, and every dashboard page asks for them. They change only
+    when the lake moves or the clock ticks over a minute (the daily window),
+    so that is the key.
+    """
+    key: tuple | None = None
     if config is not None:
-        engines = [
-            name
-            for name in (DAILY_INGESTION_LOCK, EVENTS_INGESTION_LOCK, INIT_JOB_LOCK)
-            if is_run_locked(config.meta_root, name)
-        ]
-        root = lock_directory(config)
-        schedulers = [name for name in ("daily", "events") if scheduler_lock_holder(root, name)]
-    # push2 pausing is reported once, through ``sources``; the status bar shows it.
+        from cnequity.storage.lake_version import lake_version
+
+        version = lake_version(config)
+        # A lake without a catalog yet changes without moving any of it.
+        if version[0] is not None:
+            key = (
+                str(config.data_root),
+                config.daily_run_at,
+                config.stale_run_at,
+                version,
+                int(time.time() // 60),
+            )
+            with _settled_lock:
+                hit = _settled.get(key[0])
+            if hit is not None and hit[0] == key:
+                return hit[1]
+    try:
+        empty = lake_empty(config)
+    except (OSError, RuntimeError, duckdb.Error):
+        logger.exception("could not read published lake revisions")
+        empty = None
+    value = (empty, incomplete_init(config), schedule_view(config))
+    if key is not None:
+        with _settled_lock:
+            if len(_settled) > 8:
+                _settled.clear()
+            _settled[key[0]] = (key, value)
+    return value
+
+
+def occupancy(config, *, storage_busy: bool) -> dict:
+    jobs = [
+        {
+            "job_id": job.get("job_id"),
+            "op": job.get("op"),
+            "title": job.get("title"),
+            "title_en": job.get("title_en"),
+            "state": job.get("state"),
+            "command": job.get("command"),
+            "lock_class": job.get("lock_class"),
+        }
+        for job in active_jobs(config)
+    ]
+    empty, init, schedule = _settled_state(config)
     notes: list[str] = []
     return {
-        "slot": (
-            {
-                "job_id": holder.get("job_id"),
-                "op": holder.get("op"),
-                "title": holder.get("title"),
-                "title_en": en(holder.get("title")),
-                "state": holder.get("state"),
-                "command": holder.get("command"),
-            }
-            if holder
-            else None
-        ),
-        "engine_locks": engines,
-        "scheduler_locks": schedulers,
+        # The job the page points to first: the newest running one, else the
+        # next to start. ``jobs`` lists every running and queued job.
+        "slot": jobs[0] if jobs else None,
+        "jobs": jobs,
+        "lake_write_locked": config is not None and _lake_locked(config.meta_root),
         "storage_busy": storage_busy,
-        "incomplete_init": incomplete_init(config),
-        "lake_empty": lake_empty(config),
-        "schedule": schedule_view(config),
+        "incomplete_init": init,
+        "lake_empty": empty,
+        "schedule": schedule,
         "sources": source_status(config),
         "hints": notes,
     }

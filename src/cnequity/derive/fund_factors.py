@@ -7,9 +7,21 @@ from datetime import date
 
 import polars as pl
 
+from cnequity.derive.factor_cache import load_caches
 from cnequity.domain.action_sessions import effective_session
+from cnequity.domain.symbols import is_reit_symbol
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 
 SOURCE = "derived_fund_actions"
+
+
+def unit_series() -> pl.DataFrame:
+    """The series of a fund no vendor publishes factors for, before its share events.
+
+    Sina serves none for REITs. A fund's factor moves on share conversions
+    only, so it starts at 1 and :func:`apply_fund_share_factors` adds the steps.
+    """
+    return pl.DataFrame({"trade_date": [date(1900, 1, 1)], "factor": [1.0]})
 
 
 def fund_share_series(
@@ -18,8 +30,9 @@ def fund_share_series(
     """Correct share-event steps, preserving every other vendor step.
 
     Input vendor factors must be the original series, never a repaired output.
-    Cash distributions do not change the fund unit multiplier. Events inside
-    a halt take effect on resumption; distinct conversions compose by product.
+    Cash distributions do not change the fund unit multiplier, so a vendor
+    step on a cash-only session is removed. Events inside a halt take effect
+    on resumption; distinct conversions compose by product.
     The first observed factor level is retained.
     """
     if (
@@ -44,26 +57,44 @@ def fund_share_series(
     if series.filter(~pl.col("factor").is_finite() | (pl.col("factor") <= 0)).height:
         raise ValueError("invalid vendor fund factor")
     first = series["trade_date"].min()
+    cash_terms = terms.filter(
+        (pl.col("_dividend").fill_null(0.0) != 0.0)
+        & (pl.col("_split").fill_null(1.0) == 1.0)
+        & (pl.col("_bonus").fill_null(0.0) == 0.0)
+        & (pl.col("_transfer").fill_null(0.0) == 0.0)
+        & (pl.col("_allotment").fill_null(0.0) == 0.0)
+    )
     terms = terms.filter(
         (pl.col("_split").fill_null(1.0) != 1.0)
         | (pl.col("_bonus").fill_null(0.0) != 0.0)
         | (pl.col("_transfer").fill_null(0.0) != 0.0)
     )
-    if terms.is_empty():
+    if terms.is_empty() and cash_terms.is_empty():
         return series, []
-    events = effective_session(
-        terms.with_columns(pl.lit("_").alias("symbol")),
-        series.with_columns(pl.lit("_").alias("symbol")),
+    events = (
+        effective_session(
+            terms.with_columns(pl.lit("_").alias("symbol")),
+            series.with_columns(pl.lit("_").alias("symbol")),
+        )
+        if not terms.is_empty()
+        else pl.DataFrame()
     )
     levels = dict(series.iter_rows())
     closes = dict(bars.select("trade_date", "close").iter_rows())
     dates = series["trade_date"].to_list()
     previous = dict(zip(dates[1:], dates[:-1], strict=True))
     following = dict(zip(dates[:-1], dates[1:], strict=True))
-    event_days = set(events["effective_session"].drop_nulls().to_list())
+    event_days = (
+        set(events["effective_session"].drop_nulls().to_list()) if not events.is_empty() else set()
+    )
     adjustments = {}
     findings = []
-    for key, group in events.partition_by("effective_session", as_dict=True).items():
+    share_groups = (
+        events.partition_by("effective_session", as_dict=True).items()
+        if not events.is_empty()
+        else ()
+    )
+    for key, group in share_groups:
         day = key[0]
         if day is None or day <= first:
             continue
@@ -132,14 +163,48 @@ def fund_share_series(
                     **relocation,
                 }
             )
+    if not cash_terms.is_empty():
+        cash_events = effective_session(
+            cash_terms.with_columns(pl.lit("_").alias("symbol")),
+            series.with_columns(pl.lit("_").alias("symbol")),
+        )
+        # Share corrections change later levels; judge the cash-day step on
+        # the series those corrections already produced.
+        scale = 1.0
+        corrected = {}
+        for day, factor in series.iter_rows():
+            scale *= adjustments.get(day, 1.0)
+            corrected[day] = factor * scale
+        for day in cash_events["effective_session"].drop_nulls().unique().to_list():
+            if day is None or day <= first or day in event_days or day in adjustments:
+                continue
+            prior = previous.get(day)
+            if prior is None or prior not in corrected or day not in corrected:
+                continue
+            actual = corrected[day] / corrected[prior]
+            if abs(actual - 1.0) * 10_000 <= tolerance_bps:
+                continue
+            adjustments[day] = 1.0 / actual
+            findings.append(
+                {
+                    "trade_date": str(day),
+                    "vendor_step": actual,
+                    "expected_step": 1.0,
+                    "correction": 1.0 / actual,
+                }
+            )
     if not adjustments:
         return series, findings
-    scale = 1.0
-    factors = []
-    for day, factor in series.iter_rows():
-        scale *= adjustments.get(day, 1.0)
-        factors.append(factor * scale)
-    return series.with_columns(pl.Series("factor", factors)), findings
+    adj_df = pl.DataFrame(
+        {"trade_date": list(adjustments.keys()), "_adj": list(adjustments.values())},
+        schema={"trade_date": pl.Date, "_adj": pl.Float64},
+    )
+    rebuilt = (
+        series.join(adj_df, on="trade_date", how="left")
+        .with_columns((pl.col("factor") * pl.col("_adj").fill_null(1.0).cum_prod()).alias("factor"))
+        .drop("_adj")
+    )
+    return rebuilt, findings
 
 
 def apply_fund_share_factors(
@@ -147,10 +212,7 @@ def apply_fund_share_factors(
 ) -> tuple[pl.DataFrame, list[dict]]:
     """Rebuild each touched fund from full raw history before selecting its slice."""
     from cnequity.derive.adj_factors import _action_terms
-    from cnequity.domain.canonical import dedupe_lazy_by_primary_key
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
     from cnequity.storage.instrument_catalog import load_curated_instruments
-    from cnequity.storage.read_context import read_root
 
     if out.is_empty():
         return out, []
@@ -171,7 +233,10 @@ def apply_fund_share_factors(
         return out, []
     action_symbols = (
         terms.filter(
-            (pl.col("_split") != 1.0) | (pl.col("_bonus") != 0.0) | (pl.col("_transfer") != 0.0)
+            (pl.col("_split") != 1.0)
+            | (pl.col("_bonus") != 0.0)
+            | (pl.col("_transfer") != 0.0)
+            | (pl.col("_dividend") != 0.0)
         )["symbol"]
         .unique()
         .to_list()
@@ -179,39 +244,48 @@ def apply_fund_share_factors(
     symbols = sorted(set(symbols) & set(action_symbols))
     if not symbols:
         return out, []
-    root = read_root(config, "daily_bars", read_context)
     bars = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(
-                root, partition_col="trade_date", symbols=symbols, traded_only=True, committed=False
-            ),
+        scan_dataset(
+            config,
             "daily_bars",
+            context=read_context,
+            partition_col="trade_date",
+            symbols=symbols,
+            traded_only=True,
+            canonical="daily_bars",
         )
         .select("symbol", "trade_date", "close")
         .collect()
     )
     if bars.is_empty():
         return out, []
-    stored_root = read_root(config, "adj_factors", read_context)
     stored = (
-        scan_parquet_root(stored_root, partition_col="trade_date", symbols=symbols, committed=False)
+        scan_dataset(
+            config, "adj_factors", context=read_context, partition_col="trade_date", symbols=symbols
+        )
         .filter(pl.col("adjust_type") == "hfq")
         .collect()
-        if dataset_has_parquet(stored_root, committed=False)
+        if has_dataset(config, "adj_factors", context=read_context)
         else pl.DataFrame()
     )
+    from cnequity.derive.stock_factors import _by_symbol, preserve_pending_steps
+
+    scope_by_sym = _by_symbol(scope)
+    stored_by_sym = _by_symbol(stored)
+    bars_by_sym = _by_symbol(bars)
+    terms_by_sym = _by_symbol(terms)
+    empty_bars = bars.clear()
+    empty_terms = terms.clear()
     corrected = []
     findings = []
+    originals = _by_symbol(load_caches(config, symbols))
     for symbol in symbols:
-        path = config.meta_root / "adj_factors_cache" / f"{symbol.replace('.', '_')}_hfq.parquet"
-        raw = pl.read_parquet(path).select("trade_date", "factor") if path.exists() else None
-        if raw is not None and raw.is_empty():
-            findings.append({"symbol": symbol, "reason": "original vendor factors unavailable"})
-            continue
+        raw = unit_series() if is_reit_symbol(symbol) else originals.get(symbol)
+        published = stored_by_sym.get(symbol, pl.DataFrame())
         if raw is None:
-            parts = [scope.filter(pl.col("symbol") == symbol)]
-            if not stored.is_empty():
-                parts.insert(0, stored.filter(pl.col("symbol") == symbol))
+            parts = [scope_by_sym[symbol]] if symbol in scope_by_sym else []
+            if not published.is_empty():
+                parts.insert(0, published)
             available = pl.concat(parts, how="diagonal_relaxed")
             sources = (
                 set(available["source"].drop_nulls().to_list())
@@ -224,20 +298,15 @@ def apply_fund_share_factors(
                 findings.append({"symbol": symbol, "reason": "original vendor factors unavailable"})
                 continue
             raw = available.unique("trade_date", keep="last").select("trade_date", "factor")
-        published = (
-            stored.filter(pl.col("symbol") == symbol) if not stored.is_empty() else pl.DataFrame()
-        )
         if (start or end) and not published.is_empty() and SOURCE in published["source"].to_list():
             raw = published.select("trade_date", "factor")
         series, events = fund_share_series(
-            bars.filter(pl.col("symbol") == symbol),
+            bars_by_sym.get(symbol, empty_bars),
             raw,
-            terms.filter(pl.col("symbol") == symbol),
+            terms_by_sym.get(symbol, empty_terms),
             tolerance_bps=config.adj_factors_crosscheck_tolerance_bps,
         )
         findings.extend({"symbol": symbol, **event} for event in events)
-        from cnequity.derive.stock_factors import preserve_pending_steps
-
         series = preserve_pending_steps(series, published, events, SOURCE)
         if any("correction" in event for event in events):
             corrected.append(series.with_columns(pl.lit(symbol).alias("symbol")))

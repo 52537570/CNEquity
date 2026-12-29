@@ -25,8 +25,7 @@ def _lake(tmp_path, runs: list[tuple[str, str, int]]) -> Config:
     for index, (job, status, ago) in enumerate(runs):
         started = (NOW - timedelta(minutes=ago)).strftime("%Y-%m-%dT%H:%M:%S")
         con.execute(
-            "insert into ingestion_runs (run_id, job_name, status, started_at, error_message)"
-            " values (?, ?, ?, ?, ?)",
+            "insert into runs (run_id, job, status, started_at, error) values (?, ?, ?, ?, ?)",
             (f"run-{index}", job, status, started, "[Errno 61] Connection refused"),
         )
     con.commit()
@@ -67,6 +66,16 @@ def test_a_recovery_ends_it(tmp_path):
 def test_two_misses_are_a_bad_minute_not_an_outage(tmp_path):
     cfg = _lake(tmp_path, [("events:news_wire", "degraded", ago) for ago in (30, 15)])
 
+    assert degraded_job_findings(cfg, now=NOW) == []
+
+
+def test_recent_run_window_and_threshold_come_from_the_alert_policy(tmp_path):
+    cfg = _lake(tmp_path, [("events:news_wire", "degraded", ago) for ago in (90, 15)])
+    cfg.run_failure_streak = 1
+    cfg.run_failure_window_hours = 1
+    (finding,) = degraded_job_findings(cfg, now=NOW)
+    assert (finding["streak"], finding["window_hours"]) == (1, 1)
+    cfg.run_failure_streak = 0
     assert degraded_job_findings(cfg, now=NOW) == []
 
 

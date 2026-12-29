@@ -8,6 +8,7 @@ from pathlib import Path
 import polars as pl
 
 from cnequity.config import Config
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 from cnequity.steps.bars import index_history
 
 
@@ -26,7 +27,7 @@ def repair_deep_history_ths_official(
 ) -> dict:
     """Re-source the 2005-2015 block from the licensed peer instead of the scraper.
 
-    This is **switching**, not routing (see docs/zh/reference/cli.md for explicit source repair):
+    This is **switching**, not routing (see docs/zh/operations/cli-surface.md for explicit source repair):
     4,403,582 rows already have a canonical owner, so nothing here happens on a
     schedule and ``dry_run`` defaults to true. A caller has to ask twice.
 
@@ -67,11 +68,9 @@ def repair_deep_history_ths_official(
     Undisputed rows switch regardless — no value to protect, only provenance to
     improve.
     """
-    from cnequity.adapters.ths_official import SOURCE as THS_SOURCE
-    from cnequity.adapters.ths_official import client_from_config
-    from cnequity.adapters.ths_official.bars import HISTORY_FLOOR, fetch_daily_bars
-    from cnequity.domain.canonical import dedupe_lazy_by_primary_key
-    from cnequity.query.parquet_scan import scan_parquet_root
+    from cnequity.datasets.daily_bars.ths_official import HISTORY_FLOOR, fetch_daily_bars
+    from cnequity.sources.ths_official import SOURCE as THS_SOURCE
+    from cnequity.sources.ths_official import client_from_config
     from cnequity.steps.http_common import write_fetched
 
     if start < HISTORY_FLOOR:
@@ -80,11 +79,14 @@ def repair_deep_history_ths_official(
     if client is None:
         return {"status": "skipped", "reason": "no api key", "rows_written": 0}
 
-    root = config.curated_root / "daily_bars"
     existing = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(root, partition_col="trade_date", start=start, end=end),
+        scan_dataset(
+            config,
             "daily_bars",
+            partition_col="trade_date",
+            start=start,
+            end=end,
+            canonical="daily_bars",
         )
         .filter(pl.col("source") == "ths")
         .select("symbol", "trade_date", "open", "high", "low", "close", "volume", "amount")
@@ -223,11 +225,10 @@ def snapshot_daily_bars_ths_official(
     arbitrate the days the two incumbents already disagree on, not to mirror the
     market.
     """
-    from cnequity.adapters.ths_official import SOURCE as THS_SOURCE
-    from cnequity.adapters.ths_official import client_from_config
-    from cnequity.adapters.ths_official.bars import fetch_daily_bars
+    from cnequity.datasets.daily_bars.ths_official import fetch_daily_bars
     from cnequity.domain.schemas import data_version_for, with_provenance
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+    from cnequity.sources.ths_official import SOURCE as THS_SOURCE
+    from cnequity.sources.ths_official import client_from_config
     from cnequity.storage.source_snapshots import SnapshotStore
 
     if not getattr(config, "ths_official_verify_enabled", True):
@@ -237,18 +238,16 @@ def snapshot_daily_bars_ths_official(
         return {"rows_written": 0, "status": "skipped", "reason": "no api key"}
 
     if symbols is None:
-        root = config.curated_root / "daily_bars"
-        if not dataset_has_parquet(root):
+        if not has_dataset(config, "daily_bars"):
             client.close()
             return {"rows_written": 0, "status": "skipped", "reason": "no daily_bars"}
         # Stocks only. `/api/a-share/prices/historical` refuses an ETF outright
         # (`code=1002`), and ranking `daily_bars` by turnover puts ETFs at the
         # top — an unfiltered sample of 200 lost 42 to that before this guard.
         tradable = None
-        inst_root = config.curated_root / "instruments"
-        if dataset_has_parquet(inst_root):
+        if has_dataset(config, "instruments"):
             tradable = (
-                scan_parquet_root(inst_root)
+                scan_dataset(config, "instruments")
                 .filter((pl.col("asset_type") == "stock") & pl.col("delist_date").is_null())
                 .select("symbol")
                 .collect()
@@ -257,7 +256,9 @@ def snapshot_daily_bars_ths_official(
             )
         # The most traded names: a thin stock's disagreement is usually an empty
         # auction rather than a data defect, and says little about either vendor.
-        liquid = scan_parquet_root(root, partition_col="trade_date", start=start, end=end)
+        liquid = scan_dataset(
+            config, "daily_bars", partition_col="trade_date", start=start, end=end
+        )
         if tradable:
             liquid = liquid.filter(pl.col("symbol").is_in(tradable))
         symbols = (

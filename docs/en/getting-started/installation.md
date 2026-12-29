@@ -1,147 +1,46 @@
-# Installation and upgrades
+# Install and upgrade
 
-Most users can install from PyPI; clone the source only to modify code, use the repository's operations scripts or build the docs.
+Install and confirm the version with two commands; if you are upgrading an existing lake, look up the target version in the table below.
 
-## System requirements
-
-| Item | Requirement |
-|---|---|
-| Python | 3.11 or later; for versions covered by CI, see [Upgrades and feedback](#upgrades-and-compatibility) |
-| OS | macOS, Linux, Windows; native x86-64 Windows paths and file locks are covered by CI, 32-bit and ARM64 Windows are not verified |
-| Network | Real ingestion needs access to TDX and the relevant HTTP sources; after installation, sample can be used to verify offline |
-| Disk | Grows with security scope, history depth, frequency, raw archive and retained versions; leave extra room for staging / snapshots |
-
-## Install from PyPI
-
-Running in a dedicated Python environment is recommended:
+Use Python 3.11 or newer on macOS, Linux, or Windows. The package installs DuckDB 2.0 or newer as a dependency. Real collection requires access to the configured upstream sources. The [offline sample](quickstart.md#offline-sample) verifies installation and querying. On a machine with little memory or disk, read [Machines with little memory or disk](configuration.md#small-machines) first.
 
 ```bash
 python -m pip install cnequity
 cne --version
-cne doctor
 ```
 
-A single install includes all runtime Python dependencies; **no extras are needed**. Optional sources still need their config switch, applicable credentials or an external runtime; having the dependencies installed does not mean a source is reachable or that you have access to it.
+To develop the software, install from the [source repository](https://github.com/rootSunc/CNEquity) with `python -m pip install -e ./src/equitylake_core -e .` (the lake engine, `equitylake-core`, is a separate distribution in the same repository), or just `uv sync`. `pip install .` of the repository root resolves the pinned engine from PyPI, so that engine version must already be published. Published packages include the dashboard bundle.
 
-Next, go straight to the [Quickstart](quickstart.md) and run `cne init`.
+## Choose the upgrade instructions {#upgrades-and-compatibility}
 
-### Windows paths
+Check the installed version with `cne --version`. Read the target version's [release notes](https://github.com/rootSunc/CNEquity/releases) and [dataset migrations](https://github.com/rootSunc/CNEquity/tree/main/contracts/migrations). The software, dataset schemas, and published data revisions are versioned independently.
 
-Use `cne` under PowerShell / cmd as well. For example, to put the production lake on drive D:
-
-```powershell
-cne config create --data-root D:/cnequity
-cne init
-```
-
-The generator handles TOML path escaping. PowerShell 5.1 does not support `&&`, so run the commands one line at a time.
-
-## Install from source
-
-The repository's main branch may be ahead of the stable PyPI release; to use features on main that are not yet released, install from source and record the commit.
-
-```bash
-git clone https://github.com/rootSunc/CNEquity.git
-cd CNEquity
-python -m venv .venv
-```
-
-Activate the environment (pick the one for your OS):
-
-```bash
-# macOS / Linux
-source .venv/bin/activate
-```
-
-```powershell
-# Windows PowerShell
-.\.venv\Scripts\Activate.ps1
-```
-
-Then install:
-
-```bash
-python -m pip install --upgrade pip
-pip install -e . --group dev
-```
-
-`--group` requires pip 25.1+. You can also use `uv sync` to install the repository's locked environment and then run commands with `uv run cne ...`.
-
-The hexin-v token path for THS public pages also needs the Deno executable; without it, that path fails with an explicit error. It is not a prerequisite for the basic TDX demo; for details, see `adapters/ths/hexin.py`.
-
-Node/npm is needed only to modify the dashboard source; the published package already ships the static assets, see the [frontend notes](https://github.com/rootSunc/CNEquity/blob/main/frontend/README.md). For the documentation tooling, additionally run `pip install -r docs/requirements.txt`.
-
-## Generate the production config
-
-`cne init` generates the default config automatically when it does not exist, so in most cases this separate step is unnecessary. If you want to change settings such as the data directory before initializing, run first:
-
-```bash
-cne config create
-```
-
-It writes the per-user `~/.config/cnequity/config.toml` by default (or `configs/cnequity.toml` when the current directory already has one) and converts `data.root` to an absolute path; the file holds only `extends = "builtin"` and the data directory, and every other setting comes from the built-in defaults (a conservative `workers=1` on macOS / Windows). You can also add `--data-root /abs/path/to/lake` when creating it for the first time.
-
-Copying the template directly skips path resolution and platform adjustments, so prefer the generator command. A config that extends the defaults picks up new schedule steps on upgrade; for an older full config, add them with `cne config upgrade`, or convert it once with `cne config upgrade --minimize`. Personal configs, credentials and data directories should not be committed to the repository.
-
-## Upgrade an existing installation
-
-```bash
-pip install --upgrade cnequity
-cne config upgrade
-cne migrate            # preview owed data migrations; then cne migrate --apply
-```
-
-A config that extends the built-in defaults (`extends = "builtin"`) needs no change, and this command reports nothing to do. For an older full config, `cne config upgrade` adds the schedule steps and schedule groups introduced by the new version, backs up the original file first, and validates after writing; `--minimize` instead rewrites it to extend the defaults. First read the target version's [changelog](../changelog.md) and [Upgrades and feedback](#upgrades-and-compatibility) to confirm whether a data migration is needed. Do not use `config create --force` in place of a config upgrade.
-
-The old `tdx` / `macro` / `nlp` and other extras have been removed. Unit or schema migrations for past versions should be run according to the corresponding release notes; scripts meant for an old lake must not be reapplied to a new lake. The current `httpx` constraint is `>=0.25`; the actual installed version is resolved by the environment and cannot be inferred as a fixed version from the install command.
-
-## Dependencies and diagnostics
-
-| Dependency | Purpose |
+| Target | Lake upgrade entry point |
 |---|---|
-| Polars / PyArrow / DuckDB | Data processing, Parquet, SQL |
-| httpx / curl_cffi | HTTP source access |
-| Baostock | Valuation, historical ST, delisted-bar backfill |
-| pandas / openpyxl / xlrd | XLS/XLSX source parsing |
-| NumPy / pypdf / SnowNLP | Options calculations, issuer announcement text, optional sentiment scoring |
-| FastAPI / Uvicorn / Click | Dashboard server and CLI |
+| 0.28.0 | Run `cne upgrade --apply` once after upgrading: `trading_status` moves from one file per month to one per year (rows unchanged, about 1.5 minutes); the catalog is backed up and the pre-upgrade snapshot held first, and daily runs continue until then. Fast news now comes from Sina; news missed since 13 November can be backfilled from THS for the last ~25 days with `cne backfill news_headlines --start … --end …`, while 5–9 November cannot be recovered. `news_breaker` and `news_breaker_strikes` under `[sources.eastmoney]` no longer have an effect and can be removed. |
+| 0.29.0 | Run `cne upgrade --apply` once after upgrading: it publishes the delisting evidence strict research profiles check into the lake as the `delisting_evidence` dataset. `pip install -U cnequity` also installs the lake engine `equitylake-core`. `cne repair` `status-traded`, `stock-listing-dates`, `fund-volume` and `corporate-action-gaps` are gone and now run in daily maintenance; remove them from scripts. `cne run daily` and `cne backfill` still work and suggest `cne sync`. Maintenance merges the small files of partitions that ended more than 35 days ago; its first run on an existing lake takes longer than usual. If the operations page kept every start button disabled with “a scheduled daily update or closing catch-up is running” while nothing ran (#78), upgrading clears it; no lock needs deleting by hand. |
+| 0.30.0 | This release has no lake migration to run by hand. `pip install -U cnequity` installs the lake engine `equitylake-core` 0.3.3. Wait for any running `cne` process, including the old timer and old `cne serve` jobs, to finish, then run `cne schedule install` again. Bare `cne derive` only lists targets; publishing needs a name. A `degraded` derive now exits non-zero. Update scripts that depended on either behaviour. The first daily run after upgrading re-derives the last 45 days of `industry_index` and `market_breadth`. The optional `quote_snapshots` dataset stays off unless you enable it. |
+| 0.31.0 | This release has no lake migration to run by hand. `pip install -U cnequity` installs the lake engine `equitylake-core` 0.4.0. If an existing lake has Beijing daily bars for only the last session, run `cne backfill daily_bars --start <the lake's start date>` to fill them. A daily run or event stream exits 1 when a dataset was not fetched, and `cne status --datasets --gate` lets only the core datasets decide the result by default. Update scripts that depended on the old exit code or gate. |
+| 0.32.0 | This release has no lake migration to run by hand. `pip install -U cnequity` installs the lake engine `equitylake-core` 0.4.1. On macOS, run `cne schedule install` again so existing scheduled tasks are no longer throttled on CPU and disk I/O. Default TDX concurrency rises to 16 with a 20 ms interval, and `fetch_workers` under `[minute_bars]` and `[trade_ticks]` is now unset by default (using the TDX in-flight cap); raise `[tdx_protocol].min_interval_ms` back to 100 if servers throttle or time out. Configs that list explicit group steps instead of using `extends = "builtin"` can run `cne config upgrade` to add new steps such as `etf_shares` and `convertible_bonds`. Existing lakes can optionally backfill new history: `cne backfill etf_shares --start 2012-01-04` for ETF shares, `cne repair index-snapshots --refresh-sources --apply` for the five CSI indices, `cne backfill instruments` followed by `daily_bars` for public REITs, STAR bond ETFs and STAR LOFs, and `cne backfill valuation_metrics --start 2001-01-01 --end 2015-12-31` for pre-2016 delisted valuations. |
+| Other versions | Use the matching release notes. When skipping releases, check each intervening version for compatibility changes. |
 
-The TDX wire-protocol client is bundled with the package; there is no need to install the TDX desktop software. `pyproject.toml` is the authority for dependency constraints. `cne doctor` is an offline diagnostic; for real source connectivity, use a source-scoped probe, see [Source health](../operations/source-health.md).
+??? note "0.24.0–0.27.0"
 
-Next: [Quickstart](quickstart.md) → [Initialization](initialization.md) → [Configuration reference](configuration.md).
+    | Target | Lake upgrade entry point |
+    |---|---|
+    | 0.24.0 | See the [0.24.0 release notes](https://github.com/rootSunc/CNEquity/releases/tag/v0.24.0). This release added no required routine data migrations. Use `cne migrate` to preview any migrations the lake still owes from older releases. |
+    | 0.25.0 | See [Upgrade to 0.25.0](upgrade-0.25.md) and use `cne upgrade`. An existing lake may refuse write commands until it is upgraded. New production lakes use the lake catalog from the start. The 0.25.x series is the last that upgrades lakes built by 0.24.0 or earlier. |
+    | 0.26.0 | A lake that finished the 0.25 upgrade has no new required migration. A lake built before 0.25.0 that never finished that upgrade cannot be upgraded by this release: install 0.25.x, run `cne upgrade --apply`, then upgrade to 0.26.0. |
+    | 0.27.0 | No migration to run by hand. On the first write, the catalog's revision tables gain their new columns; existing revisions are unchanged. Factor diagnostic snapshots are rebuilt on the next `cne repair adj_factors`, whose batched resume starts over once, and the first daily run after the upgrade recomputes all of `option_greeks`, then only new sessions. Remove `northbound_flows` and `futures_minute_bars` from any daily group when told to; the minute-bar settings under `[futures]` no longer have an effect. An empty `<data root>/raw` folder in an existing lake can be deleted. |
 
-## Upgrades and compatibility {#upgrades-and-compatibility}
-Before upgrading, record `cne --version`, read the [changelog](../changelog.md), and back up your config and any data you need to keep long term. Installation methods are described above.
+## Upgrade to 0.25.0 {#cne-upgrade}
 
-### Software and data versions
+0.25.0 changes how data is stored; an existing lake needs one run of `cne upgrade --apply`. The 0.25.x series is the last that upgrades lakes built by 0.24.0 or earlier. Preparation, steps, what the migrations do and what changes afterwards are in [Upgrade to 0.25.0](upgrade-0.25.md).
 
-Software version, dataset schema version and data revision mean different things. A software upgrade does not mean historical data has been migrated; a data correction does not necessarily change the schema.
+## Next steps {#next}
 
-0.x minor versions may contain documented compatibility changes. Changes to fields, units, primary keys or historical semantics are governed by the migration notes for the corresponding version; do not keep concatenating data just because the column names are the same.
-
-### Upgrade steps
-
-1. Check the new version's scope, known limitations and migration requirements.
-2. After updating the software, run `cne config upgrade`: it adds the schedule steps and schedule groups introduced by the new version to your local config, backs up the original file automatically, and leaves credentials, paths and other settings untouched. Add `--dry-run` to preview the changes first; use `cne config diff` for the full diff.
-3. Run `cne migrate` to preview owed data migrations, then `cne migrate --apply`, and check the status and quality reports.
-4. Verify the definitions of key data with your existing queries, then re-enable scheduled tasks.
-
-Migration notes are in the repository's [contracts/migrations](https://github.com/rootSunc/CNEquity/tree/main/contracts/migrations); for common tools, see [Operations scripts](../operations/scripts.md). Rolling back the software does not necessarily roll back migrated data; when restoring, check config, software and data versions together.
-
-### Storage cleanup
-
-`cne run clean` previews staging, source snapshots, logs, stale run locks and historical versions first. An interactive terminal then confirms each kind separately: historical generations, compacted staging that is not in use, logs, source snapshots and run locks. The generation currently in use and staging that is still in use are never deleted automatically. `--dry-run`, a pipe and a scheduled script do not ask, so the existing timers still free nothing. In the preview the actual-deletion fields and `bytes_freed` are empty or 0; candidate sizes are in `logical_bytes_selected`. `--force` only widens the preview scope; an explicit `--reconcile-runs` still modifies run state.
-
-After upgrading, `cne backfill` and `cne run daily` keep the newest 5 generations per dataset ([`[storage.retention].keep_generations`](configuration.md#storage-retention)). Older generation directories are removed when nothing retains them, without the web confirmation. A version that only merged files, with the rows unchanged, does not use up one of the 5 places. To keep an older generation, `cne storage hold` it first, or set the value to `0`. An interactive `cne run clean` also deletes after confirmation, using its own `--keep-revision-generations`.
-
-Physical deletion lives at `#/storage` in `cne serve`. The page first lists the historical versions that can be deleted, summarized by dataset. You can select historical versions beyond the kept generations, as well as versions among the kept generations that are not the current pointer. The current version, versions still referenced, manually retained versions, and items missing a receipt or archive cannot be selected. The confirmation form requires checking that the action is irreversible and that external tasks have been stopped; then click permanent delete. Afterwards it lists the deleted versions, their logical size, and free disk space before and after deletion; logical size is not the space actually freed.
-
-The CLI offers no physical deletion: `cne storage plan` only previews what automatic retention would delete. The operator must first stop external queries, other services and ingestion scheduling. The dashboard pauses its own reads but does not stop external processes for you. The page also lists staging runs. Terminal runs with recorded successful compaction and no incomplete batches can be selected for deletion. Confirmation rechecks holds, run locks, status and file fingerprints and processes only the reviewed list. Interrupted deletions can be reviewed again and resumed. Failed or incomplete batches, runs without compaction and orphan staging remain protected; age alone does not permit eviction. Source snapshots and logs remain report-only, with no web deletion.
-
-After upgrading, restart serve to load the new routes and safeguards. For detailed constraints, see [version lifecycle commands](../reference/cli.md#cne-storage).
-
-Archived original directories also have their own observation period. A full snapshot carries the retention basis and external dependency declarations, and rebinds references after restore; incremental packages involving lifecycle registration are rejected for now, so use a full snapshot instead. Neither archives nor snapshots automatically lift existing protections.
-
-### Reporting issues
-
-In [Issues](https://github.com/rootSunc/CNEquity/issues), provide the version, a redacted config excerpt, a minimal reproduction and the error message. Do not upload credentials, your personal lake, full run logs or private experiment notes. For security issues, see [SECURITY.md](https://github.com/rootSunc/CNEquity/blob/main/SECURITY.md).
+| Goal | Read |
+|---|---|
+| Run the first query offline, then build a real lake | [Quickstart](quickstart.md) |
+| Set the data root, resources and collection scope | [Configuration reference](configuration.md) |
+| Upgrade from 0.24.0 or earlier | [Upgrade to 0.25.0](upgrade-0.25.md) |

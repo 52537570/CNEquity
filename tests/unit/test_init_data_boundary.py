@@ -102,10 +102,11 @@ def test_automatic_recovery_is_specific_to_init(tmp_path, monkeypatch, job):
 
     monkeypatch.setattr(
         "cnequity.orchestrator.engine.get_step",
-        lambda name: StepEntry(fn=lambda *a: {"rows_written": 0}, group="core"),
-    )
-    monkeypatch.setattr(
-        engine, "_recover_init_delisted_bars", lambda *a: pytest.fail("unexpected auto recovery")
+        lambda name: StepEntry(
+            fn=lambda *a: {"rows_written": 0},
+            group="core",
+            init_prelude=lambda *a: pytest.fail("unexpected auto recovery"),
+        ),
     )
     assert engine.run_step("daily_bars", date(2026, 9, 30), run_id)["status"] == "success"
 
@@ -116,17 +117,17 @@ def test_init_recovery_failure_stops_daily_fetch(tmp_path, monkeypatch):
     run_id = engine.manifest.start_run("init", {})
     from cnequity.orchestrator.registry import StepEntry
 
-    monkeypatch.setattr(
-        "cnequity.orchestrator.engine.get_step",
-        lambda name: StepEntry(
-            fn=lambda *a: pytest.fail("daily fetch ran after failure"), group="core"
-        ),
-    )
-
     def fail(*args):
         raise RuntimeError("unresolved delisted target")
 
-    monkeypatch.setattr(engine, "_recover_init_delisted_bars", fail)
+    monkeypatch.setattr(
+        "cnequity.orchestrator.engine.get_step",
+        lambda name: StepEntry(
+            fn=lambda *a: pytest.fail("daily fetch ran after failure"),
+            group="core",
+            init_prelude=fail,
+        ),
+    )
     result = engine.run_step("daily_bars", date(2026, 9, 30), run_id)
     assert result["status"] == "failed"
     assert "unresolved delisted target" in result["error"]
@@ -134,7 +135,6 @@ def test_init_recovery_failure_stops_daily_fetch(tmp_path, monkeypatch):
 
 def test_default_init_completes_with_current_status_and_index_history(tmp_path, monkeypatch):
     from cnequity.orchestrator import engine as module
-    from cnequity.orchestrator.init_phases import DEFAULT_INIT_PHASES
     from cnequity.orchestrator.registry import StepEntry
 
     cfg = Config(data_root=tmp_path / "data")
@@ -158,7 +158,13 @@ def test_default_init_completes_with_current_status_and_index_history(tmp_path, 
     monkeypatch.setattr(module, "get_step", get_step)
     result = engine.run_init_phases(date(2026, 9, 30))
     assert result["status"] == "success"
-    assert [phase["phase"] for phase in result["phases"]] == DEFAULT_INIT_PHASES
+    assert [phase["steps"] for phase in result["phases"]] == [
+        ["instruments", "trading_calendar"],
+        ["daily_bars"],
+        ["corporate_actions", "index_bars", "trading_status"],
+        ["compact", "derive_adj_factors", "derive_industry_index", "audit"],
+        ["trading_status_derive", "compact"],
+    ]
     assert index_flags == [True]
     assert seen == [(False, "trading_status", date(2026, 9, 30))]
 

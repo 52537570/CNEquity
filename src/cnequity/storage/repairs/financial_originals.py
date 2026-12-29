@@ -2,38 +2,35 @@
 
 import json
 from datetime import datetime, timezone
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import httpx
 import polars as pl
 
-from cnequity.adapters.cninfo.announcements import (
+from cnequity.datasets.announcement_index.cninfo_query import (
     _announcement_batch,
     _pagination_total_pages,
     _pagination_total_records,
     post_with_retry,
 )
-from cnequity.adapters.cninfo.financial_originals import (
+from cnequity.datasets.financial_statement_items.cninfo_originals import (
     original_report_notice,
     parse_annual_pdf,
     parse_report_pdf,
     report_query,
 )
-from cnequity.adapters.cninfo.payment_notices import _get, _stock_directory
-from cnequity.domain.contracts import contract_fingerprint, dataset_contract
+from cnequity.datasets.payment_dates.cninfo import _get, _stock_directory
+from cnequity.domain.financial_statements import EVIDENCE_ORIGINAL_FILING, VINTAGE_DATA_VERSION
 from cnequity.domain.market_time import SHANGHAI_TZ
-from cnequity.domain.schemas import data_version_for, with_provenance
+from cnequity.domain.schemas import with_provenance
 from cnequity.domain.symbols import is_all_a_symbol
-from cnequity.file_lock import lake_mutation_lock
-from cnequity.quality.publication import check_repair_publication
-from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
-from cnequity.storage.atomic import write_json_atomic
-from cnequity.storage.parquet import StagingWriter, compact_dataset
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
+from cnequity.storage.lake_write import planned_on
 from cnequity.storage.raw_archive import RawPayloadArchive
 from cnequity.storage.read_context import ReadContext
+from cnequity.storage.repairs.publish import publish_staged
 from cnequity.storage.revisions import RevisionStore
+from equitylake_core.files import write_json_atomic
 
 QUERY_URL = "https://www.cninfo.com.cn/new/hisAnnouncement/query"
 PDF_ROOT = "https://static.cninfo.com.cn/"
@@ -51,10 +48,10 @@ _FACT_FIELDS = [
 ]
 
 
-def _novel_originals(rows, root):
-    if rows.is_empty() or not dataset_has_parquet(root, committed=False):
+def _novel_originals(config, rows, context):
+    if rows.is_empty() or not has_dataset(config, DATASET, context=context):
         return rows
-    existing = scan_parquet_root(root, committed=False)
+    existing = scan_dataset(config, DATASET, context=context)
     if not set(_FACT_FIELDS + ["observed_at"]) <= set(existing.collect_schema().names()):
         return rows
     known = (
@@ -168,11 +165,10 @@ def repair_financial_originals(
         config, (DATASET, "instruments") if all_stocks else (DATASET,), {}
     )
     if all_stocks:
-        catalog = context.roots["instruments"]
-        if not dataset_has_parquet(catalog, committed=False):
+        if not has_dataset(config, "instruments", context=context):
             raise ValueError("all_stocks requires an instrument catalogue")
         symbols = (
-            scan_parquet_root(catalog, committed=False)
+            scan_dataset(config, "instruments", context=context)
             .filter(pl.col("asset_type").is_in(["stock", "cdr"]))
             .select("symbol")
             .unique()
@@ -185,11 +181,10 @@ def repair_financial_originals(
             raise ValueError(f"not a supported stock symbol: {symbol}")
     if refresh_sources and not config.sources.get("cninfo", False):
         raise ValueError("cninfo source disabled")
-    root = context.roots[DATASET]
     done = set()
-    if not reparse and dataset_has_parquet(root, committed=False):
+    if not reparse and has_dataset(config, DATASET, context=context):
         done = set(
-            scan_parquet_root(root, committed=False)
+            scan_dataset(config, DATASET, context=context)
             .filter((pl.col("source") == "cninfo_original") & pl.col("symbol").is_in(symbols))
             .select("symbol", "report_period")
             .unique()
@@ -297,9 +292,12 @@ def repair_financial_originals(
                 day = published.astimezone(SHANGHAI_TZ).date()
                 rows = pl.DataFrame([{**r, "announce_date": day} for r in parsed])
                 rows = with_provenance(
-                    rows, source="cninfo_original", data_version=data_version_for(DATASET)
+                    rows, source="cninfo_original", data_version=VINTAGE_DATA_VERSION
                 )
                 rows = rows.with_columns(
+                    pl.lit("consolidated").alias("consolidation"),
+                    pl.lit("original").alias("vintage_kind"),
+                    pl.lit(EVIDENCE_ORIGINAL_FILING, dtype=pl.Int8).alias("evidence"),
                     pl.lit(captured_at).alias("fetched_at"),
                     pl.lit(captured_at).alias("observed_at"),
                     pl.lit(published).alias("source_published_at"),
@@ -309,7 +307,7 @@ def repair_financial_originals(
             except (OSError, ValueError, RuntimeError, httpx.HTTPError) as exc:
                 failures.append({"symbol": symbol, "year": year, "error": str(exc)})
     parsed_rows = pl.concat(frames) if frames else None
-    incoming = _novel_originals(parsed_rows, root) if parsed_rows is not None else None
+    incoming = _novel_originals(config, parsed_rows, context) if parsed_rows is not None else None
     report = {
         "applied": False,
         "rows": incoming.height if incoming is not None else 0,
@@ -328,49 +326,28 @@ def repair_financial_originals(
     }
     if not apply or incoming is None or incoming.is_empty():
         return report
-    with lake_mutation_lock(config.meta_root):
+    with planned_on(config):
         store = RevisionStore(config.meta_root, config.curated_root, config.derived_root)
-        store.ensure_current(DATASET)
         context = ReadContext.capture(config, (DATASET,), {})
-        incoming = _novel_originals(parsed_rows, context.roots[DATASET])
+        incoming = _novel_originals(config, parsed_rows, context)
         report["rows"] = incoming.height
         if incoming.is_empty():
             report["note"] = "original facts already present; observation times preserved"
             return report
-        store.materialize_current(DATASET)
-        changed = []
-        with TemporaryDirectory(prefix="cne-financial-originals-") as directory:
-            staging = Path(directory)
-            StagingWriter(staging).write_batch(DATASET, run_id, "original-0", incoming)
-            compact_dataset(
-                staging,
-                config.curated_root,
-                DATASET,
-                run_id,
-                partition_col="report_period",
-                changed_files=changed,
-                base_root=context.roots[DATASET],
-            )
-        if not changed:
+        published = publish_staged(
+            config,
+            store,
+            DATASET,
+            incoming,
+            run_id=run_id,
+            metadata={"reason": "issuer_original_reports", **report},
+            batch="original-0",
+            partition_col="report_period",
+        )
+        if published is None:
             report["note"] = "original report figures already present"
             return report
-        publication = check_repair_publication(config, DATASET, run_id, changed)
-        contract = dataset_contract(DATASET)
-        revision = store.commit(
-            DATASET,
-            run_id=run_id,
-            changed_files=changed,
-            schema_version=int(contract["schema_version"]),
-            contract_fingerprint=contract_fingerprint(contract),
-            metadata={
-                "reason": "issuer_original_reports",
-                **report,
-                "publication_audit": publication["report_path"],
-            },
-        )
-        if revision is None:
-            raise RuntimeError("original report repair produced no revision")
-        report.update(applied=True, revision=revision.revision)
+        report.update(applied=True, revision=published["revision"])
     return report
 
 

@@ -11,9 +11,10 @@ implied 0.0183 per share.
 from datetime import date, datetime, timezone
 
 import polars as pl
+from tests.catalog_seed import publish_folders
 
 from cnequity.config import Config
-from cnequity.quality.unit_checks import daily_bars_implied_price_findings
+from cnequity.quality.unit_checks import daily_bars_unit_findings
 from cnequity.storage.layout import init_data_layout
 
 DAY = date(2026, 9, 11)
@@ -62,6 +63,7 @@ def _lake(tmp_path, bars: list[dict], classes: dict[str, str] | None = None) -> 
                 for symbol, asset_type in classes.items()
             ]
         ).write_parquet(root / "part-merged.parquet")
+    publish_folders(cfg, "daily_bars", *(["instruments"] if classes else []))
     return cfg
 
 
@@ -72,7 +74,7 @@ def test_a_bar_that_agrees_with_itself_says_nothing(tmp_path):
         {"600519.SH": "stock"},
     )
 
-    assert daily_bars_implied_price_findings(cfg, DAY) == []
+    assert daily_bars_unit_findings(cfg, DAY) == []
 
 
 def test_a_share_count_rounded_to_whole_lots_says_nothing(tmp_path):
@@ -84,7 +86,7 @@ def test_a_share_count_rounded_to_whole_lots_says_nothing(tmp_path):
         {"164508.SZ": "etf"},
     )
 
-    assert daily_bars_implied_price_findings(cfg, DAY) == []
+    assert daily_bars_unit_findings(cfg, DAY) == []
 
 
 def test_a_volume_that_cannot_produce_that_turnover_is_reported(tmp_path):
@@ -95,7 +97,7 @@ def test_a_volume_that_cannot_produce_that_turnover_is_reported(tmp_path):
         {"160806.SZ": "etf"},
     )
 
-    (finding,) = daily_bars_implied_price_findings(cfg, DAY)
+    (finding,) = daily_bars_unit_findings(cfg, DAY)
 
     assert finding["check"] == "daily_bars_implied_price"
     assert finding["severity"] == "warning"
@@ -116,7 +118,7 @@ def test_each_asset_class_is_counted_on_its_own(tmp_path):
         {"160806.SZ": "etf", "161729.SZ": "etf", "920491.BJ": "stock"},
     )
 
-    findings = {f["asset_type"]: f["rows"] for f in daily_bars_implied_price_findings(cfg, DAY)}
+    findings = {f["asset_type"]: f["rows"] for f in daily_bars_unit_findings(cfg, DAY)}
 
     assert findings == {"etf": 2, "stock": 1}
 
@@ -129,13 +131,13 @@ def test_rounding_in_the_published_figures_is_not_a_break(tmp_path):
         {"600519.SH": "stock"},
     )
 
-    assert daily_bars_implied_price_findings(cfg, DAY) == []
+    assert daily_bars_unit_findings(cfg, DAY) == []
 
 
 def test_a_lake_with_no_catalogue_still_reports_the_break(tmp_path):
     cfg = _lake(tmp_path, [_bar("160806.SZ", volume=154400, amount=2825.6, low=2.016, high=2.032)])
 
-    (finding,) = daily_bars_implied_price_findings(cfg, DAY)
+    (finding,) = daily_bars_unit_findings(cfg, DAY)
 
     assert finding["asset_type"] == "unknown"
     assert finding["rows"] == 1
@@ -149,7 +151,7 @@ def test_an_untraded_day_is_not_a_break(tmp_path):
         {"600519.SH": "stock"},
     )
 
-    assert daily_bars_implied_price_findings(cfg, DAY) == []
+    assert daily_bars_unit_findings(cfg, DAY) == []
 
 
 def _blocks(cfg: Config, rows: list[tuple[str, float, float]]) -> None:
@@ -172,6 +174,7 @@ def _blocks(cfg: Config, rows: list[tuple[str, float, float]]) -> None:
         ],
         schema_overrides={"premium_ratio": pl.Float64},
     ).write_parquet(part / "part-merged.parquet")
+    publish_folders(cfg, "block_trades")
 
 
 def test_a_beijing_day_is_judged_net_of_its_block_trades(tmp_path):
@@ -184,7 +187,7 @@ def test_a_beijing_day_is_judged_net_of_its_block_trades(tmp_path):
     )
     _blocks(cfg, [("920491.BJ", 30.6995, 453.431615)])
 
-    assert daily_bars_implied_price_findings(cfg, DAY) == []
+    assert daily_bars_unit_findings(cfg, DAY) == []
 
 
 def test_a_block_trade_does_not_excuse_a_shanghai_row(tmp_path):
@@ -197,7 +200,7 @@ def test_a_block_trade_does_not_excuse_a_shanghai_row(tmp_path):
     )
     _blocks(cfg, [("600491.SH", 30.6995, 453.431615)])
 
-    (finding,) = daily_bars_implied_price_findings(cfg, DAY)
+    (finding,) = daily_bars_unit_findings(cfg, DAY)
     assert finding["rows"] == 1
 
 
@@ -226,6 +229,7 @@ def test_a_beijing_day_past_block_trade_coverage_is_awaiting_not_broken(tmp_path
             "fetched_at": [datetime(2026, 1, 1, tzinfo=timezone.utc)],
         }
     ).write_parquet(part / "part.parquet")
-    (finding,) = daily_bars_implied_price_findings(cfg, DAY)
+    publish_folders(cfg, "block_trades")
+    (finding,) = daily_bars_unit_findings(cfg, DAY)
     assert finding["check"] == "daily_bars_implied_price_awaiting_blocks"
     assert finding["severity"] == "info"

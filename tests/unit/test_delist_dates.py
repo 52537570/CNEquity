@@ -5,7 +5,6 @@ from datetime import date
 import polars as pl
 
 from cnequity.config import Config
-from cnequity.storage.repairs.delist_dates import last_listed_sessions
 
 SESSIONS = [date(2026, 6, 5), date(2026, 6, 8), date(2026, 6, 9), date(2026, 6, 10)]
 
@@ -13,35 +12,10 @@ SESSIONS = [date(2026, 6, 5), date(2026, 6, 8), date(2026, 6, 9), date(2026, 6, 
 def _calendar(monkeypatch):
     monkeypatch.setattr(
         "cnequity.query.calendar.list_trading_dates",
-        lambda config, start, end, include_staging=False: [
+        lambda config, start, end, include_staging=False, warn_partial=True: [
             day for day in SESSIONS if start <= day <= end
         ],
     )
-
-
-def test_removal_maps_to_the_previous_session(tmp_path, monkeypatch):
-    _calendar(monkeypatch)
-
-    sessions = last_listed_sessions(
-        Config(data_root=tmp_path),
-        {
-            "688287.SH": date(2026, 6, 10),
-            "000001.SZ": date(2026, 6, 8),  # Monday: the Friday before
-            "000002.SZ": date(2026, 6, 6),  # weekend removal
-        },
-    )
-
-    assert sessions == {
-        "688287.SH": date(2026, 6, 9),
-        "000001.SZ": date(2026, 6, 5),
-        "000002.SZ": date(2026, 6, 5),
-    }
-
-
-def test_removal_before_the_calendar_is_left_out(tmp_path, monkeypatch):
-    _calendar(monkeypatch)
-
-    assert last_listed_sessions(Config(data_root=tmp_path), {"000003.SZ": date(2002, 6, 14)}) == {}
 
 
 def test_baostock_merge_writes_the_last_listed_session(tmp_path, monkeypatch):
@@ -71,23 +45,3 @@ def test_baostock_merge_writes_the_last_listed_session(tmp_path, monkeypatch):
 
     row = merged.filter(pl.col("symbol") == "688287.SH")
     assert row["delist_date"].to_list() == [date(2026, 6, 9)]
-
-
-def test_only_rows_after_delisting_are_planned():
-    from cnequity.storage.repairs.bar_listing_window import plan_bar_listing_window
-
-    rows = pl.DataFrame(
-        {
-            "symbol": ["688287.SH", "688287.SH", "600519.SH"],
-            "trade_date": [date(2026, 6, 9), date(2026, 6, 10), date(2026, 6, 10)],
-            "volume": [0, 0, 100],
-        }
-    )
-    spans = pl.DataFrame(
-        {"symbol": ["688287.SH", "600519.SH"], "delist_date": [date(2026, 6, 9), None]},
-        schema_overrides={"delist_date": pl.Date},
-    )
-
-    plan = plan_bar_listing_window(rows, spans)
-
-    assert plan.select("symbol", "trade_date").rows() == [("688287.SH", date(2026, 6, 10))]

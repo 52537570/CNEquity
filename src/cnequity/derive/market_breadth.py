@@ -1,186 +1,171 @@
-"""Market breadth metrics computed from curated daily_bars."""
+"""Recompute stored market breadth from the lake's current inputs, for ``cne derive``.
+
+The scheduled step (``steps.macro_risk``, weekly) computes the sessions since its
+last run and those of the last 45 days whose inputs changed. A change further back is this module's.
+"""
 
 from __future__ import annotations
 
 from datetime import date
-from pathlib import Path
 
 import polars as pl
 
 from cnequity.config import Config
-from cnequity.domain.canonical import dedupe_by_primary_key
-from cnequity.domain.market_profile import BJ
-from cnequity.domain.symbols import filter_ingest_universe, is_cdr_symbol
-from cnequity.domain.trading_status import risk_warning_expr
-from cnequity.query.parquet_scan import collect_parquet_root
-
-MARKET_BREADTH_METRICS = (
-    "advance_count",
-    "decline_count",
-    "flat_count",
-    "limit_up_count",
-    "limit_down_count",
-    "advance_ratio",
-    "total_count",
+from cnequity.domain.datasets import DATASETS
+from cnequity.domain.market_time import shanghai_today
+from cnequity.query.breadth import (
+    MARKET_BREADTH_METRICS,
+    _read_trading_status,
+    compute_market_breadth,
+    compute_market_breadth_days,
 )
+from equitylake_core.partitions import partition_value_expr
+
+__all__ = [
+    "INPUTS",
+    "MARKET_BREADTH_METRICS",
+    "START",
+    "compute_market_breadth",
+    "derive_market_breadth",
+    "validate_market_breadth_snapshot",
+    "_read_trading_status",
+]
+
+#: The datasets a derivation reads.
+INPUTS = ("daily_bars", "trading_status", "adj_factors", "trading_calendar")
+
+#: The first day breadth is computed for.
+START = date(2001, 1, 1)
+
+_METRICS = frozenset(MARKET_BREADTH_METRICS)
 
 
-def _read_bars(root: Path, trade_date: date) -> pl.DataFrame:
-    if not root.exists():
-        return pl.DataFrame()
-    from cnequity.query.parquet_scan import collect_parquet_root
-
-    try:
-        df = collect_parquet_root(
-            root,
-            partition_col="trade_date",
-            start=trade_date,
-            end=trade_date,
+def validate_market_breadth_snapshot(df: pl.DataFrame) -> pl.DataFrame:
+    """Reject partial or duplicated derived metric sets before staging."""
+    if df.is_empty():
+        return df
+    required = {"trade_date", "metric_id", "value"}
+    missing = sorted(required - set(df.columns))
+    if missing:
+        raise RuntimeError(
+            "market_breadth: derived snapshot is missing required column(s): " + ", ".join(missing)
         )
-    except FileNotFoundError:
-        return pl.DataFrame()
-    if all(col in df.columns for col in ("symbol", "trade_date")):
-        df = dedupe_by_primary_key(df, "daily_bars")
-    return df.filter(pl.col("trade_date") == trade_date)
-
-
-def _prev_trading_date(config: Config, trade_date: date) -> date | None:
-    cal_root = config.curated_root / "trading_calendar"
-    if not cal_root.exists():
-        return None
-    try:
-        cal = collect_parquet_root(
-            cal_root,
-            partition_col="trade_date",
-            end=trade_date,
+    if df["trade_date"].n_unique() != 1:
+        raise RuntimeError("market_breadth: derived snapshot must contain exactly one trade_date")
+    valid = df.filter(pl.col("metric_id").is_in(sorted(_METRICS)) & pl.col("value").is_not_null())
+    if df.height != len(_METRICS) or (
+        valid.height != len(_METRICS) or valid.get_column("metric_id").n_unique() != len(_METRICS)
+    ):
+        raise RuntimeError(
+            "market_breadth: incomplete derived snapshot; expected exactly "
+            f"{len(_METRICS)} unique non-null metrics, got {df.height} row(s)"
         )
-    except FileNotFoundError:
-        return None
-    if cal.is_empty() or not {"trade_date", "is_trading"}.issubset(cal.columns):
-        return None
-    cal = dedupe_by_primary_key(cal, "trading_calendar")
-    prior = cal.filter((pl.col("trade_date") < trade_date) & pl.col("is_trading")).sort(
-        "trade_date", descending=True
-    )
-    if prior.is_empty():
-        return None
-    return prior["trade_date"][0]
-
-
-def _read_trading_status(root: Path, trade_date: date) -> pl.DataFrame:
-    """Read optional same-day status evidence without scanning all history."""
-    if not root.exists():
-        return pl.DataFrame()
-    try:
-        df = collect_parquet_root(
-            root,
-            partition_col="trade_date",
-            start=trade_date,
-            end=trade_date,
-        )
-    except FileNotFoundError:
-        return pl.DataFrame()
-    required = {"symbol", "trade_date", "status"}
-    if not required.issubset(df.columns):
-        return pl.DataFrame()
-    df = dedupe_by_primary_key(df, "trading_status")
-    # The ±5% band follows the *risk-warning* designation, which is why this
-    # reads `risk_warning` rather than `status`: an ST name that halted used to
-    # be stored as merely "suspended", and every one of its sessions was then
-    # measured against the ±10% band.
-    return df.select(
-        ["symbol", "trade_date", "status", risk_warning_expr(df.columns).alias("risk_warning")]
-    )
-
-
-def _limit_threshold(symbol: str, risk_warning: bool | None) -> float:
-    """Return a conservative daily limit threshold for a symbol."""
-    if risk_warning:
-        return 0.045
-    code, _, exchange = str(symbol).partition(".")
-    if exchange == BJ.exchange:
-        # Half a percent under the current limit: a close at the limit rounds to it.
-        return BJ.era("bse").price_limit - 0.005
-    if code.startswith("30") or code.startswith("688"):
-        return 0.195
-    return 0.095
-
-
-def compute_market_breadth(config: Config, trade_date: date) -> pl.DataFrame:
-    bars_root = config.curated_root / "daily_bars"
-    today = _read_bars(bars_root, trade_date)
-    if today.is_empty():
-        return pl.DataFrame()
-
-    # The lake also holds ETFs, indices and other instruments. Market breadth
-    # counts A-share stocks, not every row added by a broader ingest scope.
-    stocks = filter_ingest_universe(today["symbol"].unique().to_list(), "all_a")
-    stocks = [s for s in stocks if not is_cdr_symbol(*s.rsplit(".", 1))]
-    today = today.filter(pl.col("symbol").is_in(stocks))
-    if today.is_empty():
-        return pl.DataFrame()
-
-    # A suspended security still has an OHLC placeholder in daily_bars, but
-    # the lake contract marks it with volume=0 and amount=0.  Counting that
-    # carried-forward close as flat would dilute every breadth ratio and make
-    # ``total_count`` depend on the day's suspension population.  Breadth is
-    # about names that actually traded, so remove no-trade rows before joining
-    # against the prior close.  Keep this volume-based guard independent of
-    # trading_status: historical status is intentionally sparse and may not
-    # exist yet for an otherwise valid daily-bars window.
-    if "volume" in today.columns:
-        today = today.filter((pl.col("volume") > 0) | pl.col("volume").is_null())
-    if today.is_empty():
-        return pl.DataFrame()
-
-    prev_date = _prev_trading_date(config, trade_date)
-    if prev_date is None:
-        return pl.DataFrame()
-
-    prev = _read_bars(bars_root, prev_date)
-    if prev.is_empty():
-        return pl.DataFrame()
-
-    joined = today.select(["symbol", "close", "trade_date"]).join(
-        prev.select(["symbol", pl.col("close").alias("prev_close")]),
-        on="symbol",
-        how="inner",
-    )
-    status = _read_trading_status(config.curated_root / "trading_status", trade_date)
-    if status.is_empty():
-        joined = joined.with_columns(pl.lit(None, dtype=pl.Boolean).alias("risk_warning"))
-    else:
-        joined = joined.join(status.select(["symbol", "risk_warning"]), on="symbol", how="left")
-    joined = joined.with_columns(
-        ((pl.col("close") - pl.col("prev_close")) / pl.col("prev_close")).alias("pct"),
-        pl.struct(["symbol", "risk_warning"])
-        .map_elements(
-            lambda row: _limit_threshold(row["symbol"], row["risk_warning"]),
-            return_dtype=pl.Float64,
-        )
-        .alias("limit_threshold"),
-    )
-    joined = joined.filter(pl.col("prev_close") > 0)
-
-    total = joined.height
-    advance = joined.filter(pl.col("pct") > 0).height
-    decline = joined.filter(pl.col("pct") < 0).height
-    flat = joined.filter(pl.col("pct") == 0).height
-    limit_up = joined.filter(pl.col("pct") >= pl.col("limit_threshold")).height
-    limit_down = joined.filter(pl.col("pct") <= -pl.col("limit_threshold")).height
-    ratio = advance / total if total else 0.0
-
     values = {
-        "advance_count": float(advance),
-        "decline_count": float(decline),
-        "flat_count": float(flat),
-        "limit_up_count": float(limit_up),
-        "limit_down_count": float(limit_down),
-        "advance_ratio": ratio,
-        "total_count": float(total),
+        row["metric_id"]: row["value"]
+        for row in valid.select("metric_id", "value").iter_rows(named=True)
     }
-    rows = [
-        {"trade_date": trade_date, "metric_id": metric_id, "value": val}
-        for metric_id, val in values.items()
-    ]
-    return pl.DataFrame(rows)
+    total = values["total_count"]
+    counts = [values[name] for name in ("advance_count", "decline_count", "flat_count")]
+    if (
+        total is None
+        or total <= 0
+        or any(
+            value < 0 for value in [*counts, values["limit_up_count"], values["limit_down_count"]]
+        )
+        or not 0 <= values["advance_ratio"] <= 1
+        or sum(counts) != total
+        or values["limit_up_count"] > values["advance_count"]
+        or values["limit_down_count"] > values["decline_count"]
+        or abs(values["advance_ratio"] - values["advance_count"] / total) > 1e-6
+    ):
+        raise RuntimeError("market_breadth: derived snapshot violates count/ratio invariants")
+    return df
+
+
+def derive_market_breadth(
+    config: Config,
+    *,
+    start: date | None = None,
+    end: date | None = None,
+    full: bool = False,
+    output,
+) -> dict:
+    """Recompute ``market_breadth`` and write the days that come out different.
+
+    With *full*, or a window, every day with bars (within the window) is
+    recomputed. Otherwise only the days not stored yet and those whose input
+    rows are not the ones recorded when they were computed.
+
+    ``records`` in the result is what each day was computed from, to publish
+    with the rows. A stored day the inputs no longer give an answer for keeps
+    its rows and is named in ``days_without_result``.
+    """
+    from cnequity.domain.schemas import with_provenance
+    from cnequity.quality import derived_inputs
+    from cnequity.storage.derived_output import changed_days
+    from cnequity.storage.published import day_digests
+
+    name = "market_breadth"
+    first, last = max(start or START, START), end or shanghai_today()
+    held = {day for day in day_digests(config, "daily_bars") if first <= day <= last}
+    if full or start or end:
+        days = sorted(held)
+    else:
+        stored_days = day_digests(config, name).keys()
+        revised = derived_inputs.revised_days(config, name, first, last)
+        days = sorted((held - stored_days) | (held & set(revised)))
+    if not days:
+        return {"rows": 0, "days": 0, "note": f"no market_breadth day to derive through {last}"}
+
+    # Before reading the inputs: a change from here on leaves a record that no longer matches.
+    derived_from = derived_inputs.input_digests(config, name, days)
+    computed, without = [], []
+    for day, rows in compute_market_breadth_days(config, days):
+        if rows.is_empty():
+            without.append(day)
+        else:
+            computed.append(validate_market_breadth_snapshot(rows))
+
+    spec = DATASETS[name]
+    label = partition_value_expr(pl.col("trade_date"), spec.partition_granularity).cast(pl.Utf8)
+    fresh = pl.concat(computed) if computed else pl.DataFrame(schema={"trade_date": pl.Date})
+    changed: set[date] = set()
+    lost: list[date] = []
+    written = 0
+    asked = pl.DataFrame({"trade_date": days}).with_columns(label.alias("period"))
+    for (period,), group in sorted(asked.partition_by("period", as_dict=True).items()):
+        partition = f"{spec.partition_col}={period}"
+        stored = output.rows(partition)
+        here = group["trade_date"].to_list()
+        mine = fresh.filter(pl.col("trade_date").is_in(here))
+        if stored is not None:
+            lost += sorted(set(without) & set(here) & set(stored["trade_date"]))
+        if mine.is_empty():
+            continue
+        if stored is None:
+            different = set(mine["trade_date"])
+        else:
+            days_computed = pl.col("trade_date").is_in(mine["trade_date"].unique().to_list())
+            different = changed_days(name, stored.filter(days_computed), mine)
+        if not different:
+            continue
+        rows = with_provenance(
+            mine.filter(pl.col("trade_date").is_in(sorted(different))),
+            source="derived",
+            data_version="v1",
+        )
+        written += rows.height
+        if stored is not None:
+            kept = stored.filter(~pl.col("trade_date").is_in(sorted(different)))
+            rows = pl.concat([kept, rows.select(kept.columns).cast(dict(kept.schema))])
+        output.write(partition, rows.sort("trade_date", "metric_id"), "part-000.parquet")
+        changed |= different
+    return {
+        "rows": written,
+        "days": len(days),
+        "days_changed": len(changed),
+        "first": str(days[0]),
+        "last": str(days[-1]),
+        "days_without_result": [str(day) for day in lost],
+        "records": [derived_inputs.finding(name, derived_from)],
+    }

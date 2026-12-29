@@ -4,35 +4,40 @@ import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
+from multiprocessing import Manager
 from threading import Barrier, Event, Lock
 
 import pytest
 
-from cnequity import file_replace
 from cnequity.config import Config
-from cnequity.domain.rate_limit import (
+from equitylake_core import files as file_replace
+from equitylake_core.lock import LockUnavailable
+from equitylake_core.rate_limit import (
     RateLimiter,
     RateLimitSpec,
     SourceConcurrencyLimiter,
     source_request_slot_spec,
     wait_source,
 )
-from cnequity.file_lock import LockUnavailable
 
 INTERVAL = 0.1
 
 
+# These tests are about the waits themselves.
+pytestmark = pytest.mark.real_backoff
+
+
 def test_minimal_config_keeps_source_pacing_and_explicit_override(tmp_path):
-    from cnequity.adapters.throttle import SourceRateLimiters
     from cnequity.config import load_config
     from cnequity.diagnostics.source_limits import effective_source_policy
+    from cnequity.sources.throttle import SourceRateLimiters
 
     cfg = Config(data_root=tmp_path / "lake")
-    assert cfg.tdx_rate_limit_spec().min_interval == 0.1
+    assert cfg.tdx_rate_limit_spec().min_interval == 0.02
     limiters = SourceRateLimiters(cfg)
     for source, interval in {
         "cninfo": 1.0,
-        "eastmoney_push2": 4.0,
+        "eastmoney_dc": 1.0,
         "ths_pages": 3.0,
         "baostock": 1.0,
     }.items():
@@ -43,7 +48,7 @@ def test_minimal_config_keeps_source_pacing_and_explicit_override(tmp_path):
         )
     for source, family, cap in (
         ("cninfo", "cninfo", 2),
-        ("eastmoney_push2", "eastmoney_push2", 1),
+        ("eastmoney_dc", "eastmoney_dc", 2),
         ("ths_pages", "ths", 1),
         ("baostock", "baostock", 1),
     ):
@@ -55,15 +60,15 @@ def test_minimal_config_keeps_source_pacing_and_explicit_override(tmp_path):
     minimal_toml = tmp_path / "minimal.toml"
     minimal_toml.write_text('[data]\nroot = "./minimal-lake"\n', encoding="utf-8")
     loaded = load_config(minimal_toml)
-    assert loaded.tdx_rate_limit_spec().min_interval == 0.1
+    assert loaded.tdx_rate_limit_spec().min_interval == 0.02
     assert SourceRateLimiters(loaded)._limiters["cninfo"].min_interval == 1.0
     assert not cfg.data_root.exists()
 
 
 @pytest.mark.parametrize(("alias_interval", "expected"), [(0.0, 0.1), (0.25, 0.25)])
 def test_tdx_wire_and_request_lanes_use_stricter_interval(tmp_path, alias_interval, expected):
-    from cnequity.adapters.throttle import SourceRateLimiters
     from cnequity.diagnostics.source_limits import effective_source_policy
+    from cnequity.sources.throttle import SourceRateLimiters
 
     cfg = Config(
         data_root=tmp_path / "lake",
@@ -158,8 +163,8 @@ def test_rate_limiter_enforces_minimum_interval(tmp_path, monkeypatch):
         slept.append(seconds)
         now[0] += seconds
 
-    monkeypatch.setattr("cnequity.domain.rate_limit.time.time", lambda: now[0])
-    monkeypatch.setattr("cnequity.domain.rate_limit.time.sleep", fake_sleep)
+    monkeypatch.setattr("equitylake_core.rate_limit.time.time", lambda: now[0])
+    monkeypatch.setattr("equitylake_core.rate_limit.time.sleep", fake_sleep)
 
     limiter = RateLimiter("test", INTERVAL, tmp_path / "rate_limits")
     limiter.wait()
@@ -172,7 +177,7 @@ def test_rate_limiter_enforces_minimum_interval(tmp_path, monkeypatch):
 def test_rate_limiter_defer_persists_a_shared_cooldown(tmp_path, monkeypatch):
     state_dir = tmp_path / "rate_limits"
     limiter = RateLimiter("sina_bars", 1.0, state_dir)
-    monkeypatch.setattr("cnequity.domain.rate_limit.time.time", lambda: 100.0)
+    monkeypatch.setattr("equitylake_core.rate_limit.time.time", lambda: 100.0)
 
     limiter.defer(30.0)
 
@@ -183,13 +188,13 @@ def test_rate_limiter_defer_persists_a_shared_cooldown(tmp_path, monkeypatch):
 def test_shared_egress_keeps_stricter_interval_from_another_config(tmp_path, monkeypatch):
     now = [100.0]
     slept = []
-    monkeypatch.setattr("cnequity.domain.rate_limit.time.time", lambda: now[0])
+    monkeypatch.setattr("equitylake_core.rate_limit.time.time", lambda: now[0])
 
     def sleep(seconds):
         slept.append(seconds)
         now[0] += seconds
 
-    monkeypatch.setattr("cnequity.domain.rate_limit.time.sleep", sleep)
+    monkeypatch.setattr("equitylake_core.rate_limit.time.sleep", sleep)
     RateLimiter("sina", 2.0, tmp_path).wait()
     RateLimiter("sina", 0.0, tmp_path).wait()
     assert slept == [2.0]
@@ -213,18 +218,20 @@ def test_shared_egress_keeps_stricter_concurrency_cap(tmp_path):
 
 
 def _worker_wait(state_dir: str) -> float:
-    t0 = time.perf_counter()
     wait_source(state_dir, "test", INTERVAL)
-    return time.perf_counter() - t0
+    # Wall-clock time, comparable across the two processes.
+    return time.time()
 
 
 def test_rate_limiter_serializes_cross_process_requests(tmp_path):
     state_dir = tmp_path / "rate_limits"
     with ProcessPoolExecutor(max_workers=2) as pool:
-        durations = list(pool.map(_worker_wait, [str(state_dir), str(state_dir)]))
-    # One of the two must have waited: whichever lost the lock race sees the
-    # other's timestamp already written.
-    assert max(durations) >= MIN_OBSERVED
+        released = sorted(pool.map(_worker_wait, [str(state_dir), str(state_dir)]))
+    # Whatever order and timing the two processes start in (a busy machine can
+    # start the second long after the first), the shared limiter spaces the two
+    # requests at least one interval apart. Asserting that one of them *waited*
+    # assumed they started together.
+    assert released[1] - released[0] >= MIN_OBSERVED
 
 
 def test_corrupt_rate_state_is_replaced_atomically(tmp_path):
@@ -262,7 +269,7 @@ def test_rate_limiter_propagates_lock_timeout_instead_of_bypassing(monkeypatch, 
         raise LockUnavailable("busy")
         yield  # pragma: no cover
 
-    monkeypatch.setattr("cnequity.domain.rate_limit.exclusive_lock", busy_lock)
+    monkeypatch.setattr("equitylake_core.rate_limit.exclusive_lock", busy_lock)
 
     with pytest.raises(LockUnavailable, match="busy"):
         RateLimiter("test", INTERVAL, tmp_path / "rate_limits").wait()
@@ -281,8 +288,8 @@ def test_wait_spec_propagates_custom_lock_timeout(tmp_path, monkeypatch):
             lock_timeout=lock_timeout,
         )
 
-    monkeypatch.setattr("cnequity.domain.rate_limit.wait_source", fake_wait_source)
-    from cnequity.domain.rate_limit import RateLimitSpec, wait_spec
+    monkeypatch.setattr("equitylake_core.rate_limit.wait_source", fake_wait_source)
+    from equitylake_core.rate_limit import RateLimitSpec, wait_spec
 
     wait_spec(RateLimitSpec(str(tmp_path), "tdx_protocol", 0.1, lock_timeout=3.5))
 
@@ -313,10 +320,10 @@ def test_source_concurrency_aggregates_slow_calls_and_releases_on_success(tmp_pa
         list(pool.map(_slow_call, range(4)))
 
     assert peak == 2
-    state = json.loads(
-        (tmp_path / "rate_limits" / "concurrency-eastmoney.json").read_text(encoding="utf-8")
-    )
-    assert state["leases"] == []
+    # Both slots are free again.
+    tokens = [limiter.acquire(timeout=0), limiter.acquire(timeout=0)]
+    for token in tokens:
+        limiter.release(token)
 
 
 def test_source_concurrency_releases_slot_when_request_raises(tmp_path):
@@ -332,8 +339,8 @@ def test_source_concurrency_releases_slot_when_request_raises(tmp_path):
 
 
 def test_source_concurrency_retries_transient_windows_replace_denial(tmp_path, monkeypatch):
-    """A destination briefly held open elsewhere must not fail the ledger write."""
-    import cnequity.domain.rate_limit as rate_limit
+    """A destination briefly held open elsewhere must not fail the cap note write."""
+    import equitylake_core.rate_limit as rate_limit
 
     real_replace = rate_limit.os.replace
     denials = {"left": 2}
@@ -353,37 +360,25 @@ def test_source_concurrency_retries_transient_windows_replace_denial(tmp_path, m
 
     assert denials["left"] == 0
     state_dir = tmp_path / "rate_limits"
-    assert json.loads((state_dir / "concurrency-sina.json").read_text("utf-8"))["leases"] == []
+    assert json.loads((state_dir / "concurrency-sina.json").read_text("utf-8"))["limit"] == 1
     assert not list(state_dir.glob("*.tmp"))
 
 
-def test_source_concurrency_release_denial_does_not_abort_or_leak_slot(tmp_path, monkeypatch):
-    """A ledger stuck past the retries logs, and the stale lease is pruned next acquire."""
-    import cnequity.domain.rate_limit as rate_limit
+def test_source_concurrency_release_failure_does_not_abort_or_leak_slot(tmp_path, monkeypatch):
+    """An unlock that fails still frees the slot: closing the handle drops the lock."""
+    import equitylake_core.rate_limit as rate_limit
 
-    real_replace = rate_limit.os.replace
-    deny = {"on": False}
+    def _deny(_handle):
+        raise OSError(5, "Access is denied")
 
-    def _replace(src, dst):
-        if deny["on"]:
-            raise PermissionError(5, "Access is denied")
-        real_replace(src, dst)
-
-    monkeypatch.setattr(file_replace, "_REPLACE_BACKOFF_SEC", 0.0)
-    monkeypatch.setattr(rate_limit.os, "replace", _replace)
+    monkeypatch.setattr(rate_limit, "release_handle", _deny)
     limiter = SourceConcurrencyLimiter("sina", 1, tmp_path / "rate_limits")
 
     with limiter.slot(timeout=0.5):
-        deny["on"] = True
-    deny["on"] = False
-
-    # Same live thread: without pruning, the leftover lease fills the cap of one.
+        pass
+    monkeypatch.undo()
     with limiter.slot(timeout=0.5):
         pass
-    state = json.loads(
-        (tmp_path / "rate_limits" / "concurrency-sina.json").read_text(encoding="utf-8")
-    )
-    assert state["leases"] == []
 
 
 def test_config_source_request_caps_concurrent_calls_across_call_sites(tmp_path):
@@ -580,102 +575,118 @@ def test_sina_endpoint_aliases_share_one_vendor_cap(tmp_path):
         assert state["limit"] == 2
 
 
-def _hold_source_slot(args: tuple[str, float]) -> tuple[float, float]:
-    state_dir, delay = args
+def _hold_source_slot(args) -> tuple[float, float, float]:
+    state_dir, delay, index, asked = args
     limiter = SourceConcurrencyLimiter("tdx_protocol", 1, state_dir)
-    started = time.perf_counter()
+    started = time.time()
+    asked[index].set()
     with limiter.slot():
-        entered = time.perf_counter()
+        entered = time.time()
+        # Hold the slot until the other process has asked for it, however late it
+        # started, so the limiter is what makes it wait.
+        assert asked[1 - index].wait(60)
         time.sleep(delay)
-    return started, entered
+        left = time.time()
+    return started, entered, left
 
 
 def test_source_concurrency_is_cross_process_for_slow_requests(tmp_path):
     state_dir = str(tmp_path / "rate_limits")
     delay = 0.08
-    wall_started = time.perf_counter()
-    with ProcessPoolExecutor(max_workers=2) as pool:
-        entries = list(pool.map(_hold_source_slot, [(state_dir, delay)] * 2))
-    elapsed = time.perf_counter() - wall_started
+    with Manager() as manager, ProcessPoolExecutor(max_workers=2) as pool:
+        asked = [manager.Event(), manager.Event()]
+        holds = list(
+            pool.map(_hold_source_slot, [(state_dir, delay, index, asked) for index in (0, 1)])
+        )
 
-    # The second process must wait for the first lease. Wall time already
-    # requires the two holds not to overlap. The per-process wait uses the
-    # same 30% floor as MIN_OBSERVED: Windows CI measured 0.0527 against
-    # delay * 0.8 = 0.064, which is still several times a no-op acquire.
-    assert elapsed >= delay * 1.6
-    assert max(entered - started for started, entered in entries) >= delay * 0.3
+    # Both asked before either let go, so the limiter had to make one wait.
+    assert max(started for started, _, _ in holds) < min(left for _, _, left in holds)
+    (_, _, first_left), (_, second_entered, _) = sorted(holds, key=lambda hold: hold[1])
+    assert second_entered >= first_left
 
 
-def _write_foreign_lease(state_dir, pid: int) -> None:
-    state_dir.mkdir(parents=True)
-    (state_dir / "concurrency-tdx_protocol.json").write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "limit": 1,
-                "leases": [
-                    {
-                        "token": "foreign-worker",
-                        "pid": pid,
-                        "thread_id": 1,
-                        "created_at": time.time() - 1,
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
+_HOLD_SLOT = """
+import sys, time
+from equitylake_core.rate_limit import SourceConcurrencyLimiter
+SourceConcurrencyLimiter("tdx_protocol", 1, sys.argv[1]).acquire()
+print("held", flush=True)
+time.sleep(60)
+"""
+
+
+def _holder(state_dir) -> subprocess.Popen:
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _HOLD_SLOT, str(state_dir)], stdout=subprocess.PIPE, text=True
     )
+    assert proc.stdout.readline().strip() == "held"
+    return proc
 
 
-def test_dead_process_lease_is_reclaimed(tmp_path):
-    proc = subprocess.Popen([sys.executable, "-c", "pass"])
-    proc.wait(timeout=10)
-    pid = proc.pid
-    del proc  # Release the Windows process handle, as a prior run would have.
+def test_killed_holder_frees_its_slot(tmp_path):
     state_dir = tmp_path / "rate_limits"
-    _write_foreign_lease(state_dir, pid)
+    proc = _holder(state_dir)
+    proc.kill()
+    proc.wait(timeout=10)
 
-    limiter = SourceConcurrencyLimiter("tdx_protocol", 1, state_dir)
-    with limiter.slot(timeout=0.5):
+    with SourceConcurrencyLimiter("tdx_protocol", 1, state_dir).slot(timeout=2):
         pass
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows process liveness regression")
-def test_exited_process_with_still_active_exit_code_is_reclaimed(tmp_path):
-    # Keep the process handle open so the liveness check must inspect its
-    # signaled state. An exit code of 259 must not mean "still running".
-    proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(259)"])
-    proc.wait(timeout=10)
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX zombie processes")
+def test_unreaped_holder_frees_its_slot(tmp_path):
+    """An exited child its parent has not waited for still answers ``kill -0``."""
     state_dir = tmp_path / "rate_limits"
-    _write_foreign_lease(state_dir, proc.pid)
-
-    limiter = SourceConcurrencyLimiter("tdx_protocol", 1, state_dir)
-    with limiter.slot(timeout=0.5):
-        pass
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows process liveness regression")
-def test_live_process_lease_is_not_reclaimed_or_terminated(tmp_path):
-    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    proc = _holder(state_dir)
+    proc.kill()
     try:
-        state_dir = tmp_path / "rate_limits"
-        _write_foreign_lease(state_dir, proc.pid)
-        limiter = SourceConcurrencyLimiter("tdx_protocol", 1, state_dir)
+        with SourceConcurrencyLimiter("tdx_protocol", 1, state_dir).slot(timeout=2):
+            pass
+    finally:
+        proc.wait(timeout=10)
 
+
+def test_live_holder_keeps_its_slot_and_survives(tmp_path):
+    state_dir = tmp_path / "rate_limits"
+    proc = _holder(state_dir)
+    try:
+        limiter = SourceConcurrencyLimiter("tdx_protocol", 1, state_dir)
         with pytest.raises(TimeoutError, match="tdx_protocol concurrency slot"):
             with limiter.slot(timeout=0.2):
                 pass
         assert proc.poll() is None
     finally:
-        if proc.poll() is None:
-            proc.terminate()
+        proc.kill()
         proc.wait(timeout=10)
+
+
+def test_a_full_cap_with_no_grants_reports_a_stall(tmp_path):
+    from equitylake_core.rate_limit import LeaseStalled
+
+    state_dir = tmp_path / "rate_limits"
+    proc = _holder(state_dir)
+    try:
+        time.sleep(0.3)
+        limiter = SourceConcurrencyLimiter("tdx_protocol", 1, state_dir, stall_seconds=0.2)
+        with pytest.raises(LeaseStalled, match="none granted"):
+            limiter.acquire(timeout=5)
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def test_a_slot_granted_recently_is_not_a_stall(tmp_path):
+    state_dir = tmp_path / "rate_limits"
+    limiter = SourceConcurrencyLimiter("tdx_protocol", 1, state_dir, stall_seconds=5)
+    with limiter.slot():
+        with pytest.raises(TimeoutError) as raised:
+            SourceConcurrencyLimiter("tdx_protocol", 1, state_dir).acquire(timeout=0.1)
+    assert "none granted" not in str(raised.value)
 
 
 def test_ledger_write_sweeps_temp_files_abandoned_by_killed_writers(tmp_path, monkeypatch):
     import os
 
-    import cnequity.domain.rate_limit as rate_limit
+    import equitylake_core.rate_limit as rate_limit
 
     monkeypatch.setattr(rate_limit, "_SWEPT_TMP_DIRS", set())
     state_dir = tmp_path / "rate_limits"
@@ -692,3 +703,15 @@ def test_ledger_write_sweeps_temp_files_abandoned_by_killed_writers(tmp_path, mo
 
     assert not abandoned.exists()
     assert in_flight.exists()
+
+
+def test_a_thread_holding_a_slot_reenters_through_another_limiter(tmp_path):
+    """TDX takes a slot per page, then connects through a second limiter object.
+
+    Re-entry was tracked per limiter object, so the connect waited on a second
+    lease; at the cap every lane did that and the minute-bar sweep hung for hours.
+    """
+    outer = SourceConcurrencyLimiter("tdx_protocol", 1, tmp_path / "rate_limits")
+    inner = SourceConcurrencyLimiter("tdx_protocol", 1, tmp_path / "rate_limits")
+    with outer.slot(), inner.slot(timeout=0.5):
+        pass

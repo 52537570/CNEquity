@@ -12,7 +12,6 @@ from cnequity.domain.symbols import (
     split_by_quote_source,
 )
 from cnequity.orchestrator.registry import register_step
-from cnequity.orchestrator.worker_pool import fetch_daily_bars_parallel
 from cnequity.quality.audit import persist_step_findings
 from cnequity.run_scope import backfill_of, run_flags_of
 from cnequity.steps.bars import (
@@ -20,10 +19,13 @@ from cnequity.steps.bars import (
     amounts,
     bar_scope,
     finish,
+    gapfill,
     sina_bars,
     tip_fetch,
     turnover,
 )
+from cnequity.steps.bars.init_recovery import recover_init_delisted_bars
+from cnequity.steps.bars.worker_pool import fetch_daily_bars_parallel
 from cnequity.steps.common import (
     DailyBarOwnership,
     classify_daily_bar_ownership,
@@ -33,7 +35,6 @@ from cnequity.steps.common import (
     load_curated_trading_status,
     load_negative_evidence,
     load_symbols,
-    mark_reconciled,
     reconciliation_depth,
 )
 from cnequity.storage.fund_no_print import approved_no_print_keys
@@ -42,8 +43,9 @@ from cnequity.storage.fund_no_print import approved_no_print_keys
 @register_step(
     "daily_bars",
     group="core",
-    depends_on=["instruments", "corporate_actions"],
+    depends_on=["instruments"],
     requires_workers=True,
+    init_prelude=recover_init_delisted_bars,
 )
 def step_daily_bars(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
     issues: list[dict] = []
@@ -72,6 +74,7 @@ def _step_daily_bars(config: Config, trade_date: date, run_id: str, context: dic
         bar_scope._reject_unfinished_daily_bar_window(config, end)
         spans = bar_scope._instrument_spans(config)
         bar_universe = bar_scope._placeholder_bar_universe(config, spans)
+        probe_funds = bar_scope._probe_undated_funds(config, spans, bar_universe)
         metadata = instrument_metadata(config)
         evidence = load_negative_evidence(config, "daily_bars", metadata=metadata)
         remaining: list[tuple[str, list[str], date, date]] = []
@@ -124,6 +127,7 @@ def _step_daily_bars(config: Config, trade_date: date, run_id: str, context: dic
                 spec_start,
                 spec_end,
                 bar_universe=bar_universe,
+                probe_undated_funds=probe_funds,
                 trading_status=status,
                 trading_sessions=sessions,
                 negative_evidence=evidence,
@@ -209,6 +213,7 @@ def _step_daily_bars(config: Config, trade_date: date, run_id: str, context: dic
                     spec_end,
                     run_id,
                     reserve_tip=False,
+                    retry_batch_id=batch_id,
                 )
                 sina_symbols = [
                     symbol for symbol in fallback_symbols if symbol not in bj_history["covered"]
@@ -277,6 +282,11 @@ def _step_daily_bars(config: Config, trade_date: date, run_id: str, context: dic
             config, start, end, run_id, backfill_of(config).symbol_list()
         )
 
+    if run_flags_of(config).ths_bar_repair:
+        return gapfill.repair_unfinished_ths_bars(
+            config, start, end, run_id, backfill_of(config).symbol_list()
+        )
+
     if run_flags_of(config).bse_tip_repair:
         if start != end:
             raise RuntimeError("BSE tip repair requires a one-session daily_bars window")
@@ -334,13 +344,16 @@ def _step_daily_bars(config: Config, trade_date: date, run_id: str, context: dic
                 row["symbol"], (row.get("list_date"), row.get("delist_date"), row.get("asset_type"))
             )
         symbols = list(dict.fromkeys([*symbols, *(row["symbol"] for row in discovered)]))
+    redo = backfill_of(config).redo if backfill_of(config).active else "gaps"
     metadata = instrument_metadata(config)
+    bar_universe = bar_scope._placeholder_bar_universe(config, spans)
     ownership = classify_daily_bar_ownership(
         symbols,
         spans,
         start,
         end,
-        bar_universe=bar_scope._placeholder_bar_universe(config, spans),
+        bar_universe=bar_universe,
+        probe_undated_funds=bar_scope._probe_undated_funds(config, spans, bar_universe),
         trading_status=load_curated_trading_status(
             config,
             start=start,
@@ -348,7 +361,11 @@ def _step_daily_bars(config: Config, trade_date: date, run_id: str, context: dic
             symbols=symbols,
         ),
         trading_sessions=list_trading_dates(config, start, end),
-        negative_evidence=load_negative_evidence(config, "daily_bars", metadata=metadata),
+        negative_evidence=(
+            {}
+            if redo in {"empty", "all"}
+            else load_negative_evidence(config, "daily_bars", metadata=metadata)
+        ),
         no_print_keys=approved_no_print_keys(config, start=start, end=end),
     )
     bar_scope._record_delegated_ownership_batch(
@@ -363,13 +380,24 @@ def _step_daily_bars(config: Config, trade_date: date, run_id: str, context: dic
     # rest of the pipeline reads `is_tdx_servable` as "Baostock serves this".
     # The protocol itself does carry Beijing daily bars under market id 2, so
     # the fallback leg below reaches for TDX before Sina — see
-    # `_fetch_bj_history_via_tdx`. Tip gaps after TDX are a second routing case
-    # (ADR-0005): EastMoney clist.
+    # `_fetch_bj_history_via_tdx`. Tip gaps after TDX are a second routing case:
+    # EastMoney clist.
     fetch_scope = list(dict.fromkeys(ownership.generic + ownership.unknown + ownership.probe))
     tdx_symbols, fallback_symbols = split_by_quote_source(fetch_scope)
-    reused_symbols = bar_scope._reuse_successful_daily_bars(config, run_id, fetch_scope, start, end)
+    reused_symbols = (
+        set()
+        if redo == "all"
+        else bar_scope._reuse_successful_daily_bars(config, run_id, fetch_scope, start, end)
+    )
     fetch_tdx_symbols = [symbol for symbol in tdx_symbols if symbol not in reused_symbols]
     fetch_fallback_symbols = [symbol for symbol in fallback_symbols if symbol not in reused_symbols]
+    fallback_start = start
+    beijing_owed: list[str] = []
+    if fetch_fallback_symbols:
+        fallback_start = tip_fetch._bj_history_start(config, start, end)
+        beijing_owed = tip_fetch._owe_beijing(
+            config, run_id, fetch_fallback_symbols, fallback_start, end
+        )
     # Each exchange publishes its whole board for the session it is currently
     # serving. On a tip-only window that answers for almost every SH/SZ symbol
     # in two requests, leaving the per-symbol sweep only the remainder; on the
@@ -387,13 +415,11 @@ def _step_daily_bars(config: Config, trade_date: date, run_id: str, context: dic
         fetch_tdx_symbols = [s for s in fetch_tdx_symbols if s not in exchange_tip["covered"]]
     # SZSE's report is audit-only (see above), so SZ — and any SH the SSE board
     # missed — still fell to the per-symbol sweep: ~2,900 requests for one
-    # session. TDX batch quotes answer it 80 symbols per request.
-    quote_tip = (
-        tip_fetch._fetch_tip_via_tdx_quotes(config, fetch_tdx_symbols, end, run_id)
-        if start >= end
-        else {"rows_read": 0, "rows_written": 0, "covered": set()}
-    )
-    if quote_tip["covered"]:
+    # session. TDX batch quotes answer it 80 symbols per request. On a longer
+    # window the sweep still walks every symbol, but its K-line states no
+    # previous close: without the quotes every weekly deep day lacked it.
+    quote_tip = tip_fetch._fetch_tip_via_tdx_quotes(config, fetch_tdx_symbols, end, run_id)
+    if start >= end and quote_tip["covered"]:
         fetch_tdx_symbols = [s for s in fetch_tdx_symbols if s not in quote_tip["covered"]]
     result = fetch_daily_bars_parallel(
         config,
@@ -408,11 +434,13 @@ def _step_daily_bars(config: Config, trade_date: date, run_id: str, context: dic
             result["rows_read"] = int(result.get("rows_read", 0)) + tip["rows_read"]
             result["rows_written"] = int(result.get("rows_written", 0)) + tip["rows_written"]
     sina_result = None
-    fallback_start = start
     if fetch_fallback_symbols:
         # The Beijing board's tip comes from the exchange's own paginated
-        # snapshot; Sina stays the per-symbol backstop for whatever that misses
-        # and for the (short) history window behind it.
+        # snapshot, then Sina's batch quote; both state the amount and the
+        # previous close. Sina's K-line states neither, so it is the last,
+        # per-symbol backstop, for the tip and the (short) history window
+        # behind it; daily maintenance fills the amounts it leaves
+        # (``storage.repairs.bar_fields``).
         # The BSE tip endpoint pages through the whole board (roughly 30
         # requests). A one-name backfill should not incur that sweep.
         bse = (
@@ -420,26 +448,43 @@ def _step_daily_bars(config: Config, trade_date: date, run_id: str, context: dic
             if explicit_scope is not None and (scoped_history or len(fetch_fallback_symbols) <= 4)
             else tip_fetch._fetch_bj_tip_via_bse(config, fetch_fallback_symbols, end, run_id)
         )
-        fallback_start = tip_fetch._bj_history_start(config, start, end)
-        # The history behind the tip comes from TDX in one call per symbol;
-        # Sina is left the tip BSE missed and the symbols TDX did not answer.
-        bj_history = tip_fetch._fetch_bj_history_via_tdx(
-            config, fetch_fallback_symbols, fallback_start, end, run_id, reserve_tip=True
+        tip_covered = set(bse["covered"])
+        quoted = tip_fetch._fetch_bj_tip_via_sina_quotes(
+            config, [s for s in fetch_fallback_symbols if s not in tip_covered], end, run_id
         )
+        tip_covered |= quoted["covered"]
+        # The history behind the tip comes from TDX in one call per symbol;
+        # Sina's K-line is left the tips neither snapshot had and the symbols
+        # TDX did not answer.
+        # Both snapshots describe the session in progress during market hours,
+        # so an init then has no tip for the last closed one. TDX is asked for
+        # each symbol's window anyway and has that day, with its amount.
+        tip_from_tdx = backfill_of(config).active and not tip_covered and fallback_start < end
+        bj_history = tip_fetch._fetch_bj_history_via_tdx(
+            config,
+            fetch_fallback_symbols,
+            fallback_start,
+            end,
+            run_id,
+            reserve_tip=not tip_from_tdx,
+        )
+        if tip_from_tdx:
+            tip_covered |= bj_history["covered"]
         if fallback_start >= end:
-            # Tip-only window: skip every symbol BSE already covered.
-            sina_scope = [s for s in fetch_fallback_symbols if s not in bse["covered"]]
+            # Tip-only window: skip every symbol whose tip is already staged.
+            sina_scope = [s for s in fetch_fallback_symbols if s not in tip_covered]
         else:
             sina_scope = [
                 symbol
                 for symbol in fetch_fallback_symbols
-                if symbol not in bse["covered"] or symbol not in bj_history["covered"]
+                if symbol not in tip_covered or symbol not in bj_history["covered"]
             ]
         if sina_scope:
             sina_result = sina_bars.fetch_bars_via_sina(
                 config, sina_scope, fallback_start, end, run_id, batch_prefix="sina"
             )
-        if bse["rows_written"] or bj_history["rows_written"]:
+        staged_legs = (bse, quoted, bj_history)
+        if any(leg["rows_written"] for leg in staged_legs):
             sina_result = sina_result or {
                 "rows_read": 0,
                 "rows_written": 0,
@@ -447,8 +492,9 @@ def _step_daily_bars(config: Config, trade_date: date, run_id: str, context: dic
                 "failed_symbol_names": [],
                 "empty_symbol_names": [],
             }
-            sina_result["rows_read"] += bse["rows_read"] + bj_history["rows_read"]
-            sina_result["rows_written"] += bse["rows_written"] + bj_history["rows_written"]
+            sina_result["rows_read"] += sum(leg["rows_read"] for leg in staged_legs)
+            sina_result["rows_written"] += sum(leg["rows_written"] for leg in staged_legs)
+        tip_fetch._settle_beijing(config, run_id, beijing_owed)
     out = finish._finish_daily_bars(
         config,
         trade_date,
@@ -470,8 +516,18 @@ def _step_daily_bars(config: Config, trade_date: date, run_id: str, context: dic
     ) + len(reused_symbols)
     merged = bar_scope._merge_ownership_result(out, config, ownership, start, end, run_id)
     if depth is not None and explicit_scope is None and merged.get("status") != "failed":
-        # The window was walked. Keys it could not settle are already owed in
-        # the outstanding-key ledger and retried on their own; holding the
-        # weekly marker back for them only made every day a deep day.
-        mark_reconciled(config, "daily_bars", trade_date, depth)
+        # The window was walked. Keys it could not settle are gaps the planner
+        # retries on their own; holding the sweep back for them only made
+        # every day a deep day. The sweep is the ledger's record (its days are
+        # the window walked); without it the weekly deep sweep stays due daily.
+        if depth in {"deep", "tail"}:
+            from datetime import UTC, datetime
+
+            from cnequity.quality.planned_coverage import recheck_finding
+
+            swept = list_trading_dates(config, start, end)
+            context = merged.setdefault("context_updates", {})
+            context.setdefault("audit_findings", []).append(
+                recheck_finding("daily_bars", swept, depth, datetime.now(UTC))
+            )
     return merged

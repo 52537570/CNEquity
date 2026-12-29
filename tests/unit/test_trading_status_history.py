@@ -2,30 +2,81 @@ from datetime import date
 
 import polars as pl
 import pytest
+from tests.catalog_seed import compact_into_lake, publish_folders
 
 from cnequity.config import Config
 from cnequity.derive.trading_status_history import derive_suspension_history
-from cnequity.query.parquet_scan import scan_parquet_root
+from cnequity.query.parquet_scan import dataset_files, scan_dataset
 from cnequity.run_scope import set_backfill
-from cnequity.storage.parquet import compact_dataset
+from cnequity.storage.lake_record import start_on_catalog
+from cnequity.storage.lake_write import LakeWrite
+
+_KEYS = {"symbol": pl.String, "trade_date": pl.Date}
+
+
+@pytest.fixture(autouse=True)
+def bar_cells_answered(monkeypatch):
+    """Every bar gap in these lakes is one the source answered empty (a halt).
+
+    The derive leaves out cells no fetch answered (``unanswered_keys``); a
+    test lake has no coverage ledger, so it says which cells those are.
+    *unanswered* is the set a test may add to.
+    """
+    from cnequity.quality import planned_coverage
+
+    unanswered: list[tuple[str, date]] = []
+    monkeypatch.setattr(
+        planned_coverage,
+        "unanswered_keys",
+        lambda config, dataset, start, end: pl.DataFrame(
+            [{"symbol": s, "trade_date": d} for s, d in unanswered], schema=_KEYS
+        ),
+    )
+    return unanswered
+
+
+def _publish_fixtures(cfg) -> None:
+    """Put the lake on its catalog and publish the curated folders a test wrote by hand."""
+    cfg.meta_root.mkdir(parents=True, exist_ok=True)
+    start_on_catalog(cfg)
+    root = cfg.curated_root
+    held = (
+        sorted(p.name for p in root.iterdir() if any(p.rglob("*.parquet"))) if root.is_dir() else []
+    )
+    if held:
+        publish_folders(cfg, *held)
 
 
 def _derive_and_publish(cfg, *, run_id: str = "run-derive", **window) -> int:
     """Stage the derive and compact it, the way the daily run does.
 
     The staged rows are worthless until compact merges and publishes them, so
-    every assertion below is made against the compacted partition rather than
+    every assertion below is made against the published partition rather than
     against a directory the derive wrote behind compact's back.
     """
+    _publish_fixtures(cfg)
     rows = derive_suspension_history(cfg, run_id, **window)
-    compact_dataset(
-        cfg.staging_root,
-        cfg.curated_root,
-        "trading_status",
-        run_id,
-        partition_col="trade_date",
-    )
+    compact_into_lake(cfg, "trading_status", run_id, partition_col="trade_date")
     return rows
+
+
+def _status_files(cfg) -> list:
+    """The files of the published trading_status."""
+    return dataset_files(cfg, "trading_status")
+
+
+def _status(cfg, month: str) -> pl.DataFrame:
+    """The published trading_status rows of *month* (``YYYY-MM``)."""
+    frame = pl.concat(
+        [pl.read_parquet(path) for path in _status_files(cfg)], how="diagonal_relaxed"
+    )
+    return frame.filter(pl.col("trade_date").dt.strftime("%Y-%m") == month)
+
+
+def _status_labels(cfg) -> list[str]:
+    """The trading_status partitions the lake publishes."""
+    with LakeWrite(cfg, "inspect") as write:
+        return sorted(write.checkout("trading_status").labels())
 
 
 def test_derive_suspension_tie_break_is_not_file_order_dependent(tmp_path):
@@ -101,9 +152,7 @@ def test_derive_suspension_tie_break_is_not_file_order_dependent(tmp_path):
     )
 
     assert _derive_and_publish(cfg) == 1
-    out = pl.read_parquet(
-        root / "curated" / "trading_status" / "trade_date=2024-06" / "part-merged.parquet"
-    )
+    out = _status(cfg, "2024-06")
     assert out.filter(pl.col("symbol") == "600519.SH")["status"].to_list() == ["suspended"]
 
 
@@ -286,19 +335,18 @@ def test_derive_suspension_from_bar_gaps(tmp_path):
     n = _derive_and_publish(cfg)
     assert n == 1  # only 000001 on 2024-06-27
 
-    # trading_status is month-partitioned (DatasetSpec); never write day dirs.
-    month_dir = root / "curated" / "trading_status" / "trade_date=2024-06"
-    assert month_dir.is_dir()
-    assert not (root / "curated" / "trading_status" / "trade_date=2024-06-27").exists()
+    # trading_status is year-partitioned (DatasetSpec); never write day dirs.
+    assert _status_labels(cfg) == ["trade_date=2024"]
 
-    ts = pl.read_parquet(month_dir / "part-merged.parquet")
+    ts = _status(cfg, "2024-06")
     assert (
         ts.filter(
             (pl.col("symbol") == "600519.SH") & (pl.col("trade_date") == date(2024, 6, 26))
         ).height
         == 1
     )
-    assert [path.name for path in month_dir.rglob("*.parquet")] == ["part-merged.parquet"]
+    # The nested fragment's row and the derived row, each once.
+    assert ts.height == 2
     susp = ts.filter(pl.col("status") == "suspended")
     assert susp.height == 1
     assert susp["symbol"][0] == "000001.SZ"
@@ -374,9 +422,7 @@ def test_derive_suspension_treats_zero_volume_placeholder_as_missing(tmp_path):
     ).write_parquet(root / "curated" / "instruments" / "part-merged.parquet")
 
     assert _derive_and_publish(cfg) == 1
-    status = pl.read_parquet(
-        root / "curated" / "trading_status" / "trade_date=2024-06" / "part-merged.parquet"
-    )
+    status = _status(cfg, "2024-06")
     assert status.filter(pl.col("status") == "suspended")["trade_date"].to_list() == [
         date(2024, 6, 27)
     ]
@@ -515,13 +561,11 @@ def test_derive_suspension_respects_end_window(tmp_path):
 
     n = _derive_and_publish(cfg, start=date(2015, 1, 1), end=date(2015, 12, 31))
     assert n == 1
-    ts = pl.read_parquet(
-        root / "curated" / "trading_status" / "trade_date=2015-12" / "part-merged.parquet"
-    )
+    ts = _status(cfg, "2015-12")
     assert ts.filter(pl.col("status") == "suspended")["trade_date"].to_list() == [
         date(2015, 12, 31)
     ]
-    assert not (root / "curated" / "trading_status" / "trade_date=2016-01").exists()
+    assert "trade_date=2016-01" not in _status_labels(cfg)
 
 
 def test_the_derive_batch_does_not_overwrite_the_vendor_batch(tmp_path):
@@ -553,18 +597,15 @@ def test_the_derive_batch_does_not_overwrite_the_vendor_batch(tmp_path):
         source="eastmoney",
         data_version="v1",
     )
+    _publish_fixtures(cfg)
     write_simple(cfg, run_id, "trading_status", vendor)
     assert derive_suspension_history(cfg, run_id, batch_id="derive-0") == 1
 
     staged = StagingWriter(cfg.staging_root).list_run_files("trading_status", run_id)
     assert len(staged) == 2
 
-    compact_dataset(
-        cfg.staging_root, cfg.curated_root, "trading_status", run_id, partition_col="trade_date"
-    )
-    published = pl.read_parquet(
-        root / "curated" / "trading_status" / "trade_date=2024-06" / "part-merged.parquet"
-    )
+    compact_into_lake(cfg, "trading_status", run_id, partition_col="trade_date")
+    published = _status(cfg, "2024-06")
     assert set(published["source"].to_list()) == {"eastmoney", "derived_bar_gap"}
 
 
@@ -685,9 +726,7 @@ def test_backfill_mode_drops_the_daily_tail_window(tmp_path, monkeypatch):
     assert seen == {"start": None, "end": None}
 
 
-def test_a_session_the_bar_feed_missed_is_not_inferred_as_a_halt(tmp_path):
-    from cnequity.storage.state import StateStore
-
+def test_a_session_the_bar_feed_missed_is_not_inferred_as_a_halt(tmp_path, bar_cells_answered):
     root = tmp_path / "data"
     cfg = Config(data_root=root)
     days = [date(2024, 6, 26), date(2024, 6, 27), date(2024, 6, 28)]
@@ -748,11 +787,8 @@ def test_a_session_the_bar_feed_missed_is_not_inferred_as_a_halt(tmp_path):
     ).write_parquet(root / "curated" / "instruments" / "part-merged.parquet")
 
     assert derive_suspension_history(cfg, "probe") == 1
-    # Once the session is known to be missing from the feed, the hole is a
-    # failed fetch waiting for a refetch, not a halt.
-    StateStore(cfg.meta_root).record_missing_dates(
-        "daily_bars", [days[1]], reason="bj_session_incomplete"
-    )
+    # A cell no fetch answered is a failed fetch waiting for a refetch, not a halt.
+    bar_cells_answered.append(("920001.BJ", days[1]))
     assert derive_suspension_history(cfg, "after-ledger") == 0
 
 
@@ -780,7 +816,7 @@ def _halt_lake(tmp_path):
         "000002.SZ": "stock",  # ST imposed mid-halt: unknown
         "000003.SZ": "stock",  # clean on both sides: carried as clean
         "000004.SZ": "stock",  # only a restated snapshot after: unknown
-        "510300.SH": "etf",  # funds are never ST
+        "510300.SH": "etf",  # a fund without a print is untraded, not halted
     }
     for day in days:
         _write(
@@ -855,7 +891,7 @@ def _halt_lake(tmp_path):
 
 def _derived_labels(cfg):
     published = (
-        scan_parquet_root(cfg.curated_root / "trading_status", partition_col="trade_date")
+        scan_dataset(cfg, "trading_status", partition_col="trade_date")
         .filter(pl.col("source") == "derived_bar_gap")
         .collect()
     )
@@ -870,7 +906,7 @@ def _derived_labels(cfg):
 def test_a_halt_carries_risk_warning_only_when_both_sides_agree(tmp_path):
     """2018-06-29: ten *ST names were halted and the lake read them as clean."""
     cfg = _halt_lake(tmp_path)
-    assert _derive_and_publish(cfg) == 15
+    assert _derive_and_publish(cfg) == 12
     by_symbol: dict[str, set] = {}
     for (symbol, _day), value in _derived_labels(cfg).items():
         by_symbol.setdefault(symbol, set()).add(value)
@@ -879,7 +915,6 @@ def test_a_halt_carries_risk_warning_only_when_both_sides_agree(tmp_path):
         "000002.SZ": {None},
         "000003.SZ": {False},
         "000004.SZ": {None},
-        "510300.SH": {False},
     }
 
 
@@ -911,4 +946,67 @@ def test_name_history_dates_a_label_imposed_mid_halt(tmp_path):
     assert {labels[("000004.SZ", date(2024, 6, d))] for d in (25, 26, 27)} == {True}
     # Symbols the history does not list still fall back to their brackets.
     assert {labels[("000001.SZ", date(2024, 6, d))] for d in (25, 26, 27)} == {True}
-    assert {labels[("510300.SH", date(2024, 6, d))] for d in (25, 26, 27)} == {False}
+    # A fund's missing prints are not read as a halt at all.
+    assert not any(symbol == "510300.SH" for symbol, _day in labels)
+
+
+def test_a_full_derive_stops_at_the_last_bar_not_the_calendar_horizon(tmp_path, monkeypatch):
+    """The published calendar runs a year ahead; the derive must not plan past the bars (#75)."""
+    from cnequity.quality import planned_coverage
+
+    root = tmp_path / "data"
+    cfg = Config(data_root=root)
+    bar_days = [date(2024, 6, 26), date(2024, 6, 27), date(2024, 6, 28)]
+    for d in [*bar_days, date(2025, 6, 27)]:
+        _write(
+            root,
+            "trading_calendar",
+            "trade_date",
+            d.isoformat(),
+            pl.DataFrame(
+                {
+                    "trade_date": [d],
+                    "is_trading": [True],
+                    "source": ["seed"],
+                    "data_version": ["v1"],
+                    "fetched_at": ["2024-06-28T00:00:00+00:00"],
+                }
+            ),
+        )
+    for d in bar_days:
+        rows = [
+            {
+                "symbol": sym,
+                "trade_date": d,
+                "open": 1.0,
+                "high": 1.0,
+                "low": 1.0,
+                "close": 1.0,
+                "volume": 1,
+                "amount": 1.0,
+                "source": "tdx_protocol",
+                "data_version": "v1",
+                "fetched_at": "2024-06-28T00:00:00+00:00",
+            }
+            for sym in ("600519.SH", "000001.SZ")
+            if not (sym == "000001.SZ" and d == bar_days[1])
+        ]
+        _write(root, "daily_bars", "trade_date", d.isoformat(), pl.DataFrame(rows))
+    (root / "curated" / "instruments").mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "symbol": ["600519.SH", "000001.SZ"],
+            "list_date": [date(2010, 1, 1), date(2010, 1, 1)],
+            "delist_date": [None, None],
+        }
+    ).write_parquet(root / "curated" / "instruments" / "part-merged.parquet")
+
+    asked: list[tuple[date, date]] = []
+
+    def unanswered(config, dataset, start, end):
+        asked.append((start, end))
+        return pl.DataFrame(schema=_KEYS)
+
+    monkeypatch.setattr(planned_coverage, "unanswered_keys", unanswered)
+    assert _derive_and_publish(cfg) == 1
+    assert asked == [(bar_days[0], bar_days[-1])]

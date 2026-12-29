@@ -31,7 +31,9 @@ def _clamp(dataset: str, start: date, end: date):
 
     cfg = Config(data_root=Path("/tmp/lake"))
     set_backfill(cfg, active=True, start=start, end=end)
-    scoped, finding = JobEngine._backfill_source_scope(SimpleNamespace(config=cfg), dataset, end)
+    scoped, finding = JobEngine._backfill_source_scope(
+        SimpleNamespace(config=cfg, calendar=SimpleNamespace(today=shanghai_today)), dataset, end
+    )
     return backfill_of(scoped), finding
 
 
@@ -61,6 +63,31 @@ def test_a_dataset_without_a_limit_keeps_an_old_start():
     window, finding = _clamp("daily_bars", date(2001, 1, 1), date(2001, 2, 1))
 
     assert (window.start, finding) == (date(2001, 1, 1), None)
+
+
+def test_implicit_start_respects_the_lake_history_bounds(tmp_path):
+    from types import SimpleNamespace
+
+    from cnequity.config import Config
+    from cnequity.orchestrator.engine import JobEngine
+    from cnequity.run_scope import set_backfill
+
+    dataset = "daily_bars"
+    first, last = date(2026, 6, 1), date(2026, 6, 5)
+    requested_end = last + timedelta(days=7)
+    cfg = Config(
+        data_root=tmp_path,
+        history_from={dataset: first},
+        history_until={dataset: last},
+    )
+    set_backfill(cfg, active=True, end=requested_end)
+    scoped, _ = JobEngine._backfill_source_scope(
+        SimpleNamespace(config=cfg, calendar=SimpleNamespace(today=shanghai_today)),
+        dataset,
+        requested_end,
+    )
+
+    assert (backfill_of(scoped).start, backfill_of(scoped).end) == (first, last)
 
 
 def test_a_window_entirely_before_the_floor_is_a_capability_limit():
@@ -135,7 +162,7 @@ class FakeEngine:
     def _status(self, index: int) -> str:
         return "success"
 
-    def run_step(self, step, trade_date, run_id):
+    def run_step(self, step, trade_date, run_id, context=None):
         self.compacted.append(run_id)
         return {"rows_written": 10}
 
@@ -226,7 +253,7 @@ def test_finish_backfill_run_compacts_on_failure():
 
 def test_finish_backfill_run_surfaces_compact_warning():
     class WarningCompact(FakeEngine):
-        def run_step(self, step, trade_date, run_id):
+        def run_step(self, step, trade_date, run_id, context=None):
             self.compacted.append(run_id)
             return {"rows_written": 10, "status": "warning"}
 
@@ -235,18 +262,18 @@ def test_finish_backfill_run_surfaces_compact_warning():
 
     out = backfill_cmds._finish_backfill_run(engine, result)
 
-    assert out["status"] == "warning"
+    assert out["status"] == "degraded"
     assert engine.compacted == ["run-warning"]
 
 
 def test_minute_bars_declares_symbol_chunking_not_date_chunking():
     # Tip-paged: date chunks re-walk tip→start every slice. Symbol chunks keep
     # one walk per name and still bound compact memory.
-    assert get_dataset("minute_bars").backfill_chunk_symbols == 200
-    assert get_dataset("minute_bars").backfill_chunk_days is None
-    assert get_dataset("minute_bars_5m").backfill_chunk_symbols == 200
-    assert get_dataset("daily_bars").backfill_chunk_days is None
-    assert get_dataset("daily_bars").backfill_chunk_symbols is None
+    assert get_dataset("minute_bars").backfill.backfill_chunk_symbols == 200
+    assert get_dataset("minute_bars").backfill.backfill_chunk_days is None
+    assert get_dataset("minute_bars_5m").backfill.backfill_chunk_symbols == 200
+    assert get_dataset("daily_bars").backfill.backfill_chunk_days is None
+    assert get_dataset("daily_bars").backfill.backfill_chunk_symbols is None
 
 
 def test_all_intraday_scope_excludes_symbols_outside_listing_window(monkeypatch):
@@ -371,6 +398,30 @@ def test_symbols_flag_overrides_scope_for_intraday(tmp_path, monkeypatch):
     # with intraday off still serves a deliberate one-off backfill.
     assert cfg.minute_bars_enabled is True
     assert "5m" in cfg.minute_bars_frequencies
+
+
+@pytest.mark.parametrize(
+    ("dataset", "block"), [("trade_ticks", "trade_ticks"), ("minute_bars", "minute_bars")]
+)
+def test_a_capture_that_is_off_is_refused_rather_than_run_empty(monkeypatch, dataset, block):
+    """Its step returns early, so the run used to say success with 0 rows."""
+    from types import SimpleNamespace
+
+    from click.testing import CliRunner
+
+    cfg = SimpleNamespace(**{f"{block}_enabled": False})
+    ran: list[str] = []
+    monkeypatch.setattr(backfill_cmds, "_cfg", lambda _p: cfg)
+    monkeypatch.setattr(
+        backfill_cmds, "_backfill_once", lambda config, d: ran.append(d) or {"status": "success"}
+    )
+
+    result = CliRunner().invoke(cli, _backfill_argv(dataset))
+
+    assert result.exit_code != 0
+    assert f"[{block}].enabled = true" in result.output
+    assert "--symbols" in result.output
+    assert not ran
 
 
 def test_symbols_flag_scopes_daily_bar_repairs(tmp_path, monkeypatch):
@@ -505,19 +556,20 @@ def test_chunked_backfill_keeps_a_warning_status_across_later_successes(monkeypa
     )
     # A warning does not stop the sweep, and a later success must not paper
     # over the earlier warning.
-    assert result["status"] == "warning"
+    assert result["status"] == "degraded"
     assert len(result["slices"]) == 3
 
 
-def test_cli_backfill_takes_the_symbol_chunked_path_when_both_dates_given(monkeypatch):
-    import types
-
+def test_cli_backfill_takes_the_symbol_chunked_path_when_both_dates_given(tmp_path, monkeypatch):
     from click.testing import CliRunner
+
+    from cnequity.config import Config
 
     monkeypatch.setattr(backfill_cmds, "JobEngine", FakeEngine)
     symbols = [f"{i:06d}.SH" for i in range(250)]
     monkeypatch.setattr("cnequity.steps.intraday.resolve_scope", lambda _cfg: symbols)
-    cfg = types.SimpleNamespace(
+    cfg = Config(
+        data_root=tmp_path,
         minute_bars_scope="index:000300.SH",
         minute_bars_symbols=[],
         minute_bars_enabled=True,

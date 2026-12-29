@@ -8,8 +8,6 @@ import logging
 import sys
 from contextlib import nullcontext, redirect_stdout
 from datetime import date, datetime, timezone
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import polars as pl
@@ -23,57 +21,50 @@ from cnequity.derive.factor_arbitration import (
     baostock_factor_symbol,
     source_overrides,
 )
+from cnequity.derive.factor_cache import BACKUP_KIND, cache_path, save_cache
 from cnequity.derive.fund_factors import apply_fund_share_factors
 from cnequity.derive.stock_factors import apply_stock_event_factors
 from cnequity.domain.canonical import dedupe_by_primary_key
-from cnequity.domain.contracts import contract_fingerprint, dataset_contract
 from cnequity.domain.schemas import with_provenance
-from cnequity.file_lock import lake_mutation_lock
 from cnequity.quality.cross_checks import factor_action_contradictions
-from cnequity.quality.publication import check_repair_publication
-from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
-from cnequity.storage.atomic import write_json_atomic
+from cnequity.query.parquet_scan import dataset_files, has_dataset, scan_dataset
 from cnequity.storage.instrument_catalog import load_curated_instruments
-from cnequity.storage.parquet import StagingWriter, compact_dataset
+from cnequity.storage.lake_write import planned_on
 from cnequity.storage.read_context import ReadContext
+from cnequity.storage.repairs.publish import publish_staged
 from cnequity.storage.revisions import RevisionStore, sha256_file
+from equitylake_core.files import write_json_atomic
 
 DEPENDENCIES = (*ADJ_FACTOR_INPUTS, "adj_factors")
 logger = logging.getLogger(__name__)
 
 KEYS = ["symbol", "trade_date", "adjust_type"]
-ALGORITHM = "factor-repair-v1"
+ALGORITHM = "factor-repair-v2"
 
 
-def _scan(context, dataset, column, symbols=None):
-    root = context.roots[dataset]
-    if not dataset_has_parquet(root, committed=False):
+def _scan(config, context, dataset, column, symbols=None):
+    if not has_dataset(config, dataset, context=context):
         return pl.DataFrame()
     return dedupe_by_primary_key(
-        scan_parquet_root(root, partition_col=column, symbols=symbols, committed=False).collect(),
+        scan_dataset(
+            config, dataset, context=context, partition_col=column, symbols=symbols
+        ).collect(),
         dataset,
     )
 
 
 def _identities(config, context, symbols):
     identities = {}
-    for name, root in context.roots.items():
-        # Retained generations are immutable. Legacy paths have no such
-        # guarantee, so bind every file, not just its size or timestamp.
-        store = RevisionStore(
-            config.meta_root, config.curated_root, config.derived_root, create=False
-        )
-        current = store.current_root(name)
+    for name, revision in context.revisions.items():
+        # A published revision is immutable. A folder without a catalog has no
+        # such guarantee, so bind every file, not just its size or timestamp.
         identities[name] = (
-            str(root)
-            if current == root
-            else {
-                p.relative_to(root).as_posix(): sha256_file(p)
-                for p in sorted(root.rglob("*.parquet"))
-            }
+            revision
+            if revision is not None
+            else {p.name: sha256_file(p) for p in dataset_files(config, name, context=context)}
         )
     for symbol in symbols:
-        path = config.meta_root / "adj_factors_cache" / f"{symbol.replace('.', '_')}_hfq.parquet"
+        path = cache_path(config, symbol)
         identities[f"raw:{symbol}"] = sha256_file(path) if path.exists() else None
     folder = config.meta_root / "adj_factor_arbitration_cache"
     identities["peer_cache"] = {
@@ -93,7 +84,11 @@ def _requested_symbols(config, context, explicit):
     instruments = load_curated_instruments(config, context)
     if instruments is not None and "asset_type" in instruments.columns:
         funds = instruments.filter(pl.col("asset_type").is_in(["etf", "lof"]))["symbol"].to_list()
-        actions = _scan(context, "corporate_actions", "ex_date", funds) if funds else pl.DataFrame()
+        actions = (
+            _scan(config, context, "corporate_actions", "ex_date", funds)
+            if funds
+            else pl.DataFrame()
+        )
         if not actions.is_empty():
             wanted.update(
                 actions.filter(pl.col("action_type") != "cash_dividend")["symbol"].to_list()
@@ -105,7 +100,7 @@ def _requested_symbols(config, context, explicit):
 
 def _chunk(config, context, wanted, explicit, limit):
     path = config.meta_root / "quality" / "factor_repairs" / "cursor.json"
-    roots = {n: str(r) for n, r in context.roots.items() if n != "adj_factors"}
+    roots = {n: r for n, r in context.revisions.items() if n != "adj_factors"}
     try:
         cursor = json.loads(path.read_text()) if path.exists() else {}
     except (OSError, ValueError):
@@ -147,7 +142,7 @@ def _restore_coverage(config, before, bars, peer):
         )
         if missing.is_empty():
             continue
-        native = config.meta_root / "adj_factors_cache" / f"{symbol.replace('.', '_')}_hfq.parquet"
+        native = cache_path(config, symbol)
         source = "sina"
         if native.exists() and (
             present.is_empty() or set(present["source"].drop_nulls()) == {"sina"}
@@ -245,9 +240,9 @@ def repair_adj_factors(
         requested_context = context
         requested = _requested_symbols(config, context, symbols)
         names, _, _, _ = _chunk(config, context, requested, symbols, max_symbols)
-        bars = _scan(context, "daily_bars", "trade_date", names)
+        bars = _scan(config, context, "daily_bars", "trade_date", names)
         if not bars.is_empty():
-            from cnequity.adapters.baostock.adj_factors import (
+            from cnequity.datasets.adj_factors.baostock import (
                 fetch_adjust_factor_events_baostock_many,
             )
 
@@ -271,14 +266,14 @@ def repair_adj_factors(
                     logging.getLogger(__name__).warning(
                         "independent factor refresh unavailable", exc_info=True
                     )
-    with lake_mutation_lock(config.meta_root) if apply else nullcontext():
+    with planned_on(config) if apply else nullcontext():
         store = RevisionStore(
             config.meta_root, config.curated_root, config.derived_root, create=apply
         )
         context = ReadContext.capture(config, DEPENDENCIES, {})
         wanted = (
             requested
-            if requested_context is not None and context.roots == requested_context.roots
+            if requested_context is not None and context.revisions == requested_context.revisions
             else _requested_symbols(config, context, symbols)
         )
         # Continue a repeated bounded pass after the last fully considered
@@ -298,8 +293,8 @@ def repair_adj_factors(
         if not names:
             return report
         identities = _identities(config, context, names)
-        before = _scan(context, "adj_factors", "trade_date", names)
-        bars = _scan(context, "daily_bars", "trade_date", names)
+        before = _scan(config, context, "adj_factors", "trade_date", names)
+        bars = _scan(config, context, "daily_bars", "trade_date", names)
         if bars.is_empty():
             report["reason"] = "no daily bars in scope"
             return report
@@ -419,78 +414,50 @@ def repair_adj_factors(
             changed.drop("source"), source="derived_stock_actions", data_version="v1"
         ).with_columns(changed["source"])
         run_id = f"adj-factors-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"
-        store.ensure_current("adj_factors")
-        store.materialize_current("adj_factors")
         overrides = source_overrides(config)
         for item in replacements:
             symbol = item["symbol"][0]
             overrides[symbol] = {"source": "baostock", "plan_id": current_plan}
-            from cnequity.derive.adj_factors import _save_cache
-
-            _save_cache(
+            save_cache(
                 config,
                 symbol,
-                "hfq_baostock",
                 peer.filter(pl.col("symbol") == symbol).select("trade_date", "factor"),
+                BACKUP_KIND,
             )
         for symbol in changed.filter(pl.col("source") == "baostock")["symbol"].unique().to_list():
             if before.filter(pl.col("symbol") == symbol).is_empty():
                 overrides[symbol] = {"source": "baostock", "plan_id": current_plan}
-                from cnequity.derive.adj_factors import _save_cache
-
-                _save_cache(
+                save_cache(
                     config,
                     symbol,
-                    "hfq_baostock",
                     peer.filter(pl.col("symbol") == symbol).select("trade_date", "factor"),
+                    BACKUP_KIND,
                 )
         latest = store.latest("adj_factors")
         proofs = dict(latest.metadata.get("factor_event_proofs", {})) if latest is not None else {}
         for event in stock_events:
             if "correction" in event:
                 proofs[f"{event['symbol']}|{event['trade_date']}"] = event
-        changed_files = []
-        try:
-            with TemporaryDirectory(prefix="cne-adj-factors-") as directory:
-                staging = Path(directory)
-                StagingWriter(staging).write_batch("adj_factors", run_id, "repair-0", rows)
-                compact_dataset(
-                    staging,
-                    config.derived_root,
-                    "adj_factors",
-                    run_id,
-                    changed_files=changed_files,
-                    base_root=context.roots["adj_factors"],
-                )
-            publication = check_repair_publication(
-                config,
-                "adj_factors",
-                run_id,
-                changed_files,
-                symbols=frozenset(report["changed_symbols"]),
-            )
-            contract = dataset_contract("adj_factors")
-            revision = store.commit(
-                "adj_factors",
-                run_id=run_id,
-                changed_files=changed_files,
-                schema_version=int(contract["schema_version"]),
-                contract_fingerprint=contract_fingerprint(contract),
-                metadata={
-                    "reason": "factor_repair",
-                    "factor_repair": report,
-                    "publication_audit": publication["report_path"],
-                    "factor_source_overrides": overrides,
-                    "factor_event_proofs": proofs,
-                },
-            )
-            if revision is None:
-                raise RuntimeError("factor repair produced no revision")
-        except Exception:
-            store.materialize_current("adj_factors")
-            raise
+        published = publish_staged(
+            config,
+            store,
+            "adj_factors",
+            rows,
+            run_id=run_id,
+            metadata={
+                "reason": "factor_repair",
+                "factor_repair": report,
+                "factor_source_overrides": overrides,
+                "factor_event_proofs": proofs,
+            },
+            symbols=frozenset(report["changed_symbols"]),
+        )
+        if published is None:
+            raise RuntimeError("factor repair produced no revision")
         report.update(
-            applied=True, revision=revision.revision, publication_audit=publication["report_path"]
+            applied=True,
+            revision=published["revision"],
+            publication_audit=published["publication_audit"],
         )
         report["diagnostics"] = _diagnose(config)
         write_json_atomic(folder / "applied" / f"{run_id}.json", report, indent=2, default=str)

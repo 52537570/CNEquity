@@ -10,11 +10,11 @@ import httpx
 import polars as pl
 import pytest
 
-from cnequity.adapters.tushare import st_history as st
-from cnequity.adapters.tushare.st_history import _post_json, fetch_st_history
 from cnequity.config import Config
-from cnequity.domain.http_policy import SourceCoolingDown
+from cnequity.datasets.tushare import st_history as st
+from cnequity.datasets.tushare.st_history import _post_json, fetch_st_history
 from cnequity.domain.schemas import with_provenance
+from equitylake_core.http_policy import SourceCoolingDown
 
 
 def test_business_rate_limit_stops_remaining_symbols(tmp_path):
@@ -402,7 +402,7 @@ def test_invalid_stock_st_date_fails_closed():
 
 
 def test_retries_transient_timeout_before_emitting_evidence(tmp_path):
-    from cnequity.domain.rate_limit import _read_json
+    from equitylake_core.rate_limit import read_state
 
     client = _FlakyClient(
         {"920001.BJ": [_row("920001.BJ", "20170104")]},
@@ -424,4 +424,4 @@ def test_retries_transient_timeout_before_emitting_evidence(tmp_path):
     assert client.transient_failures == 0
     assert df["status"].to_list() == ["normal"]
     assert df["risk_warning"].to_list() == [True]
-    assert _read_json(cfg.rate_limit_root / "events-tushare.json")["retry"] == 1
+    assert read_state(cfg.rate_limit_root / "events-tushare.json")["retry"] == 1

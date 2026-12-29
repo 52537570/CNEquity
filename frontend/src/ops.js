@@ -1,14 +1,17 @@
 // Whitelisted commands. A preview is not a start; the launch token is single use.
-import { renderSchedule } from "./schedule.js";
+import { paintSchedulerStatus, renderSchedule } from "./schedule.js";
 import { renderBackups } from "./backups.js";
 import { renderSettings } from "./settings.js";
-import { choiceLabel, ds, locale, modeLabel, pick, tr } from "./i18n.js";
+import { choiceLabel, ds, locale, pick, tr } from "./i18n.js";
 import {
+  barCoverageHtml,
   beijingDate,
   beijingMidnight,
+  coverageQuiet,
   digestJobs,
   jobTone,
   matrixHtml,
+  problemCounts,
   recentHtml,
   staleHtml,
   staleRows,
@@ -17,6 +20,7 @@ import {
   timelineSvg,
 } from "./ops-today.js";
 let generation = 0;
+let drawerRevision = 0;
 let streams = [];
 let paintRunBoard = () => {};
 
@@ -140,7 +144,7 @@ function jobStamp(job) {
 
 function jobNextStep(job) {
   const state = job.state;
-  if (state === "running" || state === "starting") return "";
+  if (state === "running" || state === "queued") return "";
   const op = job.op || "";
   const runId = (job.runs || []).find((run) => run.run_id)?.run_id || "";
   const link = (opId, label) => {
@@ -237,7 +241,7 @@ function opNote(opId) {
     "events.run": tr("周末和节假日也可以。公告和资讯不在研究包日更里。", "Weekends and holidays are included. Announcements and news are not part of a research-pack daily update."),
     "backfill.run": tr("一段历史走回填。一次只能回填一个数据集。交易状态这类快照漏掉的日子，改一个旧日期也补不回来。", "A history range is a backfill, one dataset at a time. A missed snapshot day, such as trading status, cannot be recovered by picking an old date."),
     "derive.run": tr("从已发布的数据重算。全量会重写分区。15 / 30 / 60 分钟线也在这里入湖。", "Recompute from published data. A full range rewrites partitions. 15/30/60-minute bars are stored from here too."),
-    "daily.stale": tr("没有日期。只重抓仍然落后的数据集。快照漏掉的当天只在当天再试。", "No date. Refetch only datasets that are still stale. A missed snapshot day can only be retried that day."),
+    "daily.stale": tr("启动时会重新检查勾选项的时效。快照只能补抓源当前提供的数据。", "The selected datasets are checked again at launch. Snapshots can only capture the data currently available from the source."),
   }[opId] || "";
 }
 
@@ -305,7 +309,7 @@ export function runLauncherModel(home) {
     item("backfill.run", tr("回填", "Backfill")),
     item("derive.run", tr("重算派生", "Recompute")),
   );
-  const closedNote = schedule.today_is_session === false && !schedule.daily_pending
+  const closedNote = !schedule.daily_off && schedule.today_is_session === false && !schedule.daily_pending
     ? tr(
         "今天不是交易日，所以没有“跑今天”。要重跑某一个交易日，打开「一个调度组」并填写日期。",
         "Today is not a trading session, so there is no run-today action. To rerun one session, open One group and enter the date.",
@@ -322,11 +326,13 @@ function opButton(home, id, label, className) {
 }
 
 function initBlock(home, escapeHtml) {
-  const empty = Boolean(home.occupancy.lake_empty);
+  const empty = home.occupancy.lake_empty;
   const pending = home.occupancy.incomplete_init;
+  if (empty === false && !pending) return "";
   const doctor = opButton(home, "diag.doctor", tr("环境体检", "Environment check"), "button button-ghost");
   if (!empty && !pending) {
-    return `<div class="ops-quiet" id="ops-init" data-workflow="init"><span>${tr("初始化已完成", "Initialization is complete")}</span>${doctor}</div>`;
+    const label = tr("读取不到湖的发布状态。", "The lake's publication status is unavailable.");
+    return `<div class="ops-quiet" id="ops-init" data-workflow="init"><span>${label}</span>${doctor}</div>`;
   }
   const actions = [];
   if (pending && !pending.running) {
@@ -341,7 +347,7 @@ function initBlock(home, escapeHtml) {
     ? tr("初始化正在进行。", "Initialization is running.")
     : pending
       ? tr("有一次初始化没跑完。已成功的批次会保留。", "An initialization did not finish. Batches that succeeded are kept.")
-      : tr("湖里还没有 curated 数据。初始化下载全市场行情主干。", "The lake has no curated data yet. Initialization downloads the full-market price spine.");
+      : tr("湖里还没有发布数据。初始化会下载全市场行情主干。", "The lake has no published data yet. Initialization downloads the full-market price spine.");
   const buttons = actions.filter(Boolean).join("");
   return `<section class="surface-panel report-panel ops-workflow ops-card-primary" id="ops-init" data-workflow="init">
     <div class="panel-header"><h2>${tr("初始化", "Initialize")}</h2></div>
@@ -351,6 +357,7 @@ function initBlock(home, escapeHtml) {
 }
 
 function dailyPrimaryAction(home, schedule, escapeHtml) {
+  if (schedule.daily_off) return "";
   if (schedule.today_is_session !== false) {
     return opButton(home, "daily.full", tr("现在跑今天", "Run today now"), "button button-primary");
   }
@@ -378,13 +385,17 @@ function moreMenu(home) {
 
 function intentBlock(home, escapeHtml) {
   const schedule = home.occupancy.schedule || {};
+  if (!home.mode.ops_enabled) return "";
   const actions = [
     dailyPrimaryAction(home, schedule, escapeHtml),
     opButton(home, "backfill.run", tr("补一段历史", "Fill a history range"), "button button-ghost"),
-    opButton(home, "daily.stale", tr("补抓落后", "Catch up stale data"), "button button-ghost"),
+    schedule.daily_off ? "" : opButton(home, "daily.stale", tr("补抓落后", "Catch up stale data"), "button button-ghost"),
     moreMenu(home),
   ].filter(Boolean).join("");
-  const closedToday = schedule.today_is_session === false && !schedule.daily_pending
+  const dailyOff = schedule.daily_off
+    ? `<p class="ops-hint">${escapeHtml(pick(home.operations.find((item) => item.id === "daily.full"), "unavailable_reason") || "")}</p>`
+    : "";
+  const closedToday = !schedule.daily_off && schedule.today_is_session === false && !schedule.daily_pending
     ? `<p class="ops-hint">${tr("今天不是交易日，所以没有“现在跑今天”。要重跑某一个交易日，打开「更多 → 一个调度组」并填写日期。", "Today is not a trading session, so there is no run-today action. To rerun one session, open More → One schedule group and enter the date.")}</p>`
     : "";
   const pending = home.occupancy.incomplete_init;
@@ -392,7 +403,7 @@ function intentBlock(home, escapeHtml) {
   return `<section class="surface-panel report-panel ops-workflow ops-intents${initLeads ? "" : " ops-card-primary"}" id="ops-daily" data-workflow="daily">
     <div class="panel-header"><h2>${tr("要做什么", "What to run")}</h2></div>
     ${actions ? `<div class="ops-actions">${actions}</div>` : ""}
-    ${closedToday}
+    ${dailyOff}${closedToday}
   </section>`;
 }
 
@@ -420,16 +431,20 @@ function launchButton(card, disabled, escapeHtml) {
 
 function checksBlock(home, escapeHtml) {
   const byId = new Map(home.operations.map((card) => [card.id, card]));
-  const cards = CHECK_IDS.map((id) => {
+  const rows = CHECK_IDS.map((id) => {
     const card = byId.get(id);
     if (!card) return "";
     const disabled = !card.available || !home.mode.ops_enabled;
-    return `<article class="ops-check-card" data-check="${escapeHtml(id)}">
-      <div><strong>${escapeHtml(pick(card, "title"))}</strong><p class="muted">${escapeHtml(pick(card, "summary"))}</p></div>
-      <p class="ops-check-last" id="ops-last-${escapeHtml(id)}">${tr("近期没有从页面运行过。", "Not run from the page lately.")}</p>
-      <div class="ops-actions">${launchButton(card, disabled, escapeHtml)}</div>
-    </article>`;
+    const action = home.mode.ops_enabled ? launchButton(card, disabled, escapeHtml) : "";
+    return `<tr data-check="${escapeHtml(id)}">
+      <td><strong>${escapeHtml(pick(card, "title"))}</strong><p class="muted">${escapeHtml(pick(card, "summary"))}</p></td>
+      <td class="ops-check-last" id="ops-last-${escapeHtml(id)}">${tr("近期没有从页面运行过。", "Not run from the page lately.")}</td>
+      <td class="ops-check-action">${action}</td>
+    </tr>`;
   }).join("");
+  const cards = rows
+    ? `<div class="scroll"><table class="ops-check-table"><thead><tr><th>${tr("检查", "Check")}</th><th>${tr("上次", "Last run")}</th><th>${home.mode.ops_enabled ? tr("操作", "Action") : ""}</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    : "";
   const groups = commandGroups().map(([title, ids]) => {
     const rows = ids
       .map((id) => {
@@ -449,8 +464,10 @@ function checksBlock(home, escapeHtml) {
     ([command, why]) => `<div class="ops-command ops-cli-only"><div><code>${escapeHtml(command)}</code><div class="muted">${escapeHtml(why)}</div></div></div>`,
   ).join("");
   return `<section class="ops-workflow" id="ops-commands-fold" data-workflow="commands">
-    <p class="ops-hint">${tr("没有参数、也不改数据的巡检直接运行；其余点「用这个」打开表单，确认命令后启动。", "A check with no parameters and no data change runs directly. Use this opens the form for the rest; check the command, then start.")}</p>
-    ${cards ? `<div class="ops-check-grid">${cards}</div>` : ""}
+    <p class="ops-hint">${home.mode.ops_enabled
+      ? tr("没有参数、也不改数据的巡检直接运行；其余点「用这个」打开表单，确认命令后启动。", "A check with no parameters and no data change runs directly. Use this opens the form for the rest; check the command, then start.")
+      : tr("只读模式只查看上次结果。", "Read-only mode shows the last result.")}</p>
+    ${cards}
     <details class="ops-fold" id="ops-reference"><summary>${tr("命令参考", "Command reference")}</summary>
       <div class="ops-workflow">
         <p class="ops-hint">${tr("和页面能启动的是同一套白名单。", "The same allowlist the page can start.")}</p>
@@ -469,6 +486,36 @@ function paintLastRuns(jobs) {
     const tone = jobTone(job.state);
     const when = jobStamp(job);
     node.innerHTML = `<i class="ops-dot tone-${tone}" aria-hidden="true"></i>${tr("上次", "Last")} <a href="#/ops/jobs/${encodeURIComponent(job.job_id)}">${esc(pick(job, "label") || job.state)}</a>${when ? ` · ${esc(when)}` : ""}`;
+  }
+}
+
+function paintProblemCard(jobs) {
+  const node = document.getElementById("ops-status-problems");
+  if (!node) return;
+  const { bad, warn } = problemCounts(jobs);
+  const tone = bad ? "bad" : warn ? "warn" : "ok";
+  const title = bad || warn
+    ? tr(`有问题 ${bad + warn} 次`, `${bad + warn} need a look`)
+    : tr("没有待处理", "Nothing open");
+  const detail = bad || warn
+    ? tr("点这里只看有问题的任务。", "Show only the jobs that need a look.")
+    : tr("最近任务里没有失败。", "No failed jobs in the recent list.");
+  node.className = `ops-status-card${tone === "bad" ? " ops-status-bad" : tone === "warn" ? " ops-status-alert" : ""}`;
+  node.innerHTML = `<span class="metric-label"><i class="ops-dot tone-${tone}" aria-hidden="true"></i>${tr("待处理", "Needs a look")}</span><strong>${esc(title)}</strong><p>${esc(detail)}</p>`;
+  node.onclick = () => {
+    jobFilter = bad || warn ? "problem" : "all";
+    const host = document.getElementById("ops-recent");
+    host?.scrollIntoView?.({ block: "start" });
+    host?.querySelector?.(`[data-job-filter="${jobFilter}"]`)?.click?.();
+  };
+}
+
+async function paintCheckHistory(ctx, alive) {
+  try {
+    const jobs = await ctx.api("/api/ops/jobs?limit=200");
+    if (alive()) paintLastRuns(jobs);
+  } catch {
+    /* the table still lists the checks */
   }
 }
 
@@ -501,7 +548,10 @@ function setDrawer(open) {
   const backdrop = document.getElementById("ops-drawer-backdrop");
   if (host) host.hidden = !open;
   if (backdrop) backdrop.hidden = !open;
-  if (!open && host) host.innerHTML = "";
+  if (!open) {
+    drawerRevision += 1;
+    if (host) host.innerHTML = "";
+  }
 }
 
 function closeDrawer() {
@@ -531,59 +581,67 @@ function bindDrawer() {
 }
 
 function sessionGlance(schedule) {
-  const at = schedule.daily_run_at ? tr(`北京时间 ${schedule.daily_run_at}`, `${schedule.daily_run_at} Beijing`) : "";
-  if (schedule.daily_pending) return { title: tr(`待跑 ${schedule.daily_pending}`, `Due ${schedule.daily_pending}`), detail: at };
-  if (schedule.daily_done && schedule.daily_due) return { title: tr(`${schedule.daily_due} 已跑过`, `${schedule.daily_due} already ran`), detail: at };
-  if (schedule.today_is_session === false) return { title: tr("非交易日", "Not a session"), detail: at || tr("今天不跑日更。", "No daily update today.") };
-  if (schedule.today_is_session) return { title: tr("交易日", "Trading session"), detail: at || tr("可以跑今天。", "Today can run.") };
-  return { title: tr("日更", "Daily"), detail: at || tr("还没有定时时间。", "No scheduled time yet.") };
+  if (schedule.daily_off) return { title: tr("不日更", "No daily update"), detail: tr("演示湖或样例湖", "Demo or sample lake") };
+  const at = schedule.daily_run_at ? tr(`北京时间 ${schedule.daily_run_at}`, `${schedule.daily_run_at} Beijing time`) : "";
+  const closed = schedule.today_is_session === false;
+  const closedText = tr("今日休市", "Market closed today");
+  const detail = [closed ? closedText : "", at].filter(Boolean).join(" · ");
+  if (schedule.daily_pending) return { title: tr(`待跑 ${schedule.daily_pending}`, `Due ${schedule.daily_pending}`), detail };
+  if (schedule.daily_done) {
+    const day = schedule.daily_due || schedule.today;
+    const title = day ? tr(`${day} 已跑过`, `${day} already ran`) : tr("已跑过", "Already ran");
+    return { title, detail };
+  }
+  if (closed) return { title: closedText, detail: at };
+  if (schedule.today_is_session) return { title: tr("交易日", "Trading session"), detail: at };
+  return { title: tr("日更", "Daily"), detail: at || tr("尚未设定时间", "No scheduled time") };
 }
 
 function sourceGlance(sources) {
   if (!sources) return { title: tr("—", "—"), detail: tr("随操作页一起读取。", "Shown with the operations page."), alert: false };
   const count = (sources.breakers || []).length;
   if (sources.readable === false) return { title: tr("不可读", "Unreadable"), detail: tr("读不到熔断账本。", "Could not read the breaker ledger."), alert: true };
-  if (sources.push2_paused && count) {
-    return {
-      title: tr("降级", "Degraded"),
-      detail: tr(`push2 已暂停，${count} 个源已熔断。`, count === 1 ? "push2 is paused; 1 source tripped." : `push2 is paused; ${count} sources tripped.`),
-      alert: true,
-    };
-  }
-  if (sources.push2_paused) return { title: tr("push2 暂停", "push2 paused"), detail: tr("今日没有熔断。", "No breaker tripped today."), alert: true };
   if (count) {
     return {
       title: tr("已熔断", "Tripped"),
-      detail: tr(`${count} 个源今日已熔断。`, count === 1 ? "1 source tripped today." : `${count} sources tripped today.`),
+      detail: tr(`${count} 个源暂停请求，到时自动试探恢复。`, `${count} ${count === 1 ? "source is" : "sources are"} resting; each is tested again when its rest ends.`),
       alert: true,
     };
   }
-  return { title: tr("正常", "Clear"), detail: tr("push2 可用，今日没有熔断。", "push2 is available; no breaker tripped today."), alert: false };
+  return { title: tr("无熔断", "No breaker tripped"), detail: tr("所有源可用。", "Every source is available."), alert: false };
 }
 
-function statusCard(id, label, title, detail, extra = "", action = "") {
-  const tone = extra.includes("alert") ? "warn" : extra.includes("live") ? "live" : "ok";
-  return `<article class="ops-status-card${extra}" id="${id}"><span class="metric-label"><i class="ops-dot tone-${tone}" aria-hidden="true"></i>${label}</span><strong>${title}</strong><p>${detail}</p>${action}</article>`;
+function statusCard(id, label, title, detail, tone = "ok") {
+  const accent = tone === "warn" ? " ops-status-alert" : tone === "bad" ? " ops-status-bad" : tone === "live" ? " ops-status-live" : "";
+  const tag = id === "ops-status-problems" ? "button" : "article";
+  const extra = tag === "button" ? ` type="button"` : "";
+  return `<${tag} class="ops-status-card${accent}" id="${id}"${extra}><span class="metric-label"><i class="ops-dot tone-${tone}" aria-hidden="true"></i>${label}</span><strong>${title}</strong>${detail ? `<p>${detail}</p>` : ""}</${tag}>`;
 }
 
 function statusBar(home, escapeHtml) {
   const session = sessionGlance(home.occupancy.schedule || {});
   const sources = sourceGlance(home.occupancy.sources);
   const slot = home.occupancy.slot;
-  const slotLive = slot && (slot.state === "running" || slot.state === "starting");
-  const slotDetail = slotLive
+  const slotLive = slot && (slot.state === "running" || slot.state === "queued");
+  const job = slotLive
     ? `<a href="#/ops/jobs/${encodeURIComponent(slot.job_id)}">${escapeHtml(pick(slot, "title") || slot.op || "")}</a>`
-    : escapeHtml(tr("可以启动下一条命令。", "The next command can start."));
+    : escapeHtml(tr("无网页任务", "No dashboard job"));
+  const writing = home.occupancy.lake_write_locked;
+  const lake = home.occupancy.storage_busy ? tr("存储维护中", "Storage maintenance")
+    : writing ? tr("湖写锁占用", "Lake write lock held")
+    : tr("未检测到写入占用", "No write lock detected");
+  const active = slotLive || writing || home.occupancy.storage_busy;
   const tabs = [
     ["today", tr("今日", "Today")],
     ["checks", tr("巡检", "Checks")],
     ["schedule", tr("定时、数据源与备份", "Schedule, sources & backups")],
   ].map(([id, label]) => `<button type="button" class="tab" role="tab" id="ops-tab-${id}">${label}</button>`).join("");
   return `<section class="ops-status-bar" aria-label="${tr("运维状态", "Operations status")}">
-    ${statusCard("ops-status-session", tr("日更", "Daily"), escapeHtml(session.title), escapeHtml(dailyHeader(home.occupancy.schedule || {}) || session.detail), home.occupancy.schedule?.daily_pending ? " ops-status-alert" : "")}
-    ${statusCard("ops-status-scheduler", tr("定时任务", "Schedule"), escapeHtml(tr("正在读取…", "Reading…")), escapeHtml(tr("正在读取定时任务状态…", "Reading schedule status…")))}
-    ${statusCard("ops-status-sources", tr("数据源", "Sources"), escapeHtml(sources.title), escapeHtml(sources.detail), sources.alert ? " ops-status-alert" : "")}
-    ${statusCard("ops-status-slot", tr("执行槽", "Slot"), escapeHtml(slotLive ? tr("执行中", "Running") : tr("空闲", "Idle")), slotDetail, slotLive ? " ops-status-live" : "")}
+    ${statusCard("ops-status-session", tr("日更", "Daily"), escapeHtml(session.title), escapeHtml(session.detail), home.occupancy.schedule?.daily_pending ? "warn" : "ok")}
+    ${statusCard("ops-status-scheduler", tr("定时任务", "Schedule"), escapeHtml(tr("正在读取…", "Reading…")), "", "muted")}
+    ${statusCard("ops-status-sources", tr("数据源", "Sources"), escapeHtml(sources.title), escapeHtml(sources.detail), sources.alert ? "warn" : "ok")}
+    ${statusCard("ops-status-slot", tr("任务与写入", "Jobs & writes"), escapeHtml(lake), job, active ? "live" : "ok")}
+    ${statusCard("ops-status-problems", tr("待处理", "Needs a look"), escapeHtml(tr("正在读取…", "Reading…")), "", "muted")}
   </section>
   <nav class="tabs ops-tabs" role="tablist" aria-label="${tr("操作分区", "Operations sections")}">${tabs}</nav>`;
 }
@@ -596,9 +654,10 @@ export async function renderOps(ctx) {
     await renderJob(ctx, current);
     return;
   }
+  setPage(`<section class="page-heading"><h1>${tr("操作", "Operations")}</h1></section><p class="muted" role="status">${tr("正在读取…", "Reading…")}</p>`, "ops");
   let home;
   try {
-    home = await api("/api/ops");
+    home = await (ctx.opsStatus ? ctx.opsStatus() : api("/api/ops/status?controls=true"));
   } catch (err) {
     if (!alive()) return;
     setPage(`<section class="error-state"><h1>${tr("操作页打不开", "Operations page failed to open")}</h1><p class="sub err">${esc(err.message)}</p></section>`, "ops");
@@ -617,35 +676,38 @@ export async function renderOps(ctx) {
   // The status cards already show the session, the sources and the slot; the
   // banner only carries what blocks starting anything from here.
   const alerts = (home.occupancy.hints || []).map((hint) => `<li>${esc(hint)}</li>`);
-  if (!home.mode.ops_enabled) alerts.push(`<li>${tr("当前模式不能从面板启动命令。", "This mode cannot start commands from the panel.")}</li>`);
   if (home.mode.config_drift) alerts.push(`<li>${tr("配置文件和这个控制台用的不是同一个数据湖，处理好之前不能从这里启动任务，见页面顶部的提示。", "The config file and this console disagree about the lake. Jobs cannot start from here until that is resolved; see the notice at the top of the page.")}</li>`);
   const attention = alerts.length
     ? `<section class="surface-panel report-panel ops-attention"><ul class="ops-status">${alerts.join("")}</ul></section>`
-    : "";
+    : !home.mode.ops_enabled
+      ? `<p class="ops-quiet">${tr("当前模式不能从面板启动命令。", "This mode cannot start commands from the panel.")}</p>`
+      : "";
   const deferredOpen = emptyLake
     ? `<details class="ops-secondary"><summary>${tr("空湖上的日更和补抓不会补历史。初始化完成后再用。", "A daily update or catch-up on an empty lake does not fill history. Use them after initialization.")}</summary>`
     : "";
   const deferredClose = emptyLake ? "</details>" : "";
   setPage(
-    `<section class="page-heading">
-      <div class="heading-row"><div><h1>${tr("操作", "Operations")}</h1>
-        <p class="meta-row"><span>${tr("数据目录", "Data directory")}</span><code>${esc(home.mode.data_root || "—")}</code></p></div>
-      <span class="status-pill">${esc(modeLabel(home.mode.label))}</span></div></section>
+    `<section class="page-heading ops-page-heading">
+      <div class="heading-row"><h1>${tr("操作", "Operations")}</h1></div></section>
     ${attention}
     <div class="ops-work" id="ops-work">${statusBar(home, esc)}
       <div id="ops-panel-today" data-ops-panel="today"${hide("today")}>${initBlock(home, esc)}
+        ${emptyLake ? "" : `<section class="surface-panel report-panel ops-quiet-host" id="ops-coverage">
+          <div class="panel-header"><h2>${tr("近期日线覆盖", "Recent daily bar coverage")}</h2><a class="panel-meta" href="#/quality">${tr("质量报告", "Quality reports")}</a></div>
+          <div id="ops-coverage-body" aria-live="polite"><p class="muted">${tr("正在读取…", "Reading…")}</p></div>
+        </section>
+        <section class="surface-panel report-panel ops-quiet-host" id="ops-stale"><div class="panel-header"><h2>${tr("数据新鲜度", "Data freshness")}</h2></div><div id="ops-stale-body"><p class="muted">${tr("正在读取…", "Reading…")}</p></div></section>`}
         ${deferredOpen}${intentBlock(home, esc)}${deferredClose}
+        <div class="ops-today-main">
         <section class="surface-panel report-panel ops-timeline" id="ops-timeline">
           <div class="panel-header"><h2>${tr("任务时间线", "Job timeline")}</h2>
             <div class="ops-day-switch" role="group" aria-label="${tr("选择日期", "Pick a day")}"><span class="panel-meta">${tr("北京时间", "Beijing time")}</span>
               <button type="button" class="ops-filter" data-tl-day="1" aria-pressed="false">${tr("昨天", "Yesterday")}</button><button type="button" class="ops-filter on" data-tl-day="0" aria-pressed="true">${tr("今天", "Today")}</button></div></div>
           <div id="ops-timeline-body"><p class="muted">${tr("正在读取今天的任务…", "Reading today's jobs…")}</p></div>
         </section>
-        <div class="ops-split">
-          <section class="surface-panel report-panel" id="ops-stale"><div class="panel-header"><h2>${tr("落后的数据集", "Stale datasets")}</h2></div><div id="ops-stale-body"><p class="muted">${tr("正在读取…", "Reading…")}</p></div></section>
-          <section class="surface-panel report-panel" id="ops-matrix"><div class="panel-header"><h2>${tr("近 14 个交易日的日更", "Daily groups, last 14 sessions")}</h2><a class="panel-meta" href="#/runs">${tr("全部运行", "All runs")}</a></div><div id="ops-matrix-body"><p class="muted">${tr("正在读取…", "Reading…")}</p></div></section>
-        </div>
         <div id="ops-recent" hidden></div>
+        </div>
+        <section class="surface-panel report-panel" id="ops-matrix"><div class="panel-header"><h2>${tr("近 14 个交易日的日更", "Daily groups, last 14 sessions")}</h2><a class="panel-meta" href="#/runs">${tr("全部运行", "All runs")}</a></div><div id="ops-matrix-body"><p class="muted">${tr("正在读取…", "Reading…")}</p></div></section>
       </div>
       <div id="ops-panel-checks" data-ops-panel="checks"${hide("checks")}>${checksBlock(home, esc)}</div>
       <div id="ops-panel-schedule" data-ops-panel="schedule"${hide("schedule")}>
@@ -658,46 +720,75 @@ export async function renderOps(ctx) {
     <aside class="ops-drawer" id="ops-form" hidden aria-label="${tr("启动表单", "Start form")}"></aside>`,
     "ops",
   );
-  showOpsTab(activeTab);
-  bindOps(ctx, home, current);
+  const scheduleStatus = home.mode.config_drift
+    ? Promise.resolve({ held: true })
+    : api("/api/ops/schedule?summary=true").catch((err) => ({ native: { error: err.message } }));
+  const loadedTabs = new Map();
+  void scheduleStatus.then((status) => {
+    if (alive() && !loadedTabs.has("schedule")) paintSchedulerStatus(status, esc);
+  });
+  const showTab = (name) => {
+    showOpsTab(name);
+    if (loadedTabs.has(name)) return loadedTabs.get(name);
+    let work;
+    if (name === "today") {
+      if (!emptyLake) void paintCoverage(ctx, home, current);
+      void paintStale(ctx, home, current);
+      void paintMatrix(ctx, alive);
+      work = paintJobs(ctx, home, alive, scheduleStatus);
+    } else if (name === "checks") {
+      work = paintCheckHistory(ctx, alive);
+    } else if (name === "schedule") {
+      work = Promise.all([
+        renderSchedule(ctx, home, alive),
+        renderSettings(ctx, home, alive),
+        renderBackups(ctx, home, alive, preset.get("snapshot_root") || ""),
+      ]);
+    }
+    loadedTabs.set(name, work);
+    return work;
+  };
+  bindOps(ctx, home, current, showTab);
   bindDrawer();
-  void renderSettings(ctx, home, alive);
-  void renderSchedule(ctx, home, alive);
-  void renderBackups(ctx, home, alive, preset.get("snapshot_root") || "");
-  void paintStale(ctx, home, current);
-  void paintMatrix(ctx, alive);
-  await paintJobs(ctx, home, alive);
-  if (!alive()) return;
-  if (selected && home.operations.some((card) => card.id === selected && card.available)) {
-    showForm(ctx, home, selected, preset, current);
-  }
+  const tabWork = showTab(activeTab);
+  const formWork = selected && home.operations.some((card) => card.id === selected && card.available)
+    ? showForm(ctx, home, selected, preset, current)
+    : undefined;
+  await Promise.all([tabWork, formWork]);
 }
 
 let jobFilter = "all";
 
-async function paintJobs(ctx, home, alive) {
+async function paintJobs(ctx, home, alive, scheduleRequest) {
   const since = new Date(beijingMidnight() - 86400000).toISOString();
   let today = [];
   let recent = [];
-  let schedule = null;
   try {
-    [today, recent, schedule] = await Promise.all([
+    [today, recent] = await Promise.all([
       ctx.api(`/api/ops/jobs?limit=500&since=${encodeURIComponent(since)}`),
       ctx.api("/api/ops/jobs?limit=50&exclude_op=events.run"),
-      ctx.api("/api/ops/schedule").catch(() => null),
     ]);
   } catch (err) {
     if (!alive()) return;
     const body = document.getElementById("ops-timeline-body");
     if (body) body.innerHTML = `<p class="panel-note err">${esc(err.message)}</p>`;
+    paintProblemCard([]);
+    const card = document.getElementById("ops-status-problems");
+    if (card) {
+      card.className = "ops-status-card ops-status-alert";
+      card.innerHTML = `<span class="metric-label"><i class="ops-dot tone-warn" aria-hidden="true"></i>${tr("待处理", "Needs a look")}</span><strong>${esc(tr("读不到任务", "Jobs unavailable"))}</strong><p>${esc(err.message)}</p>`;
+    }
     return;
   }
   if (!alive()) return;
   const body = document.getElementById("ops-timeline-body");
   if (body) {
-    const marks = { ...(home.occupancy.schedule || {}), ...(schedule || {}) };
-    const legend = timelineLegend(schedule?.events ? schedule.events_interval_minutes : null);
+    let schedule;
+    let selectedDay = 0;
     const draw = (daysBack) => {
+      selectedDay = daysBack;
+      const marks = { ...home.occupancy.schedule, ...schedule };
+      const legend = timelineLegend(schedule?.events ? schedule.events_interval_minutes : null);
       body.innerHTML = `<div class="ops-timeline-scroll">${timelineSvg(timelineModel(today, marks, Date.now(), daysBack))}</div>${legend}`;
       if (typeof document.querySelectorAll !== "function") return;
       document.querySelectorAll("[data-tl-day]").forEach((button) => {
@@ -707,12 +798,19 @@ async function paintJobs(ctx, home, alive) {
         button.onclick = () => draw(Number(button.dataset.tlDay));
       });
     };
-    draw(0);
+    draw(selectedDay);
+    void scheduleRequest.then((status) => {
+      if (!alive()) return;
+      schedule = status;
+      draw(selectedDay);
+    });
   }
-  paintLastRuns(recent);
+  const jobs = [...(today || []), ...(recent || [])];
+  paintLastRuns(jobs);
+  paintProblemCard(jobs);
   const host = document.getElementById("ops-recent");
   if (!host) return;
-  const rows = digestJobs([...(today || []), ...(recent || [])]);
+  const rows = digestJobs(jobs);
   if (!rows.length) {
     host.hidden = true;
     host.innerHTML = "";
@@ -740,27 +838,19 @@ async function paintJobs(ctx, home, alive) {
   paint();
 }
 
-async function paintStale(ctx, home, current) {
-  let health;
-  let datasets;
-  try {
-    [health, datasets] = await Promise.all([ctx.api("/api/health"), ctx.api("/api/datasets")]);
-  } catch {
-    const host = document.getElementById("ops-stale");
-    if (current === generation && host) host.hidden = true;
-    return;
-  }
-  const host = document.getElementById("ops-stale");
-  const body = document.getElementById("ops-stale-body");
-  if (current !== generation || !host || !body) return;
-  host.hidden = false;
-  body.innerHTML = staleHtml(staleRows(health, datasets), health.anchor || "", !home.mode.ops_enabled);
-  if (typeof body.querySelectorAll !== "function") return;
-  body.querySelectorAll("a.button[href^='#/ops?']").forEach((link) => {
+function canRunSuggestion(home, { op, params }) {
+  if (!home.mode.ops_enabled || home.mode.config_drift) return false;
+  const card = home.operations.find((entry) => entry.id === op && entry.available);
+  return Boolean(card && (card.params || []).every(({ name, choices }) => (
+    !Array.isArray(choices) || params[name] === undefined || [params[name]].flat().every((value) => choices.includes(value))
+  )));
+}
+
+function bindSuggestions(ctx, home, current, body) {
+  body.querySelectorAll?.("a.button[href^='#/ops?']").forEach((link) => {
     link.onclick = (event) => {
       const query = new URLSearchParams(link.getAttribute("href").split("?")[1] || "");
       const opId = query.get("op");
-      if (!home.operations.some((card) => card.id === opId && card.available)) return;
       event.preventDefault();
       try {
         history.replaceState(null, "", link.getAttribute("href"));
@@ -772,23 +862,54 @@ async function paintStale(ctx, home, current) {
   });
 }
 
-async function paintMatrix(ctx, alive) {
-  let matrix;
+async function paintCoverage(ctx, home, current) {
+  const body = document.getElementById("ops-coverage-body");
+  if (!body) return;
   try {
-    matrix = await ctx.api("/api/runs/daily-matrix?sessions=14");
-  } catch {
-    const host = document.getElementById("ops-matrix");
-    if (alive() && host) host.hidden = true;
-    return;
+    const report = await ctx.api("/api/coverage/recent");
+    if (current !== generation) return;
+    const quiet = coverageQuiet(report);
+    body.innerHTML = quiet
+      ? `<p class="ops-ok-line"><i class="ops-dot tone-ok"></i>${tr("日线和指数行情没有待补缺口。", "Daily and index bars have no gaps to backfill.")}</p>`
+      : barCoverageHtml(report, (action) => canRunSuggestion(home, action));
+    bindSuggestions(ctx, home, current, body);
+    document.getElementById("ops-coverage")?.classList?.toggle("ops-quiet-panel", quiet);
+  } catch (err) {
+    if (current === generation) {
+      body.innerHTML = `<p class="panel-note err">${tr("近期覆盖读取失败。", "Recent coverage is unavailable.")} ${esc(err.message)}</p>`;
+    }
   }
-  const host = document.getElementById("ops-matrix");
-  const body = document.getElementById("ops-matrix-body");
-  if (!alive() || !host || !body) return;
-  host.hidden = false;
-  body.innerHTML = matrixHtml(matrix);
 }
 
-function bindOps(ctx, home, current) {
+async function paintStale(ctx, home, current) {
+  const body = document.getElementById("ops-stale-body");
+  if (!body) return;
+  try {
+    const [health, datasets] = await Promise.all([ctx.api("/api/health"), ctx.api("/api/datasets")]);
+    if (current !== generation) return;
+    const rows = staleRows(health, datasets);
+    body.innerHTML = staleHtml(rows, health.anchor, (action) => canRunSuggestion(home, action));
+    bindSuggestions(ctx, home, current, body);
+    document.getElementById("ops-stale")?.classList?.toggle("ops-quiet-panel", !rows.length);
+  } catch (err) {
+    if (current === generation) {
+      body.innerHTML = `<p class="panel-note err">${tr("数据新鲜度读取失败。", "Data freshness is unavailable.")} ${esc(err.message)}</p>`;
+    }
+  }
+}
+
+async function paintMatrix(ctx, alive) {
+  const body = document.getElementById("ops-matrix-body");
+  if (!body) return;
+  try {
+    const matrix = await ctx.api("/api/runs/daily-matrix?sessions=14");
+    if (alive()) body.innerHTML = matrixHtml(matrix);
+  } catch (err) {
+    if (alive()) body.innerHTML = `<p class="panel-note err">${tr("日更记录读取失败。", "Daily run history is unavailable.")} ${esc(err.message)}</p>`;
+  }
+}
+
+function bindOps(ctx, home, current, showTab) {
   const open = (opId) => {
     if (typeof document.querySelectorAll === "function") {
       document.querySelectorAll("[data-op]").forEach((item) => item.classList?.toggle("on", item.dataset.op === opId));
@@ -852,7 +973,7 @@ function bindOps(ctx, home, current) {
   });
   for (const id of OPS_TABS) {
     const tab = document.getElementById(`ops-tab-${id}`);
-    if (tab) tab.onclick = () => showOpsTab(id);
+    if (tab) tab.onclick = () => showTab(id);
   }
 }
 
@@ -875,6 +996,9 @@ async function loadDatasetFacts(ctx) {
  */
 export function fieldProblems(opId, params, { today = "", facts = new Map() } = {}) {
   const problems = [];
+  if (opId === "daily.stale" && !params.datasets?.length) {
+    problems.push({ blocking: true, text: tr("请选择至少一个要补抓的数据集。", "Select at least one dataset to catch up.") });
+  }
   const start = String(params.start || "");
   const end = String(params.end || "");
   const date = String(params.trade_date || "");
@@ -932,6 +1056,14 @@ export function mountOpForm(ctx, home, opId, preset, host, current, options = {}
   let facts = datasetFacts || new Map();
   const problemsOf = (params) => fieldProblems(card.id, params, { today, facts });
   const blocked = (params) => problemsOf(params).some((item) => item.blocking);
+  const previewTarget = document.getElementById("ops-preview");
+  const formIsCurrent = () => current === generation && document.getElementById("ops-fields") === form;
+  let previewRevision = 0;
+  const runPreview = () => {
+    if (!formIsCurrent()) return;
+    const revision = ++previewRevision;
+    return previewCard(ctx, home, card, readForm(form, card.params), current, previewTarget, () => formIsCurrent() && revision === previewRevision);
+  };
   const paintProblems = (params) => {
     const list = document.getElementById("ops-field-problems");
     if (!list) return;
@@ -941,6 +1073,8 @@ export function mountOpForm(ctx, home, opId, preset, host, current, options = {}
   };
   if (form && typeof form.querySelector === "function") {
     const paintSession = () => {
+      previewRevision++;
+      if (previewTarget) previewTarget.innerHTML = "";
       const params = readForm(form, card.params);
       const text = formNoteText(home.occupancy.schedule || {}, card.id, params);
       paintProblems(params);
@@ -963,33 +1097,67 @@ export function mountOpForm(ctx, home, opId, preset, host, current, options = {}
     form.onsubmit = async (event) => {
       event.preventDefault();
       if (typeof form.querySelector === "function" && blocked(readForm(form, card.params))) return;
-      await preview(ctx, home, card, current);
+      if (typeof form.querySelector === "function") await runPreview();
     };
-    if (home.mode.ops_enabled) autoPreview(form, card.params, () => preview(ctx, home, card, current), blocked);
+    if (home.mode.ops_enabled) autoPreview(form, card.params, runPreview, blocked);
   }
   return card;
 }
 
-function showForm(ctx, home, opId, preset, current, options = {}) {
-  const card = home.operations.find((item) => item.id === opId);
+async function showForm(ctx, home, opId, preset, current) {
+  let card = home.operations.find((item) => item.id === opId);
   const host = document.getElementById("ops-form");
   if (!card || !host || current !== generation) return;
+  const revision = ++drawerRevision;
   if (typeof document.querySelectorAll === "function") {
     document.querySelectorAll("details.ops-more[open]").forEach((menu) => { menu.open = false; });
   }
-  mountOpForm(ctx, home, opId, preset, host, current, { ...options, drawer: true, scroll: false });
   setDrawer(true);
+  const paintMessage = (message, failed = false) => {
+    host.innerHTML = `<section class="surface-panel report-panel ops-form"><div class="panel-header"><h2>${ctx.esc(pick(card, "title"))}</h2><button class="button button-ghost ops-drawer-close" id="ops-drawer-close" type="button">${tr("关闭", "Close")}</button></div><p class="panel-note${failed ? " err" : ""}" role="status">${ctx.esc(message)}</p></section>`;
+    const close = document.getElementById("ops-drawer-close");
+    if (close) close.onclick = closeDrawer;
+  };
+  if (card.choices_deferred || (opId === "daily.stale" && !card.stale_datasets)) {
+    paintMessage(tr("正在读取可选项…", "Loading choices…"));
+    try {
+      const fullCard = await ctx.api(`/api/ops/operations/${encodeURIComponent(opId)}`);
+      if (current !== generation || revision !== drawerRevision) return;
+      if (!fullCard.available) {
+        paintMessage(pick(fullCard, "unavailable_reason"), true);
+        return;
+      }
+      card = fullCard;
+    } catch (err) {
+      if (current === generation && revision === drawerRevision) paintMessage(err.message, true);
+      return;
+    }
+  }
+  if (opId === "daily.stale") {
+    const spec = card.params.find(({ name }) => name === "datasets");
+    const allowed = new Set(spec?.choices || []);
+    const stale = (card.stale_datasets || []).filter((name) => allowed.has(name));
+    const selected = preset.get("datasets")?.split(",").filter(Boolean) ?? stale;
+    if (selected.some((name) => !allowed.has(name))) {
+      paintMessage(tr("所选数据集当前无法补抓。", "The selected datasets cannot be caught up right now."), true);
+      return;
+    }
+    const choices = [...new Set([...stale, ...selected])];
+    if (!choices.length) {
+      paintMessage(tr("没有落后的数据集。", "No dataset is stale."));
+      return;
+    }
+    preset = new URLSearchParams(preset);
+    preset.set("datasets", selected.join(","));
+    card = { ...card, params: card.params.map((param) => param === spec ? { ...spec, choices } : param) };
+  }
+  mountOpForm(ctx, { ...home, operations: [card] }, opId, preset, host, current, { drawer: true, scroll: false });
   const close = document.getElementById("ops-drawer-close");
   if (close) close.onclick = closeDrawer;
   host.querySelector?.("input, select, button")?.focus?.();
 }
 
-async function preview(ctx, home, card, current) {
-  const params = readForm(document.getElementById("ops-fields"), card.params);
-  await previewCard(ctx, home, card, params, current, document.getElementById("ops-preview"));
-}
-
-async function previewCard(ctx, home, card, params, current, target) {
+async function previewCard(ctx, home, card, params, current, target, isCurrent = () => true) {
   const { api, esc } = ctx;
   if (!target) return;
   target.innerHTML = `<p class="panel-note">${tr("正在预览…", "Previewing…")}</p>`;
@@ -1004,10 +1172,10 @@ async function previewCard(ctx, home, card, params, current, target) {
       body: JSON.stringify({ op: card.id, params }),
     });
   } catch (err) {
-    if (current === generation) target.innerHTML = `<p class="panel-note err">${esc(err.message)}</p>`;
+    if (current === generation && isCurrent()) target.innerHTML = `<p class="panel-note err">${esc(err.message)}</p>`;
     return;
   }
-  if (current !== generation) return;
+  if (current !== generation || !isCurrent()) return;
   const blockers = (body.blockers || []).map((item) => `<li>${esc(item)}</li>`).join("");
   const hints = (body.hints || []).map((item) => `<li>${esc(item)}</li>`).join("");
   const ackItems = body.acknowledgements || [];
@@ -1227,7 +1395,7 @@ async function renderJob(ctx, current) {
     return;
   }
   if (current !== generation) return;
-  const home = await api("/api/ops");
+  const home = await (ctx.opsStatus ? ctx.opsStatus() : api("/api/ops/status"));
   if (current !== generation) return;
   const runItems = (runs) =>
     (runs || [])
@@ -1237,7 +1405,7 @@ async function renderJob(ctx, current) {
     `<section class="page-heading">
       <div class="heading-row"><div><h1>${esc(pick(job, "title") || job.op)}</h1><p class="meta-row"><span id="ops-job-state">${esc(pick(job, "label") || job.state)}</span><code>${esc(job.command || "")}</code></p></div>
       <div class="action-row"><a class="button button-ghost" href="#/ops">${tr("返回操作", "Operations")}</a>
-        <button class="button button-danger" id="ops-cancel" type="button" ${job.state === "running" || job.state === "starting" ? "" : "disabled"}>${tr("取消", "Cancel")}</button></div></div></section>
+        <button class="button button-danger" id="ops-cancel" type="button" ${job.state === "running" || job.state === "queued" ? "" : "disabled"}>${tr("取消", "Cancel")}</button></div></div></section>
     <p class="panel-note" id="ops-job-note">${esc(job.outcome?.message || "")}</p>
     <p class="panel-note" id="ops-next" ${jobNextStep(job) ? "" : "hidden"}>${jobNextStep(job)}</p>
     <div id="ops-readiness"></div>
@@ -1249,7 +1417,7 @@ async function renderJob(ctx, current) {
       <ul class="ops-jobs" id="ops-runs-list">${runItems(job.runs)}</ul>
       <div id="ops-run-board"></div>
     </section>
-    <details class="surface-panel report-panel" id="ops-logs" ${job.state === "running" || job.state === "starting" ? "open" : ""}>
+    <details class="surface-panel report-panel" id="ops-logs" ${job.state === "running" || job.state === "queued" ? "open" : ""}>
       <summary>${tr("终端日志", "Terminal logs")}</summary>
       <div class="ops-log-grid">
         <section>
@@ -1308,7 +1476,7 @@ async function renderJob(ctx, current) {
       next.innerHTML = html;
     }
     const cancel = document.getElementById("ops-cancel");
-    if (cancel) cancel.disabled = !(latest.state === "running" || latest.state === "starting");
+    if (cancel) cancel.disabled = !(latest.state === "running" || latest.state === "queued");
     await renderPackFinish(latest, api, home.csrf_token);
     const list = document.getElementById("ops-runs-list");
     if (list && latest.runs?.length) {
@@ -1354,6 +1522,17 @@ async function renderJob(ctx, current) {
 
 function renderWizard(ctx, home, current) {
   const { api, setPage, esc } = ctx;
+  if (home.mode?.ops_enabled === false) {
+    setPage(
+      `<section class="page-heading"><div class="heading-row"><div><h1>${tr("建立数据湖", "Create the lake")}</h1></div></div></section>
+      <section class="surface-panel report-panel">
+        <p class="panel-note">${tr("这个进程不能建湖。用可写方式重新启动后再做首次配置。", "This process cannot create a lake. Restart it as a writable serve, then finish first-time setup.")}</p>
+        <p class="panel-note"><code>cne serve</code></p>
+      </section>`,
+      "ops",
+    );
+    return;
+  }
   setPage(
     `<section class="page-heading"><div class="heading-row"><div><h1>${tr("建立数据湖", "Create the lake")}</h1><p class="meta-row"><span>${tr("只能在本机完成。初始化包含全市场行情主干。", "This machine only. Initialization includes the full-market price spine.")}</span></p></div></div></section>
     <section class="surface-panel report-panel ops-form">
@@ -1433,7 +1612,7 @@ function renderWizard(ctx, home, current) {
         body: JSON.stringify({ preview_id: preview.preview_id, launch_token: preview.launch_token, acknowledged: [] }),
       });
       let latest = job;
-      while (latest.state === "starting" || latest.state === "running") {
+      while (latest.state === "queued" || latest.state === "running") {
         note.textContent = tr("体检进行中，结束后才能初始化。", "The environment check is running. Initialization waits until it finishes.");
         await new Promise((resolve) => setTimeout(resolve, 400));
         if (current !== generation) return;
@@ -1495,7 +1674,7 @@ function renderWizard(ctx, home, current) {
     go.disabled = true;
     note.textContent = tr("正在检查配置…", "Checking configuration…");
     try {
-      let fresh = await api("/api/ops");
+      let fresh = await api("/api/ops/status");
       if (current !== generation) return;
       if (fresh.mode.setup) {
         note.textContent = tr("正在生成配置…", "Creating configuration…");
@@ -1505,7 +1684,7 @@ function renderWizard(ctx, home, current) {
           body: JSON.stringify({ data_root: document.getElementById("setup-root").value.trim() }),
         });
         if (current !== generation) return;
-        fresh = await api("/api/ops");
+        fresh = await api("/api/ops/status");
         if (current !== generation) return;
         if (created.hint) {
           const hint = document.getElementById("setup-hint");

@@ -20,12 +20,12 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
-from cnequity.domain.datasets import DATASETS
+from cnequity.domain.datasets import DATASETS, DERIVE_COMMAND_DATASETS
 from cnequity.i18n import _
 
 #: Fetched from exchange files with the derivatives switches turned on.
 DERIVATIVE_DATASETS = frozenset(
-    {"futures_bars", "option_bars", "futures_contracts", "option_contracts", "futures_minute_bars"}
+    {"futures_bars", "option_bars", "futures_contracts", "option_contracts"}
 )
 
 
@@ -67,6 +67,7 @@ REPAIRS: dict[str, RepairMode] = {
     "bar-amounts": RepairMode("daily_bars", "tdx-amount-repair", {"tdx_amount_repair": True}),
     "bar-turnover": RepairMode("daily_bars", "turnover-repair", {"turnover_repair": True}),
     "bse-tip": RepairMode("daily_bars", "bse-tip-repair", {"bse_tip_repair": True}),
+    "ths-bars": RepairMode("daily_bars", "ths-bar-repair", {"ths_bar_repair": True}),
     "valuation-outage": RepairMode(
         "valuation_metrics", "fill-em-outage", {"valuation_fill_em_outage": True}
     ),
@@ -95,6 +96,8 @@ class BackfillRequest:
     ex_dates: tuple[date, ...] = ()
     #: ``bar-turnover`` repair: review price conflicts against peers.
     peer_review: bool = False
+    #: Planner-only datasets: ``gaps``, ``empty`` or ``all`` (``BackfillWindow.redo``).
+    redo: str = "gaps"
 
 
 def _spec(request: BackfillRequest):
@@ -107,6 +110,19 @@ def _listed(names: list[str]) -> str:
 
 def validate(request: BackfillRequest) -> None:
     """Raise :class:`BackfillRequestError` when the request cannot run."""
+    from cnequity.domain.datasets import RETIRED_STEPS
+
+    if request.dataset in RETIRED_STEPS:
+        raise BackfillRequestError(
+            f"{request.dataset} is no longer fetched: {RETIRED_STEPS[request.dataset]}"
+        )
+    if request.dataset in DERIVE_COMMAND_DATASETS:
+        # No fetch step writes it; the engine answered with a KeyError traceback.
+        raise BackfillRequestError(
+            _(
+                "{dataset} is computed from other datasets, not fetched: `cne derive {dataset}`"
+            ).format(dataset=request.dataset)
+        )
     spec = _spec(request)
     if request.repair is not None:
         mode = REPAIRS[request.repair]
@@ -114,24 +130,24 @@ def validate(request: BackfillRequest) -> None:
             raise BackfillRequestError(
                 f"repair {request.repair} is for {mode.dataset}, not {request.dataset}"
             )
-    if request.source is not None and request.source not in spec.backfill_source_overrides:
-        if not spec.backfill_source_overrides:
+    if request.source is not None and request.source not in spec.backfill.backfill_source_overrides:
+        if not spec.backfill.backfill_source_overrides:
             offered = [
-                f"{name} ({', '.join(s.backfill_source_overrides)})"
+                f"{name} ({', '.join(s.backfill.backfill_source_overrides)})"
                 for name, s in DATASETS.items()
-                if s.backfill_source_overrides
+                if s.backfill.backfill_source_overrides
             ]
             raise BackfillRequestError(
                 _("--source is supported for {datasets}").format(datasets=_listed(offered))
             )
         raise BackfillRequestError(
             _("{dataset} sources are {sources}").format(
-                dataset=request.dataset, sources=", ".join(spec.backfill_source_overrides)
+                dataset=request.dataset, sources=", ".join(spec.backfill.backfill_source_overrides)
             ),
             param_hint="--source",
         )
-    if request.refetch and spec.backfill_refetch is None:
-        offered = [name for name, s in DATASETS.items() if s.backfill_refetch]
+    if request.refetch and spec.backfill.backfill_refetch is None:
+        offered = [name for name, s in DATASETS.items() if s.backfill.backfill_refetch]
         raise BackfillRequestError(
             _("--refetch applies to {datasets}").format(datasets=_listed(offered))
         )
@@ -159,13 +175,7 @@ def validate(request: BackfillRequest) -> None:
                     "Derivatives debts are retried persistently by the daily update; give --start / --end to repair a historical range"
                 )
             )
-        if request.dataset == "futures_minute_bars" and (request.start or request.end):
-            raise BackfillRequestError(
-                _(
-                    "futures_minute_bars can only collect a recent window and cannot request history by --start / --end"
-                )
-            )
-        if request.symbols is not None and request.dataset != "futures_minute_bars":
+        if request.symbols is not None:
             raise BackfillRequestError(
                 _(
                     "Derivatives daily bars are fetched from exchange files; use --exchange, --symbols is not supported"
@@ -173,7 +183,7 @@ def validate(request: BackfillRequest) -> None:
             )
     if request.workers < 1:
         raise BackfillRequestError(_("--workers must be at least 1"))
-    if request.workers > 1 and not spec.backfill_parallel_dates:
+    if request.workers > 1 and not spec.backfill.backfill_parallel_dates:
         raise BackfillRequestError(
             _(
                 "--workers > 1 is only supported for margin_trading for now; other backfills use a single date-advancing lane"
@@ -206,9 +216,13 @@ def run_flags(request: BackfillRequest) -> dict[str, Any]:
     if request.source and request.dataset == "option_bars":
         flags["option_source"] = request.source
     if request.dataset in DERIVATIVE_DATASETS:
-        flags["derivatives_refresh"] = request.refetch and spec.backfill_refetch == "derivatives"
+        flags["derivatives_refresh"] = (
+            request.refetch and spec.backfill.backfill_refetch == "derivatives"
+        )
     if request.dataset == "sector_bars":
-        flags["sector_bars_force"] = request.refetch and spec.backfill_refetch == "checkpoint"
+        flags["sector_bars_force"] = (
+            request.refetch and spec.backfill.backfill_refetch == "checkpoint"
+        )
     if request.repair is not None:
         flags.update(REPAIRS[request.repair].flags)
         if request.repair == "ex-dates":
@@ -222,10 +236,11 @@ def window(request: BackfillRequest) -> dict[str, Any]:
     """The ``BackfillWindow`` fields the request sets."""
     spec = _spec(request)
     values: dict[str, Any] = {
-        "refetch": bool(request.refetch and spec.backfill_refetch == "scope"),
+        "refetch": bool(request.refetch and spec.backfill.backfill_refetch == "scope"),
         "workers": request.workers,
+        "redo": request.redo,
     }
-    if request.symbols is not None and spec.backfill_symbols_in_window:
+    if request.symbols is not None and spec.backfill.backfill_symbols_in_window:
         values["symbols"] = list(request.symbols)
     if request.start:
         values["start"] = request.start
@@ -237,6 +252,6 @@ def window(request: BackfillRequest) -> dict[str, Any]:
 def plan_modes(request: BackfillRequest) -> list[str]:
     """The ``repair_modes`` labels `--plan` prints."""
     modes = [REPAIRS[request.repair].plan_label] if request.repair else []
-    if request.refetch and _spec(request).backfill_refetch == "checkpoint":
+    if request.refetch and _spec(request).backfill.backfill_refetch == "checkpoint":
         modes.append("force")
     return modes

@@ -64,6 +64,8 @@ def test_legacy_tables_match_registry():
         "economic_calendar",
         "economic_events",
         "market_holidays",
+        # Recorded live; a session missed cannot be had again, so no date tip.
+        "quote_snapshots",
         # Exchange ETF directories are observed snapshots, not dated history.
         "etf_profiles",
         # Fetched per report period, not per date — a watermark over trade dates
@@ -93,7 +95,9 @@ def test_legacy_tables_match_registry():
         "economic_calendar",
         "economic_events",
         "market_holidays",
+        "quote_snapshots",
     }
+    assert history_mode("quote_snapshots") == "snapshot_only"
     assert fetch_semantics("fund_flow") == "snapshot"
     assert fetch_semantics("trading_status") == "snapshot"
     assert fetch_semantics("daily_bars") == "by_date"
@@ -126,10 +130,10 @@ def test_market_breadth_is_session_dense():
 
 def test_margin_trading_registry_matches_the_default_exchange_owner():
     spec = get_dataset("margin_trading")
-    assert spec.primary_source == "exchange"
+    assert spec.sources.primary_source == "exchange"
     # EastMoney is a deliberate operator-selected alternative, not an
     # automatic fallback that could silently change provenance.
-    assert spec.backup_source is None
+    assert spec.sources.backup_source is None
 
 
 def test_revisable_datasets_declare_rolling_windows_and_append_only_feeds():
@@ -139,21 +143,21 @@ def test_revisable_datasets_declare_rolling_windows_and_append_only_feeds():
     bounded window; genuinely append-only feeds must opt out explicitly so a
     future fetcher cannot accidentally treat them as revisable.
     """
-    assert get_dataset("daily_bars").reconciliation_lookback_days == 5
-    assert get_dataset("daily_bars").reconciliation_lookback_mode == "trading_day"
-    assert get_dataset("corporate_actions").reconciliation_lookback_days == 30
-    assert get_dataset("announcement_index").reconciliation_lookback_days == 30
-    assert get_dataset("financial_statement_items").reconciliation_lookback_days == 30
-    assert get_dataset("share_structure").reconciliation_lookback_days == 30
+    assert get_dataset("daily_bars").reconcile.reconciliation_lookback_days == 5
+    assert get_dataset("daily_bars").reconcile.reconciliation_lookback_mode == "trading_day"
+    assert get_dataset("corporate_actions").reconcile.reconciliation_lookback_days == 30
+    assert get_dataset("announcement_index").reconcile.reconciliation_lookback_days == 30
+    assert get_dataset("financial_statement_items").reconcile.reconciliation_lookback_days == 30
+    assert get_dataset("share_structure").reconcile.reconciliation_lookback_days == 30
 
     trade_ticks = get_dataset("trade_ticks")
     assert trade_ticks.append_only is True
-    assert trade_ticks.reconciliation_lookback_days == 0
+    assert trade_ticks.reconcile.reconciliation_lookback_days == 0
 
     for spec in DATASETS.values():
-        assert spec.reconciliation_lookback_days >= 0
+        assert spec.reconcile.reconciliation_lookback_days >= 0
         if spec.append_only:
-            assert spec.reconciliation_lookback_days == 0
+            assert spec.reconcile.reconciliation_lookback_days == 0
 
 
 def test_every_dataset_lands_in_exactly_one_tier():
@@ -166,7 +170,7 @@ def test_every_dataset_lands_in_exactly_one_tier():
 
 
 def test_futures_and_options_are_one_tier_beside_the_equity_spine():
-    """ADR-0013: derivatives sit beside the equity universe, so they are one family."""
+    """Derivatives sit beside the equity universe, so they are one family."""
     family = {
         "futures_contracts",
         "option_contracts",
@@ -174,7 +178,6 @@ def test_futures_and_options_are_one_tier_beside_the_equity_spine():
         "option_bars",
         "futures_continuous",
         "option_greeks",
-        "futures_minute_bars",
         "commodity_bars",
         "futures_member_positions",
     }
@@ -198,13 +201,16 @@ def test_report_period_datasets_are_partitioned_by_quarter():
 def test_registered_fetch_steps_cover_curated_datasets():
     """Every curated dataset is producible by a registered step."""
     import cnequity.steps  # noqa: F401 — register steps
+    from cnequity.domain.datasets import RETIRED_STEPS
     from cnequity.orchestrator.registry import STEP_REGISTRY
 
     # market_breadth/sentiment_scores are derive-style steps registered under
-    # their dataset names; instruments etc. match step names directly.
-    missing = [name for name in curated_dataset_names() if name not in STEP_REGISTRY]
+    # their dataset names; instruments etc. match step names directly. A
+    # retired dataset keeps its history but has no step left to fetch it.
+    produced = [name for name in curated_dataset_names() if name not in RETIRED_STEPS]
+    missing = [name for name in produced if name not in STEP_REGISTRY]
     assert not missing, f"curated datasets without a registered step: {missing}"
-    invalid = [name for name in curated_dataset_names() if not callable(STEP_REGISTRY[name].fn)]
+    invalid = [name for name in produced if not callable(STEP_REGISTRY[name].fn)]
     assert not invalid, f"curated datasets without a callable fetch step: {invalid}"
 
 
@@ -346,8 +352,8 @@ def test_optional_captures_are_switched_by_their_entry():
     assert {name for name in DATASETS if not is_dataset_enabled(name, off)} == switched
     on = SimpleNamespace(
         futures_enabled=True,
-        futures_minute_enabled=True,
         trade_ticks_enabled=True,
+        quote_snapshots_enabled=True,
         minute_bars_enabled=True,
         minute_bars_frequencies=("1m", "5m"),
         best_effort_enabled=None,
@@ -361,7 +367,7 @@ def test_what_load_offers_is_declared_on_the_entry():
     from cnequity.query.reader import ADJUSTABLE_DATASETS
 
     def declaring(field):
-        return {name for name, spec in DATASETS.items() if getattr(spec, field)}
+        return {name for name, spec in DATASETS.items() if getattr(spec.read, field)}
 
     assert ADJUSTABLE_DATASETS == declaring("adjustable")
     assert set(intraday_dataset_names()) <= ADJUSTABLE_DATASETS

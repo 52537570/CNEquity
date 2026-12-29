@@ -7,11 +7,9 @@ from datetime import date
 import polars as pl
 
 from cnequity.config import Config
-from cnequity.domain.rate_limit import (
-    sina_retry,
-)
 from cnequity.run_scope import backfill_of
-from cnequity.steps.bars import amounts
+from cnequity.sources.sina import sina_retry
+from cnequity.steps.bars import amounts, bar_scope
 from cnequity.steps.bars._base import (
     _SINA_RATE_LIMIT_CIRCUIT_SECONDS,
     _SINA_RATE_LIMIT_STATUS_CODES,
@@ -20,6 +18,7 @@ from cnequity.steps.bars._base import (
 from cnequity.steps.common import (
     list_trading_dates,
 )
+from equitylake_core.rate_limit import http_status_of
 
 
 def fetch_bars_via_sina(
@@ -43,7 +42,7 @@ def fetch_bars_via_sina(
     import httpx
     import polars as pl
 
-    from cnequity.adapters.sina.bars import fetch_daily_bars_sina
+    from cnequity.datasets.daily_bars.sina import fetch_daily_bars_sina
     from cnequity.steps.http_common import write_fetched
 
     default_fetch = fetch is None
@@ -87,7 +86,7 @@ def fetch_bars_via_sina(
         if len(sessions) == 1 and not backfill_of(config).active:
             bse_attempted = True
             try:
-                from cnequity.adapters.bse.daily_quotes import fetch_daily_quotes
+                from cnequity.datasets.daily_bars.bse import fetch_daily_quotes
 
                 bse = fetch_daily_quotes(sessions[0], symbols=bse_symbols, config=config)
             except Exception as exc:  # noqa: BLE001 — Sina remains the fallback
@@ -181,13 +180,16 @@ def fetch_bars_via_sina(
         except _Stop as stop:
             return symbol, None, stop.reason
         except Exception as exc:  # noqa: BLE001 — keep the rest of the board
-            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            from equitylake_core.source import FetchError
+
+            status_code = http_status_of(exc)
             logger.warning("sina bars failed for %s: %s", symbol, exc)
             if status_code in _SINA_RATE_LIMIT_STATUS_CODES:
                 reason = "rate_limited"
             elif status_code is not None:
                 reason = "http_error"
-            elif isinstance(exc, httpx.TransportError):
+            elif isinstance(exc, httpx.TransportError) or isinstance(exc, FetchError):
+                # A core fetch that ends without a status got no answer at all.
                 reason = "transport_error"
             else:
                 reason = "parse_or_adapter_error"
@@ -219,11 +221,21 @@ def fetch_bars_via_sina(
         covered_dates[symbol] = set(bars["trade_date"].to_list())
         frames.append(bars)
 
+    # The batch may start before a new listing. Use the same listing
+    # window as the staged gap check, without scanning the master when
+    # every response already covers the full range.
     expected_dates = set(list_trading_dates(config, start, end))
+    spans = None
     for symbol in requested_symbols:
         if symbol in failed:
             continue
-        if expected_dates - covered_dates.get(symbol, set()):
+        missing = expected_dates - covered_dates.get(symbol, set())
+        if not missing:
+            continue
+        if spans is None:
+            spans = bar_scope._instrument_spans(config)
+        first, last = bar_scope._bar_window(spans.get(symbol, (None, None, None)), start, end)
+        if any(first <= day <= last for day in missing):
             failed.append(symbol)
 
     supplement_findings: list[dict] = []

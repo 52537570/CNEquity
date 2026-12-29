@@ -17,25 +17,27 @@ from __future__ import annotations
 import logging
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from cnequity.config import Config
+from cnequity.config.failure_policy import (
+    DEFAULT_RUN_FAILURE_STREAK as RUN_STREAK_MIN,
+)
+from cnequity.config.failure_policy import (
+    DEFAULT_RUN_FAILURE_WINDOW_HOURS as RUN_STREAK_WINDOW_HOURS,
+)
+from cnequity.config.failure_policy import (
+    recent_run_streak,
+)
+from cnequity.orchestrator.run_table import RUNS
+from cnequity.orchestrator.verdict import stored_verdict
 from cnequity.sqlite_readonly import connect_readonly
 
 logger = logging.getLogger(__name__)
 
 __all__ = ["RUN_STREAK_WINDOW_HOURS", "RUN_STREAK_MIN", "degraded_job_findings"]
 
-# How far back to read. Long enough that a job firing hourly has several runs
-# inside it, short enough that yesterday's fixed outage does not keep a finding
-# alive: only the trailing streak counts, and it has to reach into this window.
-RUN_STREAK_WINDOW_HOURS = 24
-
-# Three consecutive misses. Two can be one source's bad minute seen twice; a
-# job that fires once a day cannot reach three inside the window at all, which
-# is deliberate — a daily job that fails is already a failed run somebody sees.
-RUN_STREAK_MIN = 3
-
-_UNHEALTHY = ("failed", "degraded")
+_UNHEALTHY = ("failed", "offline")
 
 
 def _recent_runs(
@@ -50,8 +52,8 @@ def _recent_runs(
         return []
     try:
         rows = con.execute(
-            "select job_name, status, started_at, coalesce(error_message, '') "
-            "from ingestion_runs where started_at >= ? and started_at <= ? "
+            "select run_id, job_name, status, reason_code, error_message, started_at "
+            f"from {RUNS} where started_at >= ? and started_at <= ? "
             "order by started_at",
             (
                 since.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -61,17 +63,31 @@ def _recent_runs(
                 until.strftime("%Y-%m-%dT%H:%M:%S"),
             ),
         ).fetchall()
+        names = ("run_id", "job_name", "status", "reason_code", "error_message", "started_at")
+        runs = []
+        for values in rows:
+            row: dict[str, Any] = dict(zip(names, tuple(values), strict=True))
+            status, error = str(row["status"]), str(row["error_message"] or "")
+            if status in {"degraded", "failed", "interrupted"}:
+                # A run that only carries older gaps got its day: not unhealthy.
+                verdict = stored_verdict(con, row)
+                status = "success" if verdict.ok else verdict.state.value
+                error = error or verdict.summary()
+            runs.append((str(row["job_name"]), status, str(row["started_at"]), error))
+        return runs
     except sqlite3.Error:
         return []
     finally:
         con.close()
-    return [(str(a), str(b), str(c), str(d)) for a, b, c, d in rows]
 
 
 def degraded_job_findings(config: Config, *, now: datetime | None = None) -> list[dict]:
     """Report a job whose recent runs have all come back unhealthy."""
     moment = now or datetime.now(timezone.utc)
-    since = moment - timedelta(hours=RUN_STREAK_WINDOW_HOURS)
+    rule = recent_run_streak(config)
+    if not rule.minimum:
+        return []
+    since = moment - timedelta(hours=rule.window_hours)
     runs = _recent_runs(config, since, moment)
     if not runs:
         return []
@@ -91,7 +107,7 @@ def degraded_job_findings(config: Config, *, now: datetime | None = None) -> lis
             if entry[0] not in _UNHEALTHY:
                 break
             trailing.append(entry)
-        if len(trailing) < RUN_STREAK_MIN:
+        if not rule.reached(len(trailing)):
             continue
         entries = list(reversed(trailing))
         streak = len(entries)
@@ -112,7 +128,7 @@ def degraded_job_findings(config: Config, *, now: datetime | None = None) -> lis
                 ),
                 "job_name": job,
                 "streak": streak,
-                "window_hours": RUN_STREAK_WINDOW_HOURS,
+                "window_hours": rule.window_hours,
                 "first_started_at": entries[0][1],
                 "last_started_at": entries[-1][1],
                 "statuses": statuses,

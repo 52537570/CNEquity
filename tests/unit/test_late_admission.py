@@ -13,12 +13,12 @@ from datetime import date, timedelta
 
 import polars as pl
 import pytest
+from tests.catalog_seed import publish_folders
 
 from cnequity.config import Config
 from cnequity.run_scope import set_backfill
 from cnequity.steps import bars
 from cnequity.storage.layout import init_data_layout
-from cnequity.storage.state import StateStore
 
 LISTED = date(2026, 8, 12)
 ADMITTED = date(2026, 9, 7)
@@ -87,21 +87,25 @@ def _write_bars(cfg, rows: list[tuple[str, date]]) -> None:
         pl.DataFrame({"symbol": [symbol], "trade_date": [day]}).write_parquet(
             part / f"{symbol}.parquet"
         )
+    publish_folders(cfg, "daily_bars")
 
 
 def _spans(monkeypatch, spans: dict):
     monkeypatch.setattr(bars.bar_scope, "_instrument_spans", lambda _c: spans)
 
 
-def test_the_sessions_before_admission_land_on_the_ledger(lake, monkeypatch):
+def test_the_sessions_before_admission_are_owed(lake, monkeypatch):
     _spans(monkeypatch, {"920138.BJ": (LISTED, None, "stock")})
     _write_bars(lake, [("920138.BJ", ADMITTED), ("920138.BJ", END)])
+    owed = []
+    monkeypatch.setattr(
+        bars.admission,
+        "owe_keys",
+        lambda _c, dataset, pairs, **kw: owed.extend(sorted(pairs)) or len(owed),
+    )
 
     assert bars.admission._record_late_admissions(lake, "r1", ["920138.BJ"], END) == 3
-
-    owed = StateStore(lake.meta_root).get_outstanding_keys("daily_bars")
-    assert [r["trade_date"] for r in owed] == ["2026-08-12", "2026-08-13", "2026-08-14"]
-    assert {r["reason"] for r in owed} == {"late_admission"}
+    assert owed == [("920138.BJ", day) for day in SESSIONS[:3]]
 
 
 def test_a_security_with_no_bar_at_all_owes_from_its_listing(lake, monkeypatch):
@@ -152,6 +156,18 @@ def test_a_scoped_repair_reaches_the_whole_window_it_asked_for(lake, monkeypatch
     assert bars.tip_fetch._bj_history_start(lake, SESSIONS[0], SESSIONS[-1]) == SESSIONS[0]
 
 
+def test_mixed_repair_only_charges_fallback_symbols_to_the_beijing_limit(lake):
+    lake.bj_history_lookback_days = 1
+    limit = bars.tip_fetch._BJ_SCOPED_WINDOW_MAX_SYMBOLS
+    beijing = [f"920{i:03d}.BJ" for i in range(limit)]
+    other = ["510300.SH", "159915.SZ"]
+    set_backfill(lake, symbols=beijing + other)
+    assert bars.tip_fetch._bj_history_start(lake, SESSIONS[0], SESSIONS[-1]) == SESSIONS[0]
+
+    set_backfill(lake, symbols=beijing + other + ["920999.BJ"])
+    assert bars.tip_fetch._bj_history_start(lake, SESSIONS[0], SESSIONS[-1]) == SESSIONS[-1]
+
+
 def test_a_board_wide_sweep_still_gets_the_lookback(lake, monkeypatch):
     """The scope is what bounds the cost; past that the guard is the point."""
     lake.bj_history_lookback_days = 1
@@ -167,3 +183,10 @@ def test_a_board_wide_sweep_still_gets_the_lookback(lake, monkeypatch):
 def test_an_unscoped_run_is_untouched(lake, monkeypatch):
     lake.bj_history_lookback_days = 1
     assert bars.tip_fetch._bj_history_start(lake, SESSIONS[0], SESSIONS[-1]) == SESSIONS[-1]
+
+
+def test_an_init_or_backfill_takes_the_whole_window(lake):
+    """Under the daily limit a new lake held one session of Beijing bars."""
+    lake.bj_history_lookback_days = 1
+    set_backfill(lake, active=True)
+    assert bars.tip_fetch._bj_history_start(lake, SESSIONS[0], SESSIONS[-1]) == SESSIONS[0]

@@ -21,7 +21,7 @@ derive_workers = 4
 # Maximum in-flight requests per source.  Pacing (`min_interval_seconds`) is
 # still the QPS guard; these caps protect upstream connection capacity when
 # independent DAG steps or derives overlap.
-source_concurrency = { tdx_protocol = 4, eastmoney = 4, ths = 2, ths_pages = 1, ths_bonus = 1, cninfo = 2, pboc = 2, nbs = 2, exchange = 2, sina = 4, sina_bars = 2, bse = 2, baostock = 1, tushare = 2, ths_official = 2 }
+source_concurrency = { tdx_protocol = 16, eastmoney = 4, ths = 2, ths_pages = 1, ths_bonus = 1, cninfo = 2, pboc = 2, nbs = 2, exchange = 2, sina = 4, sina_bars = 2, bse = 2, baostock = 1, tushare = 2, ths_official = 2 }
 batch_size = 100
 max_retries = 3
 retry_backoff_seconds = 5
@@ -29,9 +29,6 @@ batch_stale_seconds = 3600  # running batches without heartbeat for this long �
 batch_stall_seconds = 600   # Linux process pool: no batch done and no heartbeat this long → kill workers, retry in-process (0 = off)
 
 [incremental]
-# TTL for symbol/window-level source-empty evidence.  Set to 0 to retry every
-# missing key; instrument catalog revisions still invalidate live evidence.
-negative_evidence_ttl_days = 7
 # ISO weekday (1=Mon .. 7=Sun) on which datasets that declare a *shallow*
 # reconciliation window walk their full one instead; 0 disables tiering and
 # pays the full window on every run.
@@ -44,13 +41,24 @@ negative_evidence_ttl_days = 7
 # arrives — only the lake's completeness lags.
 deep_reconciliation_dow = 6
 
+# Optional command logging settings. Heartbeats report work after a quiet interval.
+# [logging]
+# console_level = "INFO"
+# file_level = "INFO"
+# heartbeat_seconds = 30  # 0 disables heartbeats
+# retention_days = 30    # 0 skips log cleanup
+
 [quality]
+# Consecutive unhealthy runs inside this window trigger a job health finding.
+# 0 disables this finding. The daily maintenance gate uses trading sessions.
+# run_failure_window_hours = 24
+# run_failure_streak = 3
 # What a run does when the lake audit reports `error` findings.
 #   off    — record nothing, never fail (pre-0.8.2 behaviour)
 #   shadow — record what would have been blocked, but let the run succeed
 #   block  — fail the run, so `cne status` and the pipeline exit code see it
-# The audit step depends on `compact`, so it runs *after* the rows are in
-# curated: blocking fails the run, it does not prevent the write. Shadow mode
+# The audit step depends on `compact`, so it runs *after* the rows are
+# published: blocking fails the run, it does not prevent the write. Shadow mode
 # appends one line per affected run to `meta/quality/audit_gate.jsonl`, which
 # is what to read before switching this to "block" — a gate turned on without
 # knowing how often it fires is a gate that gets turned off again.
@@ -63,8 +71,9 @@ publication_gate = "off"
 
 [tdx_protocol]
 enabled = true
-# Cross-process paced; 100ms is safer for long daily sweeps than 50ms.
-min_interval_ms = 100
+# The least time between two requests, over every process: at most 50 a second.
+# Raise it (100 = 10 a second) if TDX servers start refusing or timing out.
+min_interval_ms = 20
 # Maximum time to wait for the shared cross-process rate-limit lock.
 # A timeout fails the request so it can be retried; it never bypasses pacing.
 lock_timeout_sec = 15.0
@@ -95,7 +104,7 @@ standard = [
 
 [sources.eastmoney]
 enabled = true
-# General EastMoney HTTP lane; push2 and datacenter have stricter lanes below.
+# General EastMoney HTTP lane; datacenter has a stricter lane below.
 # These are client defaults, not a provider quota or a promise against bans.
 # sector_bars uses THS and is paced separately.
 min_interval_seconds = 0.5
@@ -107,50 +116,25 @@ timeout_sec = 30
 # Optional HTTP(S) proxy for every EastMoney host. When unset, HTTP_PROXY /
 # HTTPS_PROXY are honored. Do not rotate egress to continue a refused sweep.
 # proxy = "http://127.0.0.1:7890"
-# Refuse every push2/push2his/push2delay request locally, before it is sent,
-# so a banned IP can rest. The affected datasets fail fast as under the ban;
-# datacenter and the other EastMoney hosts are untouched.
-push2_paused = false
-# push2 IP protection (see docs/zh/operations/troubleshooting.md). After the first
-# refusal (403/429/5xx, a dropped connection, a timeout) refuse every push2
-# host until local midnight — no backup-host failover.
-push2_breaker = true
-# Hard cap on push2 requests per local day, all processes together; 0 = none.
-# Size it from this egress's own ledger, not from another lake's counts.
-push2_daily_budget = 150
-# One union-field full-market sweep shared by instruments / valuation /
-# fund_flow / the clist bar fallback, reused while the market is closed.
-push2_shared_snapshot = true
-# push2's own pacing lane, separate from datacenter: one request every
-# push2_min_interval_seconds, push2_max_concurrency in flight.
-push2_min_interval_seconds = 4.0
-push2_max_concurrency = 1
 # datacenter-web: it serves most EastMoney datasets, including valuation.
 # Breaker after datacenter_breaker_strikes refusals in a row
-# (403/429/5xx, refused/reset/dropped connection; a slow-report timeout is not
-# a refusal), or at once when "busy" survives every backoff.
+# (403/429/5xx, refused/reset/dropped connection; a slow-report timeout or this
+# machine being offline is not a refusal), or at once when "busy" survives every
+# backoff. It rests the source for 5, 15, then 60 minutes (an hour, then the day,
+# for 403/429/"busy"), and one request tests it before the others follow.
 datacenter_breaker = true
 datacenter_breaker_strikes = 3
-# Fast-news lane (handshake + list host): after news_breaker_strikes refused
-# sweeps in a row it stays closed until local midnight, instead of sending one
-# more probe on every 15-minute tick. A dead proxy or a timeout does not count.
-news_breaker = true
-news_breaker_strikes = 3
 # 0 = count requests per day (meta/rate_limits/eastmoney_guard.json) without a cap;
 # set a cap from the measured count.
 datacenter_daily_budget = 0
-# Optional daily cap shared by push2 and datacenter on this egress; 0 = observe only.
+# Optional daily cap on every guarded EastMoney request on this egress; 0 = observe only.
 daily_budget = 0
 # datacenter's own lane, separate from the other EastMoney hosts.
 datacenter_min_interval_seconds = 1.0
 datacenter_max_concurrency = 2
-# Optional failover for proxy instability: only push2his historical K-lines
-# retry once with trust_env=false, and never after the push2 breaker trips. Keep false where policy requires all traffic
-# to use the proxy.
-direct_fallback = false
 # Optional: only these hosts (and their subdomains) use `proxy`; the other
 # EastMoney hosts connect directly. Unset = every host uses the proxy.
-# proxy_hosts = ["push2.eastmoney.com", "push2his.eastmoney.com", "push2delay.eastmoney.com"]
+# proxy_hosts = ["datacenter-web.eastmoney.com"]
 
 [sources.ths]
 # 同花顺 — primary source for sector_bars (board index OHLC), history and daily.
@@ -182,6 +166,12 @@ min_interval_seconds = 1.0
 [sources.pboc]
 enabled = true
 min_interval_seconds = 1.0
+
+# 国家外汇管理局 — 人民币汇率中间价 (macro_indicators). One table per window;
+# a daily run asks for one day, a backfill for the whole window at once.
+[sources.safe]
+enabled = true
+min_interval_seconds = 2.0
 
 # 国家统计局 — the 制造业 PMI release, used to cross-check the vendor's value.
 # Disable this source to skip NBS comparisons; exchange checks have their own gate.
@@ -270,6 +260,9 @@ enabled = false
 min_interval_seconds = 1.0
 # token_file = "~/.config/cnequity/tushare_token"
 # api_url = "https://api.tushare.pro"
+# Backfill-only by default. `daily = true` adds a `tushare` group to the daily
+# run, which runs only while the key passes its check (`cne serve` can check it).
+# daily = false
 
 # Optional 同花顺 official API (fuyao.aicubes.cn) — a licensed peer source, never
 # a primary. With no key every path that uses it degrades to silence and the lake
@@ -278,7 +271,7 @@ min_interval_seconds = 1.0
 # (as for [sources.tushare] above).
 #
 # `verify` and `backfill` are deliberately separate. Verification writes source
-# snapshots and findings and never touches curated rows, so it is safe whenever a
+# snapshots and findings and never touches published rows, so it is safe whenever a
 # key is present. Backfill changes what the lake holds — the 2016-2024 balance
 # sheet and cash-flow gap — so it stays off until asked for.
 [sources.ths_official]
@@ -287,6 +280,16 @@ min_interval_seconds = 0.4
 verify = true
 backfill = false
 # api_key_file = "~/.config/cnequity/ths_official_key"
+
+[financial_statement_items]
+# Which collection writes the three statements (balance, income, cash flow):
+#   "dmsk" — EastMoney's results report and DMSK statements, 30 items. The F10
+#            statements also run each day, add the items DMSK never had, and
+#            report how they agree with DMSK on the other 30.
+#   "f10"  — EastMoney's F10 statements, every item for general companies,
+#            banks, insurers and brokers. The results report keeps only the
+#            per-share and ratio indicators.
+statements = "dmsk"
 
 [margin_trading]
 # "exchange" reads 融资融券 detail from the SSE and SZSE, which compile it from
@@ -304,7 +307,7 @@ source = "exchange"
 [adj_factors]
 source = "sina"
 adjust_types = ["hfq"]
-# The factor series has one vendor, so each step is re-derived from curated
+# The factor series has one vendor, so each step is re-derived from published
 # `corporate_actions` (a different vendor) and the disagreement is reported.
 # Findings are advisory — they mark the run degraded, they never fail it.
 # Tolerance is materiality, not equality: the two sides round differently.
@@ -316,7 +319,7 @@ crosscheck_error_bps = 200
 [sentiment]
 # Batch path uses keyword lexicon only; SnowNLP is for on-demand stock_news.
 use_snownlp = false
-# HTTP stock_news fallback cap (primary news channel is curated news_headlines).
+# HTTP stock_news fallback cap (primary news channel is the published news_headlines).
 news_symbol_limit = 50
 
 [minute_bars]
@@ -342,12 +345,26 @@ symbols = []
 # frequency with real history. 15m/30m/60m are not frequencies here: they are
 # resampled from 1m/5m, at query time or stored with `cne derive minute_bars_15m`.
 frequencies = ["1m"]
-# Concurrent TDX connections for the intraday fetch. This does NOT raise the
-# request rate — the limiter is cross-process and paces every request either
-# way — it only stops one lane idling on network latency between calls.
-# Four workers can hide network latency without exceeding the configured
-# request-start pace. Actual throughput depends on the TDX host and scope.
-fetch_workers = 4
+# Requests in flight at once. Unset, the fetch fills the TDX in-flight cap
+# (source_concurrency.tdx_protocol); set it to leave room for something else.
+# fetch_workers = 4
+
+[quote_snapshots]
+# Intraday quote snapshots, recorded by `cne realtime record` while the session
+# runs and published by the daily update after the close. `cne schedule`
+# starts the recorder on trading days. Off by default: an hour the recorder
+# missed cannot be fetched again later (no vendor replays its quote page), so
+# such a session is recorded as lost rather than owed.
+#
+# scope: "watchlist" (the symbols below; codes, names or pinyin) or "all"
+# (every A-share listing, about 5,500 rows a poll). A row is written only
+# when a symbol's quote changed since the previous poll.
+enabled = false
+scope = "watchlist"
+symbols = []
+# Seconds between polls. Default 10 for a watchlist (at least 3), 60 for
+# "all" (at least 30).
+# interval = 10
 
 [trade_ticks]
 # Transaction records (分笔). Its own block, not a switch inside [minute_bars]:
@@ -376,13 +393,11 @@ symbols = []
 # to ~300 names and so fails here until you raise this on purpose — the
 # friction is deliberate, because the disk and the wire time are yours.
 max_symbols = 200
-# Concurrent TDX connections. As with [minute_bars], this does not raise the
-# request rate (the limiter paces every request); it stops a lane idling on
-# latency; actual throughput is route-dependent.
-fetch_workers = 4
+# Requests in flight at once, as in [minute_bars]; unset fills the TDX cap.
+# fetch_workers = 4
 
 [futures]
-# Per-contract futures and option chains (ADR-0013): futures_contracts,
+# Per-contract futures and option chains: futures_contracts,
 # option_contracts, futures_bars, option_bars. Off by default and not part of
 # `cne init`; nothing here costs anything until you turn it on.
 #
@@ -415,16 +430,6 @@ options = true
 # "official" reads DCE itself and is only worth choosing where
 # `cne sources probe` shows the `dce` probe green.
 dce_route = "sina"
-# One-minute bars (futures_minute_bars), for a watchlist only. Sina keeps the
-# latest 1023 bars per contract — about two sessions for a product that trades
-# at night — so this grows forward from the day it is enabled, has no history
-# before that, and must run every session. Night bars belong to the next
-# trading day. `minute_products` captures each product's two most-held
-# contracts on the latest session; `minute_contracts` names contracts.
-minute_enabled = false
-minute_products = []            # e.g. ["CU.SHF", "M.DCE", "IF.CFE"]
-minute_contracts = []           # e.g. ["SC2612.INE"]
-minute_max_contracts = 100
 
 [failover]
 enabled = true
@@ -435,7 +440,9 @@ backfill_snapshots = false
 [[failover.datasets]]
 name = "daily_bars"
 primary = "tdx_protocol"
-backup = "eastmoney"
+# The independent same-day peer: Sina's batch quotes, about eight requests for
+# the market.
+backup = "sina"
 compare_fields = ["close", "volume"]
 price_tolerance_bps = 10
 # Capture the independent peer every clean primary day so the revision gate
@@ -464,7 +471,7 @@ revision_gate = true
 # arbitrated same-day; SZSE serves any past date.
 price_tolerance_bps = 10
 # Turnover is looser on purpose: the exchange daily total folds in trading a
-# continuous-auction bar excludes, so curated is legitimately a little lower.
+# continuous-auction bar excludes, so the lake's figure is legitimately a little lower.
 # The finding fires on the *share* of the universe, so a standing definitional
 # gap stays quiet while a widening one is caught.
 turnover_tolerance_bps = 100
@@ -476,6 +483,9 @@ turnover_max_fraction = 0.15
 enabled = true
 compression = "gzip"
 max_payload_bytes = 33554432
+# `cne run maintain` packs days at least this old into two Parquet files per
+# day (zstd), read in place; 0 keeps every payload as its own file.
+pack_after_days = 7
 # Omit datasets to archive the built-in critical/snapshot-only set, including
 # per-page financial and shareholder backfills. This trades disk for recovery.
 # datasets = ["announcement_index", "financial_statement_items", "top_holders"]
@@ -489,6 +499,20 @@ max_payload_bytes = 33554432
 # files no kept generation still shares. An interactive `cne run clean` can
 # delete after its preview; a scheduled run only previews.
 keep_generations = 5
+# A superseded revision is kept only if it was current within this many days;
+# 0 sets no limit. The lake's history is lake-wide, so an old revision kept
+# for one dataset keeps every other table's replaced files of that time too.
+keep_days = 7
+
+[storage.free_space]
+# Free space on the lake's disk, in GB. Below warn_gb, catalog retention keeps
+# replaced revisions for one day instead of keep_days (current and held ones
+# stay) and `cne run maintain` reports a problem. Below stop_gb, runs, backfills,
+# derives and repairs refuse to fetch or publish anything. 0 turns either off.
+# "auto" scales with the disk: warn_gb is 15% of it (at most 50), stop_gb 5%
+# (at most 10).
+warn_gb = "auto"
+stop_gb = "auto"
 
 [universe]
 # Which instrument classes the daily fetch covers. The security master also
@@ -511,7 +535,7 @@ ingest_listed_funds = false
 [datasets]
 # Best-effort datasets are off unless named here: live snapshots whose history
 # starts the day a lake turns them on, a source retired in 2024, or feeds that
-# fail often (EastMoney push2 money flow, news, popularity ranks). The schedule
+# fail often (news, popularity ranks). The schedule
 # groups below skip them, and freshness reports them as removed, not stale.
 # `cnequity.query.list_datasets()` shows each dataset's support level.
 #   best_effort = ["all"]
@@ -519,7 +543,17 @@ ingest_listed_funds = false
 # A group's own steps_add naming one also turns it on.
 best_effort = []
 
-# Wave DAG for daily job (see docs/zh/datasets/catalog.md)
+# Where this lake's history of a dataset begins, when it starts later than the
+# source does. The planner does not owe earlier days; move a date earlier to
+# backfill further back.
+# [datasets.history_from]
+# fund_flow = 2023-09-11
+# Where it ends, when its only source is gone. Later days are not owed; remove
+# the line once a new source is set up.
+# [datasets.history_until]
+# fund_flow = 2026-11-04
+
+# Wave DAG for the daily job
 [[job.daily.waves]]
 name = "reference"
 parallel = true
@@ -549,24 +583,16 @@ steps = [
     "audit",
 ]
 
-# Group start times. Every `daily*` job takes the same non-blocking
-# `daily_ingestion` lock, so a group that is still running when the next one
-# fires does not queue — the next one aborts and that group is simply missing
-# for the day. Spacing therefore has to cover the *slowest* plausible run, not
-# the typical one.
-#
-# Use observed runtimes from your own scope/cache/route to size schedules.
-# Prefer one scheduler sequencing the required groups; do not assume a region
-# or worker count guarantees a particular runtime.
 # When the scheduled jobs run, in Beijing time — whatever the host timezone.
-# launchd/cron wake them hourly; each runs once per session after its run_at.
+# The system timer checks every minute; each job runs after its configured run_at.
 [job.daily]
 run_at = "17:30"
 [job.stale]
-# Only retries the snapshot datasets the day's run missed.
+# Only retries the snapshot datasets the day's run missed: every 30 minutes from
+# this time until none is missing or the next session opens at 09:15.
 run_at = "21:00"
 # `cne run maintain`, which the scheduled timer runs once after each session's
-# daily update: run audit (whole lake on full_audit_weekday), freshness gate,
+# daily update: run audit, freshness gate,
 # source probes and SLO, run-evidence check, metadata backup, expiry preview.
 [source_health]
 # Label of this machine's network egress, carried by every source probe and health
@@ -578,6 +604,7 @@ run_at = "21:00"
 [job.maintenance]
 # ISO weekday (1 = Monday … 7 = Sunday) of the whole-lake audit, which reads
 # every Parquet file and can take hours on a large lake; 0 never runs it.
+# The timer runs this as a separate calendar-day job, including weekends.
 full_audit_weekday = 6
 # Metadata archives (manifest DB, receipts, quality findings); default
 # {data.root}/backups. Keep it on another disk if you can.
@@ -589,13 +616,12 @@ backup_retention_count = 30
 gate_groups = ["core"]
 soft_fail_max_days = 3
 
-# Per-group fetch frequency (docs/zh/getting-started/configuration.md, 取数频率):
+# Per-group fetch frequency (docs/zh/getting-started/configuration.md):
 #   cadence = "daily"   (default) or "weekly"
 #   weekday = 5         weekly: run on the last session of the week up to this ISO weekday
 # A weekly group rests only its history datasets (they catch up by date on the
 # next run); its snapshot datasets (fund_flow, hot_rank, trading_status, …)
 # still run every session, since a missed snapshot day is lost for good.
-# futures_minute_bars also runs every session: its rolling window expires.
 # `core` carries what the [[job.daily.waves]] spine fetches and derives, so the
 # group schedule loses nothing; the finalize steps run in their fixed order
 # after compact. Kept lean on purpose: `audit` reads the whole lake, so
@@ -605,7 +631,6 @@ soft_fail_max_days = 3
 # Nothing here reads Tushare: it is a temporary source for filling history
 # (`cne backfill <dataset>`), never a daily route. `name_history` is one of them.
 [job.daily.groups.core]
-at = "16:00"
 parallel = true
 # financial_statement_items and share_structure are core datasets and run here,
 # daily: a weekly group would leave new filings and share changes out of the
@@ -619,93 +644,92 @@ steps = [
 ]
 
 [job.daily.groups.capital]
-at = "17:00"
 parallel = true
 steps = [
-  "fund_flow", "northbound_holdings", "northbound_flows", "margin_trading",
-  "valuation_metrics", "sector_members",
+  "fund_flow", "northbound_holdings", "margin_trading",
+  "valuation_metrics", "sector_members", "limit_prices", "etf_shares",
+  "share_repurchases",
   "compact",
 ]
 
 [job.daily.groups.signals]
-at = "17:20"
 parallel = true
 steps = ["dragon_tiger", "block_trades", "compact"]
 
 [job.daily.groups.fundamentals]
-at = "17:35"
 parallel = true
 # shareholder_counts is quarterly data, but filings trickle in over the weeks
 # after each period end, so a daily re-sweep of the two most recent periods is
 # how newly-disclosed ones get picked up.
 #
-# top_holders is deliberately NOT here: its page walk is far larger than those
-# two and can overrun the gap to the next group. Run it on its own cadence:
-# `cne backfill top_holders --start ... --end ...`.
+# top_holders is deliberately NOT here. A run reads float notices from the
+# last 30 days and the total report only for those record dates; add the step
+# to a group, or fill history with `cne backfill top_holders --start ... --end ...`.
 steps = [
   "earnings_disclosure_schedule",
   "index_constituents", "industry_members",
-  "shareholder_counts", "compact",
+  "shareholder_counts", "earnings_forecasts", "compact",
 ]
 
 [job.daily.groups.macro_risk]
-at = "17:55"
 parallel = true
-steps = ["macro_indicators", "market_breadth", "share_unlock_schedule", "commodity_bars", "compact"]
+steps = ["macro_indicators", "market_breadth", "share_unlock_schedule", "commodity_bars",
+  "pledge_stats", "compact"]
 
 [job.daily.groups.research]
-at = "18:15"
 parallel = true
 # Rotation / headlines before sentiment so batch can score lake news without HTTP.
 # `sentiment_scores` reads committed announcements and headlines out of the
 # lake, so it needs those feeds published — not fetched in the same run. They
 # are ingested by [job.events.groups] on their own calendar-day cadence.
 steps = ["etf_profiles", "institutional_holdings", "analyst_consensus",
-  "hot_rank", "sector_bars", "sector_fund_flow",
-  "sentiment_scores", "compact"]
+  "hot_rank", "sector_bars", "sector_fund_flow_ths",
+  "convertible_bonds", "sentiment_scores", "compact"]
 
 # Futures and options. Every step returns without a request unless [futures]
 # enabled = true, so the group is harmless on a lake that has not opted in.
 # After macro_risk because the exchanges publish their files in the late
 # afternoon.
 [job.daily.groups.derivatives]
-at = "18:30"
 parallel = true
 steps = [
   "futures_bars", "option_bars", "futures_contracts", "option_contracts",
-  "futures_minute_bars",
   "compact", "derive_futures_continuous", "derive_option_greeks",
 ]
 
-# Not scheduled by anything: `cne run daily --group intraday` only. Enable
-# [minute_bars] first, and read the horizon note there before expecting history.
+# Enable [minute_bars] to schedule capture. After compact, keep already-stored
+# resamples current. Each frequency is first created explicitly with cne derive.
 [job.daily.groups.intraday]
-at = "18:45"
 parallel = true
-steps = ["minute_bars", "minute_bars_5m", "compact"]
+steps = [
+  "minute_bars", "minute_bars_5m", "compact",
+  "derive_minute_bars_15m", "derive_minute_bars_30m", "derive_minute_bars_60m",
+]
 
-# Also unscheduled: `cne run daily --group ticks`. Its own group rather than a
-# fourth entry in `intraday` above, so that turning on minute bars cannot drag
-# transaction records along with it. Enable [trade_ticks] first.
+# Ticks have their own group, so enabling minute bars cannot enable transaction
+# capture. Enable [trade_ticks] to schedule it.
 [job.daily.groups.ticks]
-at = "19:00"
 parallel = true
 steps = ["trade_ticks", "compact"]
+
+# Publishes what `cne realtime record` spooled during the session. Enable
+# [quote_snapshots] to schedule it.
+[job.daily.groups.realtime]
+steps = ["quote_snapshots", "compact"]
 
 # Weekly catch-net for corporate actions: every symbol's TDX ex-rights records
 # for the last month (about 24 minutes on one connection). The daily path finds
 # events from the exchange's adjusted previous close and misses a cash dividend
 # under half a tick, or a day it did not run.
 [job.daily.groups.actions_sweep]
-at = "19:30"
 cadence = "weekly"
 parallel = false
 steps = ["corporate_actions_sweep", "compact"]
 
 # 7x24 event streams. Disclosures and news are published on weekends and
 # holidays too, so these groups belong to their own job: `cne run events`
-# ignores the trading calendar and takes the `events_ingestion` lock, which the
-# evening batch does not hold. Only calendar-scoped datasets may be scheduled
+# ignores the trading calendar and runs beside the evening batch in the job
+# queue. Only calendar-scoped datasets may be scheduled
 # here, and a step may not also appear under [job.daily] (`cne validate` checks
 # both) — the two jobs would otherwise ingest it twice, concurrently.
 #
@@ -717,7 +741,6 @@ steps = ["corporate_actions_sweep", "compact"]
 #   0 20 * * *   cne run events --group disclosures
 #   */30 9-22 * * *   cne run events --group news_wire
 [job.events.groups.disclosures]
-at = "20:00"
 parallel = true
 steps = ["announcement_index", "compact"]
 
@@ -726,12 +749,10 @@ steps = ["announcement_index", "compact"]
 # needs the compact above to have published them. `cne run events` runs the
 # groups in the order they appear here.
 [job.events.groups.regulatory]
-at = "20:20"
 parallel = true
 steps = ["regulatory_events", "compact"]
 
 [job.events.groups.news_wire]
-at = "21:00"
 parallel = true
 steps = ["news_headlines", "flash_news_wire", "compact"]
 
@@ -767,10 +788,20 @@ names = [
 enabled = true
 datasets = ["stock_news", "research_reports"]
 
+# Web and MCP share this limit on the rows selected before paging.
+# [query]
+# scan_budget_rows = 4000000
+
 [duckdb]
 path = "{data.root}/duckdb/cnequity.duckdb"
 memory_limit = "2GB"
-threads = 4
+# threads: unset uses every core, as load() does; set a number to cap queries.
+# threads = 4
+# Optional overrides for write, audit, export and maintenance connections.
+# Each accepts memory_limit, threads, temp_directory and max_temp_directory_size.
+# [duckdb.write]
+# memory_limit = "4GB"
+# max_temp_directory_size = "20GB"
 
 # Optional. `cne decision-data` refuses any window reaching this date, so a
 # research holdout stays unseen by evidence inventories. Unset: no limit.

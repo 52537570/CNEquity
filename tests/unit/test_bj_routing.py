@@ -12,7 +12,7 @@ from cnequity.domain.schemas import DAILY_BARS_SCHEMA
 from cnequity.domain.symbols import is_tdx_servable, split_by_quote_source
 from cnequity.steps.bars import fetch_bars_via_sina, repair_bse_tip_amounts_from_curated
 from cnequity.steps.bars.bar_scope import _resolve_daily_bar_scope
-from cnequity.steps.delisted import catalog_path
+from cnequity.steps.delisted import catalog_path, publish_delisting_evidence
 from cnequity.steps.reference import _merge_untdxable_instruments
 from cnequity.storage.parquet import StagingWriter
 
@@ -106,13 +106,13 @@ def test_bse_is_primary_for_a_current_single_session(tmp_path, monkeypatch):
     monkeypatch.setattr("cnequity.steps.bars.staging.list_trading_dates", lambda *args: [day])
     monkeypatch.setattr("cnequity.steps.bars.tip_fetch.list_trading_dates", lambda *args: [day])
     monkeypatch.setattr(
-        "cnequity.adapters.bse.daily_quotes.fetch_daily_quotes", lambda *args, **kwargs: bse
+        "cnequity.datasets.daily_bars.bse.fetch_daily_quotes", lambda *args, **kwargs: bse
     )
 
     def no_sina(*args, **kwargs):
         raise AssertionError("Sina should not be called when BSE covers the BJ tip")
 
-    monkeypatch.setattr("cnequity.adapters.sina.bars.fetch_daily_bars_sina", no_sina)
+    monkeypatch.setattr("cnequity.datasets.daily_bars.sina.fetch_daily_bars_sina", no_sina)
     result = fetch_bars_via_sina(
         cfg,
         ["920000.BJ"],
@@ -147,10 +147,10 @@ def test_bse_rows_are_counted_with_sina_residuals(tmp_path, monkeypatch):
     monkeypatch.setattr("cnequity.steps.bars.staging.list_trading_dates", lambda *args: [day])
     monkeypatch.setattr("cnequity.steps.bars.tip_fetch.list_trading_dates", lambda *args: [day])
     monkeypatch.setattr(
-        "cnequity.adapters.bse.daily_quotes.fetch_daily_quotes", lambda *args, **kwargs: bse
+        "cnequity.datasets.daily_bars.bse.fetch_daily_quotes", lambda *args, **kwargs: bse
     )
     monkeypatch.setattr(
-        "cnequity.adapters.sina.bars.fetch_daily_bars_sina",
+        "cnequity.datasets.daily_bars.sina.fetch_daily_bars_sina",
         lambda symbol, **kwargs: _bars(symbol, [day]),
     )
 
@@ -174,10 +174,10 @@ def test_bse_tip_amount_requires_exact_sina_ohlcv(tmp_path, monkeypatch):
         source_intervals={"bse": 0.0},
     )
     day = date(2026, 8, 21)
-    bse = _bars("920000.BJ", [day]).with_columns(pl.lit(1234.5).alias("amount"))
-    monkeypatch.setattr(
-        "cnequity.adapters.bse.daily_quotes.fetch_daily_quotes", lambda *a, **k: bse
+    bse = _bars("920000.BJ", [day]).with_columns(
+        pl.lit(1234.5).alias("amount"), pl.lit(0.9).alias("pre_close")
     )
+    monkeypatch.setattr("cnequity.datasets.daily_bars.bse.fetch_daily_quotes", lambda *a, **k: bse)
 
     result = fetch_bars_via_sina(
         cfg,
@@ -190,6 +190,7 @@ def test_bse_tip_amount_requires_exact_sina_ohlcv(tmp_path, monkeypatch):
 
     staged = _staged(cfg, "run-1")
     assert staged["amount"].item() == 1234.5
+    assert staged["pre_close"].item() == 0.9
     assert staged["source"].item() == "bse"
     assert result["context_updates"]["audit_findings"][0]["check"] == (
         "daily_bars_bse_amount_supplement"
@@ -207,9 +208,7 @@ def test_bse_tip_mismatch_keeps_sina_amount_null(tmp_path, monkeypatch):
         pl.lit(2.0).alias("close"),
         pl.lit(1234.5).alias("amount"),
     )
-    monkeypatch.setattr(
-        "cnequity.adapters.bse.daily_quotes.fetch_daily_quotes", lambda *a, **k: bse
-    )
+    monkeypatch.setattr("cnequity.datasets.daily_bars.bse.fetch_daily_quotes", lambda *a, **k: bse)
 
     result = fetch_bars_via_sina(
         cfg,
@@ -226,6 +225,36 @@ def test_bse_tip_mismatch_keeps_sina_amount_null(tmp_path, monkeypatch):
     assert result["context_updates"]["audit_findings"][0]["check"] == (
         "daily_bars_bse_quote_mismatch"
     )
+    sample = result["context_updates"]["audit_findings"][0]["sample_keys"][0]
+    assert sample["differing_fields"] == ["close"]
+    assert sample["bse_volume_delta"] == 0
+
+
+def test_volume_disagreement_is_traceable_without_changing_the_bar(tmp_path, monkeypatch):
+    from cnequity.steps.bars.amounts import _supplement_bse_tip_amounts
+
+    cfg = Config(data_root=tmp_path / "data", sources={"bse": True})
+    day = date(2026, 8, 21)
+    symbols = [f"92000{i}.BJ" for i in reversed(range(10))]
+    original = pl.concat([_bars(symbol, [day]) for symbol in symbols])
+    official = original.with_columns(pl.lit(110).alias("volume"), pl.lit(110.0).alias("amount"))
+    monkeypatch.setattr(
+        "cnequity.datasets.daily_bars.bse.fetch_daily_quotes", lambda *a, **k: official
+    )
+    result, [finding] = _supplement_bse_tip_amounts(cfg, original, trade_date=day, symbols=symbols)
+    assert result.select(original.columns).equals(original)
+    assert result["pre_close"].null_count() == result.height
+    assert finding["rows_mismatched"] == 10
+    assert [r["symbol"] for r in finding["sample_keys"]] == sorted(symbols)[:8]
+    assert finding["sample_keys"][0] == {
+        "symbol": "920000.BJ",
+        "trade_date": day.isoformat(),
+        "source": "sina",
+        "differing_fields": ["volume"],
+        "volume": 10,
+        "bse_volume": 110,
+        "bse_volume_delta": 100,
+    }
 
 
 def test_scoped_daily_backfill_rejects_unknown_instrument(tmp_path, monkeypatch):
@@ -256,9 +285,7 @@ def test_bse_curated_repair_does_not_call_sina(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "cnequity.steps.bars.index_history.load_symbols", lambda config: ["920000.BJ"]
     )
-    monkeypatch.setattr(
-        "cnequity.adapters.bse.daily_quotes.fetch_daily_quotes", lambda *a, **k: bse
-    )
+    monkeypatch.setattr("cnequity.datasets.daily_bars.bse.fetch_daily_quotes", lambda *a, **k: bse)
 
     result = repair_bse_tip_amounts_from_curated(cfg, day, "run-repair", ["920000.BJ"])
 
@@ -284,7 +311,7 @@ def test_bse_curated_repair_does_not_claim_success_when_bse_is_unavailable(tmp_p
         "cnequity.steps.bars.index_history.load_symbols", lambda config: ["920000.BJ"]
     )
     monkeypatch.setattr(
-        "cnequity.adapters.bse.daily_quotes.fetch_daily_quotes",
+        "cnequity.datasets.daily_bars.bse.fetch_daily_quotes",
         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("BSE down")),
     )
 
@@ -429,6 +456,8 @@ def _cfg_with_catalog(tmp_path, entries: dict[str, str], bars_through: date):
     path = catalog_path(cfg)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"delisted": entries, "never_issued": []}))
+    # Readers take the published copy, as the delisting step leaves it.
+    publish_delisting_evidence(cfg)
     part = cfg.curated_root / "daily_bars" / f"trade_date={bars_through.isoformat()}"
     part.mkdir(parents=True, exist_ok=True)
     pl.DataFrame({"symbol": ["600519.SH"], "trade_date": [bars_through]}).write_parquet(
@@ -483,7 +512,7 @@ def _board(symbols_to_names: dict[str, str]):
 
 
 def _patch_board(monkeypatch, result):
-    import cnequity.adapters.bse.instruments as bse_instruments
+    import cnequity.datasets.instruments.bse as bse_instruments
 
     def _fetch(trade_date, *, client=None, config=None):
         if isinstance(result, Exception):
@@ -522,6 +551,65 @@ def test_a_beijing_board_outage_leaves_the_snapshot_exactly_as_it_was(tmp_path, 
     _patch_board(monkeypatch, RuntimeError("bse down"))
 
     assert _merge_bse_instruments(cfg, live, date(2026, 9, 15)).equals(live)
+
+
+def test_a_beijing_board_outage_keeps_listings_the_sweep_never_knew(tmp_path, monkeypatch):
+    """Board-discovered names are absent from the 327-name sweep replay.
+
+    On 2026-12-16 and 12-17 the board answered 403, the snapshot fell back to
+    those 327, and compact inferred delist_date=2026-12-15 for 32 names that
+    were still trading.
+    """
+    from datetime import datetime, timezone
+
+    from cnequity.domain.schemas import with_provenance
+    from cnequity.steps.reference import _merge_bse_instruments
+
+    cfg = Config(data_root=tmp_path / "data", sources={"bse": True})
+    root = cfg.curated_root / "instruments"
+    root.mkdir(parents=True)
+    held = with_provenance(
+        _live_instruments(["600519.SH", "920025.BJ", "920099.BJ"]).with_columns(
+            pl.when(pl.col("symbol") == "920099.BJ")
+            .then(pl.lit(date(2026, 9, 1)))
+            .otherwise(pl.col("delist_date"))
+            .alias("delist_date")
+        ),
+        source="bse",
+        data_version="v1",
+    ).with_columns(pl.lit(datetime(2026, 12, 15, tzinfo=timezone.utc)).alias("fetched_at"))
+    held.write_parquet(root / "part-0.parquet")
+    live = _live_instruments(["600519.SH"])
+    _patch_board(monkeypatch, RuntimeError("bse down"))
+
+    out = _merge_bse_instruments(cfg, live, date(2026, 12, 16))
+
+    assert set(out["symbol"]) == {"600519.SH", "920025.BJ"}
+
+
+def test_a_later_board_does_not_make_a_listed_name_absent(tmp_path, monkeypatch):
+    """The board of 12-25 cannot say who had left by 12-24: 920025 may have traded that day."""
+    from cnequity.domain.schemas import with_provenance
+    from cnequity.steps.reference import _merge_bse_instruments
+
+    cfg = Config(data_root=tmp_path / "data", sources={"bse": True})
+    root = cfg.curated_root / "instruments"
+    root.mkdir(parents=True)
+    with_provenance(
+        _live_instruments(["920025.BJ", "920038.BJ"]), source="bse", data_version="v1"
+    ).write_parquet(root / "part-0.parquet")
+    board = _board({"920038.BJ": "森合高科"})
+    live = _live_instruments(["600519.SH"])
+
+    def merged(session):
+        _patch_board(monkeypatch, board.with_columns(pl.lit(session).alias("board_session")))
+        return _merge_bse_instruments(cfg, live, date(2026, 12, 24))
+
+    later = merged(date(2026, 12, 25))
+    assert sorted(later["symbol"]) == ["600519.SH", "920025.BJ", "920038.BJ"]
+    assert "board_session" not in later.columns
+    # The session's own board does speak for who left.
+    assert sorted(merged(date(2026, 12, 24))["symbol"]) == ["600519.SH", "920038.BJ"]
 
 
 def test_a_disabled_bse_source_is_not_consulted(tmp_path, monkeypatch):
@@ -596,13 +684,13 @@ def test_recovered_beijing_names_are_enriched_not_stranded(tmp_path, monkeypatch
     placeholder. Enriching before the merge therefore discovered sixteen names
     and then guaranteed none of them would ever be fetched.
     """
-    import cnequity.adapters.eastmoney.instruments as em_instruments
+    import cnequity.datasets.instruments.list_dates as em_instruments
     import cnequity.steps.reference as reference
 
     cfg = Config(data_root=tmp_path / "data", sources={"bse": True, "eastmoney": True})
     _patch_board(monkeypatch, _board({"920038.BJ": "森合高科"}))
     monkeypatch.setattr(
-        em_instruments, "fetch_list_date_map", lambda **_: {"920038.BJ": date(2026, 8, 5)}
+        em_instruments, "_baostock_list_dates", lambda *_a, **_k: {"920038.BJ": date(2026, 8, 5)}
     )
     monkeypatch.setattr(
         reference, "fetch_instruments", lambda **_: _live_instruments(["600519.SH"])
@@ -975,3 +1063,185 @@ def test_a_renamed_code_reaches_neither_the_fetch_nor_the_events(tmp_path, monke
 
     assert "430090.BJ" not in targets
     assert set(targets) == {"600001.SH", "830002.BJ"}
+
+
+def test_sina_range_skips_only_sessions_outside_verified_listing_life(tmp_path, monkeypatch):
+    from cnequity.steps.bars import bar_scope
+
+    cfg = Config(data_root=tmp_path / "data", sources={"sina": True})
+    first, listed, last = (date(2026, 7, day) for day in (20, 21, 22))
+    spans = {
+        "920000.BJ": (listed, None, "stock"),
+        "920001.BJ": (listed, None, "stock"),
+        "920002.BJ": (listed, None, "stock"),
+        "920003.BJ": (None, listed, "stock"),
+    }
+    monkeypatch.setattr(bar_scope, "_instrument_spans", lambda config: spans)
+    observations = {
+        "920000.BJ": [listed, last],
+        "920001.BJ": [listed],
+        "920002.BJ": [last],
+        "920003.BJ": [first, listed],
+        "920004.BJ": [listed, last],
+    }
+    result = fetch_bars_via_sina(
+        cfg,
+        list(observations),
+        first,
+        last,
+        "new-listing",
+        fetch=lambda symbol, client: _bars(symbol, observations[symbol]),
+    )
+    assert result["failed_symbol_names"] == ["920001.BJ", "920002.BJ", "920004.BJ"]
+    assert result["source_outcomes"]["sina"]["failed_symbols"] == 3
+    assert _staged(cfg, "new-listing").height == 8
+
+
+QUOTE_DAY = date(2026, 12, 16)
+
+
+def _quote_tip(cfg, monkeypatch, *, closed=QUOTE_DAY, answer=None):
+    from cnequity.steps.bars.tip_fetch import _fetch_bj_tip_via_sina_quotes
+
+    asked = []
+
+    def quotes(day, symbols, **_kwargs):
+        asked.append((day, symbols))
+        if isinstance(answer, Exception):
+            raise answer
+        return _bars("920001.BJ", [day]).with_columns(
+            pl.lit(1234.5).alias("amount"), pl.lit(0.9).alias("pre_close")
+        )
+
+    monkeypatch.setattr("cnequity.datasets.daily_bars.sina.fetch_daily_bars_sina_quotes", quotes)
+    monkeypatch.setattr("cnequity.domain.market_time.last_closed_session", lambda: closed)
+    return _fetch_bj_tip_via_sina_quotes(cfg, ["920001.BJ", "920002.BJ"], QUOTE_DAY, "run-q"), asked
+
+
+def test_a_refused_board_is_quoted_with_amount_and_previous_close(tmp_path, monkeypatch):
+    cfg = Config(data_root=tmp_path / "data")
+    result, asked = _quote_tip(cfg, monkeypatch)
+
+    assert asked == [(QUOTE_DAY, ["920001.BJ", "920002.BJ"])]
+    assert (result["rows_written"], result["covered"]) == (1, {"920001.BJ"})
+    staged = _staged(cfg, "run-q")
+    assert staged.select("amount", "pre_close", "source").row(0) == (1234.5, 0.9, "sina")
+
+
+@pytest.mark.parametrize("closed", [date(2026, 12, 17), None])
+def test_quotes_never_stand_for_another_session(tmp_path, monkeypatch, closed):
+    result, asked = _quote_tip(Config(data_root=tmp_path / "data"), monkeypatch, closed=closed)
+    assert (asked, result["covered"]) == ([], set())
+
+
+def test_a_quote_outage_leaves_the_tip_to_the_kline(tmp_path, monkeypatch):
+    cfg = Config(data_root=tmp_path / "data")
+    result, _asked = _quote_tip(cfg, monkeypatch, answer=RuntimeError("down"))
+    assert (result["rows_written"], result["covered"]) == (0, set())
+
+
+def test_a_disabled_sina_is_not_quoted(tmp_path, monkeypatch):
+    cfg = Config(data_root=tmp_path / "data", sources={"sina": False})
+    result, asked = _quote_tip(cfg, monkeypatch)
+    assert (asked, result["covered"]) == ([], set())
+
+
+def _beijing_leg_lake(tmp_path, monkeypatch):
+    """A backfill of one Shanghai and three Beijing stocks from a trading day on."""
+    from cnequity.orchestrator.manifest import Manifest
+    from cnequity.run_scope import set_backfill
+    from cnequity.steps.bars import worker_pool
+
+    cfg = Config(data_root=tmp_path / "data")
+    cfg.batch_size = 2
+    set_backfill(cfg, active=True)
+    asked: list[tuple[str, ...]] = []
+
+    def quotes(symbols, start, end, **_kwargs):
+        asked.append(tuple(symbols))
+        return pl.DataFrame(
+            [
+                {
+                    "symbol": s,
+                    "trade_date": day,
+                    "open": 10.0,
+                    "high": 10.0,
+                    "low": 10.0,
+                    "close": 10.0,
+                    "volume": 100,
+                    "amount": 1000.0,
+                }
+                for s in symbols
+                for day in (date(2026, 9, 15), date(2026, 9, 16), date(2026, 9, 17))
+                if start <= day <= end
+            ]
+        )
+
+    monkeypatch.setattr(worker_pool, "fetch_daily_bars", quotes)
+    manifest = Manifest(cfg.manifest_path)
+    run_id = manifest.start_run("init", {})
+    return cfg, manifest, run_id, asked
+
+
+def test_the_beijing_leg_does_not_share_batch_names_with_the_main_sweep(tmp_path, monkeypatch):
+    """A window starting on a trading day is the same window for both legs.
+
+    Named alike, the second leg read the first one's success as its own.
+    """
+    from cnequity.steps import bars
+    from cnequity.steps.bars.worker_pool import fetch_daily_bars_parallel
+
+    cfg, _manifest, run_id, asked = _beijing_leg_lake(tmp_path, monkeypatch)
+    window = (date(2026, 9, 15), date(2026, 9, 17))
+    fetch_daily_bars_parallel(cfg, ["600000.SH", "600004.SH"], *window, run_id, "daily_bars")
+    board = ["920001.BJ", "920002.BJ", "920003.BJ"]
+    out = bars.tip_fetch._fetch_bj_history_via_tdx(cfg, board, *window, run_id, reserve_tip=False)
+
+    assert out["covered"] == set(board)
+    assert sorted(asked) == [
+        ("600000.SH", "600004.SH"),
+        ("920001.BJ", "920002.BJ"),
+        ("920003.BJ",),
+    ]
+    staged = bars.staging._staged_daily_bar_symbols(cfg, run_id, window[1])
+    assert staged == {"600000.SH", "600004.SH", *board}
+
+
+def test_beijing_is_owed_before_the_main_sweep_and_settled_after_its_leg(tmp_path, monkeypatch):
+    """Killed between the two legs, a run must still know Beijing is missing."""
+    from cnequity.steps import bars
+
+    cfg, manifest, run_id, _asked = _beijing_leg_lake(tmp_path, monkeypatch)
+    board = ["920001.BJ", "920002.BJ", "920003.BJ"]
+    owed = bars.tip_fetch._owe_beijing(cfg, run_id, board, date(2026, 9, 15), date(2026, 9, 17))
+
+    manifest.interrupt_run(run_id, error_message="previous process exited")
+    retry = manifest.get_retryable_batches(run_id)
+    assert sorted(s for row in retry for s in json.loads(row["symbols_json"])) == board
+    assert {(row["window_start"], row["window_end"]) for row in retry} == {
+        ("2026-09-15", "2026-09-17")
+    }
+
+    bars.tip_fetch._settle_beijing(cfg, run_id, owed)
+    assert manifest.incomplete_batch_count(run_id) == 0
+
+
+def test_retried_beijing_batches_of_one_window_are_each_fetched(tmp_path, monkeypatch):
+    from cnequity.steps import bars
+
+    cfg, manifest, run_id, asked = _beijing_leg_lake(tmp_path, monkeypatch)
+    window = (date(2026, 9, 15), date(2026, 9, 17))
+    board = ["920001.BJ", "920002.BJ", "920003.BJ"]
+    bars.tip_fetch._owe_beijing(cfg, run_id, board, *window)
+    for row in manifest.get_retryable_batches(run_id):
+        bars.tip_fetch._fetch_bj_history_via_tdx(
+            cfg,
+            json.loads(row["symbols_json"]),
+            *window,
+            run_id,
+            reserve_tip=False,
+            retry_batch_id=row["batch_id"],
+        )
+
+    assert sorted(asked) == [("920001.BJ", "920002.BJ"), ("920003.BJ",)]
+    assert manifest.incomplete_batch_count(run_id) == 0

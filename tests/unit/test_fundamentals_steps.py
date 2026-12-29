@@ -24,6 +24,37 @@ def cfg(tmp_path):
     return c
 
 
+@pytest.fixture(autouse=True)
+def _no_f10_backfill(monkeypatch):
+    """These test the old path; the F10 periods a backfill adds are tested in test_fsi_f10."""
+    monkeypatch.setattr(fund, "_f10_backfill", lambda *a, **k: {"rows_read": 0, "rows_written": 0})
+
+
+def _findings(result: dict, check: str) -> list[dict]:
+    return [
+        item
+        for item in result.get("context_updates", {}).get("audit_findings", [])
+        if item["check"] == check
+    ]
+
+
+def _staged_units(result: dict) -> set[str]:
+    """The units a backfill step names for compact to record once published."""
+    return {unit for item in _findings(result, "backfill_units_staged") for unit in item["units"]}
+
+
+def _publish_units(config: Config, run_id: str, result: dict, dataset: str) -> None:
+    """What compact does once it publishes the run's staging: record its units in the lake."""
+    from cnequity.storage import resume_units
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core.catalog import Catalog
+
+    if not (lake_root(config) / "catalog.sqlite").exists():
+        with Catalog(lake_root(config), create=True):
+            pass
+    resume_units.record(config, run_id, _findings(result, resume_units.CHECK), {dataset})
+
+
 def test_financial_statement_items_disabled(cfg):
     cfg.sources["eastmoney"] = False
     cfg.sources["tdx_fin"] = False
@@ -31,12 +62,17 @@ def test_financial_statement_items_disabled(cfg):
         fund.step_financial_statement_items(cfg, date(2024, 6, 28), "run-1", {})
 
 
+def _no_f10(config, trade_date, run_id, old_rows, *, authoritative):
+    return {"rows_read": 0, "rows_written": 0, "f10_findings": []}
+
+
 def test_financial_statement_items_empty(cfg, monkeypatch):
     monkeypatch.setattr(
         fund,
         "fetch_financial_statement_items",
-        lambda trade_date, backfill=False, config=None, run_id=None: pl.DataFrame(),
+        lambda trade_date, backfill=False, config=None, run_id=None, **kwargs: pl.DataFrame(),
     )
+    monkeypatch.setattr(fund, "_f10_daily", _no_f10)
     result = fund.step_financial_statement_items(cfg, date(2024, 6, 28), "run-1", {})
     assert result == {"rows_read": 0, "rows_written": 0}
 
@@ -121,7 +157,7 @@ def test_financial_report_failure_keeps_valid_unit_for_same_run_retry(cfg, monke
 
 def test_financial_backfill_stages_a_unit_from_every_report(cfg, monkeypatch):
     """Issue #57: the F10 cash-flow units aborted the backfill as invalid."""
-    from cnequity.adapters.eastmoney.fundamentals import _REPORTS, _parse_rows
+    from cnequity.datasets.financial_statement_items.eastmoney_legacy import _REPORTS, _parse_rows
 
     set_backfill(cfg, active=True, start=date(2024, 1, 1), end=date(2024, 3, 31))
 
@@ -357,7 +393,7 @@ def test_backfill_valuation_locked_writes_chunks(cfg, monkeypatch):
     )
     monkeypatch.setattr(fund, "_valuation_history_end", lambda config, trade_date: date(2024, 6, 1))
 
-    def fake_history(batch, start, end, config=None):
+    def fake_history(batch, start, end, **kwargs):
         df = pl.DataFrame(
             {
                 "symbol": batch,
@@ -372,7 +408,7 @@ def test_backfill_valuation_locked_writes_chunks(cfg, monkeypatch):
         return df, []
 
     monkeypatch.setattr(
-        "cnequity.adapters.baostock.valuation.fetch_valuation_history",
+        "cnequity.datasets.valuation_metrics.baostock.fetch_valuation_history",
         fake_history,
     )
     # Shrink chunk size so the loop body runs once with our tiny universe.
@@ -386,7 +422,7 @@ def test_backfill_valuation_locked_writes_chunks(cfg, monkeypatch):
 
 
 def test_backfill_valuation_locked_honors_requested_window(cfg, monkeypatch):
-    set_backfill(cfg, start=date(2024, 5, 1), end=date(2024, 6, 1))
+    set_backfill(cfg, start=date(2024, 4, 1), end=date(2024, 6, 1))
     monkeypatch.setattr(
         "cnequity.storage.repairs.valuation_orphans.purge_valuation_orphan_symbols",
         lambda config: {"purged": 0},
@@ -403,7 +439,7 @@ def test_backfill_valuation_locked_honors_requested_window(cfg, monkeypatch):
     )
     calls = []
 
-    def fake_history(batch, start, end, config=None):
+    def fake_history(batch, start, end, **kwargs):
         calls.append((start, end))
         return (
             pl.DataFrame(
@@ -421,15 +457,15 @@ def test_backfill_valuation_locked_honors_requested_window(cfg, monkeypatch):
         )
 
     monkeypatch.setattr(
-        "cnequity.adapters.baostock.valuation.fetch_valuation_history",
+        "cnequity.datasets.valuation_metrics.baostock.fetch_valuation_history",
         fake_history,
     )
 
     result = fund._backfill_valuation_metrics_locked(cfg, date(2024, 6, 28), "run-window")
 
-    assert result["history_start"] == "2024-05-01"
+    assert result["history_start"] == "2024-04-01"
     assert result["history_end"] == "2024-06-01"
-    assert calls == [(date(2024, 5, 1), date(2024, 6, 1))]
+    assert calls == [(date(2024, 4, 1), date(2024, 6, 1))]
 
 
 @pytest.mark.parametrize(
@@ -453,7 +489,7 @@ def test_backfill_valuation_locked_rejects_out_of_scope_rows(cfg, monkeypatch, u
     )
     monkeypatch.setattr(fund, "_valuation_history_end", lambda config, trade_date: date(2024, 6, 1))
 
-    def fake_history(batch, start, end, config=None):
+    def fake_history(batch, start, end, **kwargs):
         row = {
             "symbol": "600519.SH",
             "trade_date": date(2024, 1, 2),
@@ -467,7 +503,7 @@ def test_backfill_valuation_locked_rejects_out_of_scope_rows(cfg, monkeypatch, u
         return pl.DataFrame([row]), []
 
     monkeypatch.setattr(
-        "cnequity.adapters.baostock.valuation.fetch_valuation_history", fake_history
+        "cnequity.datasets.valuation_metrics.baostock.fetch_valuation_history", fake_history
     )
     with pytest.raises(RuntimeError, match=message):
         fund._backfill_valuation_metrics_locked(cfg, date(2024, 6, 28), "run-invalid")
@@ -492,7 +528,7 @@ def test_backfill_valuation_locked_aborts_on_runtime_error(cfg, monkeypatch):
         raise RuntimeError("baostock banned")
 
     monkeypatch.setattr(
-        "cnequity.adapters.baostock.valuation.fetch_valuation_history",
+        "cnequity.datasets.valuation_metrics.baostock.fetch_valuation_history",
         boom,
     )
     result = fund._backfill_valuation_metrics_locked(cfg, date(2024, 6, 28), "run-abort")
@@ -505,7 +541,7 @@ def test_backfill_valuation_locked_aborts_on_runtime_error(cfg, monkeypatch):
 def test_shareholder_backfill_surfaces_empty_windows(cfg, monkeypatch):
     set_backfill(cfg, active=True, start=date(2024, 1, 1), end=date(2024, 12, 31))
     monkeypatch.setattr(
-        "cnequity.adapters.eastmoney.shareholders.fetch_share_structure",
+        "cnequity.steps.fundamentals.fetch_share_structure",
         lambda *args, **kwargs: pl.DataFrame(),
     )
 
@@ -519,7 +555,7 @@ def test_shareholder_backfill_surfaces_empty_windows(cfg, monkeypatch):
 def test_shareholder_backfill_rows_are_marked_reconstructed(cfg, monkeypatch):
     set_backfill(cfg, active=True, start=date(2024, 1, 1), end=date(2024, 12, 31))
     monkeypatch.setattr(
-        "cnequity.adapters.eastmoney.shareholders.fetch_share_structure",
+        "cnequity.steps.fundamentals.fetch_share_structure",
         lambda *args, **kwargs: pl.DataFrame({"symbol": ["600519.SH"]}),
     )
     seen: list[str] = []
@@ -537,8 +573,6 @@ def test_shareholder_backfill_rows_are_marked_reconstructed(cfg, monkeypatch):
 
 
 def test_share_structure_later_window_failure_keeps_earlier_valid_year(cfg, monkeypatch):
-    from cnequity.storage.state import StateStore
-
     set_backfill(cfg, active=True, start=date(2023, 1, 1), end=date(2024, 12, 31))
 
     def fetch(start, end, **_kwargs):
@@ -552,19 +586,20 @@ def test_share_structure_later_window_failure_keeps_earlier_valid_year(cfg, monk
         frame.write_parquet(path)
         return {"rows_read": frame.height, "rows_written": frame.height}
 
-    monkeypatch.setattr("cnequity.adapters.eastmoney.shareholders.fetch_share_structure", fetch)
+    monkeypatch.setattr("cnequity.steps.fundamentals.fetch_share_structure", fetch)
     monkeypatch.setattr(fund, "write_fetched", write)
     result = fund.step_share_structure(cfg, date(2024, 12, 31), "run-years", {})
     assert result["status"] == "degraded"
     assert result["batch_settled"] is True
     assert result["rows_written"] == 1
     assert result["missing_units"] == 1
-    assert StateStore(cfg.meta_root).get_payload("share_structure")["missing_units"]
+    # Only the valid year is named for resume; the failed one stays owed.
+    assert _staged_units(result) == {"change_date:2023-01-01:2023-12-31"}
+    (missing,) = _findings(result, "shareholder_missing_windows")
+    assert missing["missing_units"] == ["change_date:2024-01-01:2024-12-31"]
 
 
 def test_shareholder_programming_error_is_not_a_retryable_source_gap(cfg):
-    from cnequity.storage.state import StateStore
-
     def fetch(_start, _end, **_kwargs):
         raise TypeError("invalid adapter argument")
 
@@ -578,7 +613,18 @@ def test_shareholder_programming_error_is_not_a_retryable_source_gap(cfg):
             daily_by="notice_date",
             daily_lookback_days=30,
         )
-    assert not StateStore(cfg.meta_root).get_payload("share_structure").get("missing_units")
+
+
+def test_daily_top_holders_follows_notices_from_the_last_30_days(cfg, monkeypatch):
+    calls = []
+
+    def fetch(start, end, **kwargs):
+        calls.append((start, end, kwargs.get("by")))
+        return pl.DataFrame()
+
+    monkeypatch.setattr("cnequity.datasets.top_holders.source.fetch_noticed_top_holders", fetch)
+    fund.step_top_holders(cfg, date(2026, 11, 13), "run-daily", {})
+    assert calls == [(date(2026, 10, 14), date(2026, 11, 13), "notice_date")]
 
 
 def test_top_holders_quarter_slices_resume_without_reasking_completed_windows(cfg, monkeypatch):
@@ -619,8 +665,6 @@ def test_top_holders_quarter_slices_resume_without_reasking_completed_windows(cf
 
 
 def test_top_holders_failure_keeps_complete_windows_and_retries_only_missing(cfg, monkeypatch):
-    from cnequity.storage.state import StateStore
-
     set_backfill(cfg, active=True, start=date(2024, 1, 1), end=date(2024, 12, 31))
     calls = []
     fail_once = {"value": True}
@@ -650,17 +694,78 @@ def test_top_holders_failure_keeps_complete_windows_and_retries_only_missing(cfg
     first = fund._run_shareholder_step(*args, **kwargs)
     assert first["status"] == "degraded"
     assert first["batch_settled"] is True
-    assert first["rows_written"] == 2
-    assert first["missing_units"] == 2
-    assert [start.month for start, _ in calls] == [1, 4, 7]
+    # One failed window is owed; the windows after it are still read.
+    assert first["rows_written"] == 3
+    assert first["missing_units"] == 1
+    assert [start.month for start, _ in calls] == [1, 4, 7, 10]
 
     second = fund._run_shareholder_step(*args, **kwargs)
     assert second["rows_written"] == 4
     assert "missing_units" not in second
-    assert [start.month for start, _ in calls[3:]] == [7, 10]
-    state = StateStore(cfg.meta_root)
-    state.commit_staged_units("top_holders", "run-windows")
-    assert not state.get_payload("top_holders").get("missing_units")
+    assert [start.month for start, _ in calls[4:]] == [7]
+    assert len(_staged_units(second)) == 4
+    assert not _findings(second, "shareholder_missing_windows")
+
+
+def _sweep_failing(cfg, monkeypatch, failing_months, error):
+    set_backfill(cfg, active=True, start=date(2024, 1, 1), end=date(2024, 12, 31))
+    calls = []
+
+    def fetch(start, end, **_kwargs):
+        calls.append(start.month)
+        if start.month in failing_months:
+            raise error
+        return pl.DataFrame({"record_date": [start], "symbol": ["600519.SH"]})
+
+    def write(config, run_id, dataset, frame, *, batch_id, **_kwargs):
+        return {"rows_read": frame.height, "rows_written": frame.height}
+
+    monkeypatch.setattr(fund, "write_fetched", write)
+    result = fund._run_shareholder_step(
+        cfg,
+        date(2024, 12, 31),
+        "run-stop",
+        "top_holders",
+        fetch,
+        daily_by="record_date",
+        daily_lookback_days=240,
+    )
+    return result, calls
+
+
+def test_two_failed_windows_in_a_row_stop_the_sweep(cfg, monkeypatch):
+    from cnequity.sources.eastmoney_dc import RouteDown
+
+    result, calls = _sweep_failing(cfg, monkeypatch, {4, 7}, RouteDown("timed out"))
+    assert calls == [1, 4, 7]
+    assert result["rows_written"] == 1
+    assert result["missing_units"] == 3
+
+
+def test_the_shared_cooldown_stops_the_sweep_at_once(cfg, monkeypatch):
+    from equitylake_core.http_policy import SourceCoolingDown
+
+    result, calls = _sweep_failing(cfg, monkeypatch, {4}, SourceCoolingDown("cooling"))
+    assert calls == [1, 4]
+    assert result["missing_units"] == 3
+
+
+def test_a_dead_route_on_the_daily_window_is_the_step_outcome(cfg, monkeypatch):
+    from cnequity.sources.eastmoney_dc import RouteDown
+
+    def fetch(start, end, **_kwargs):
+        raise RouteDown("unreachable")
+
+    with pytest.raises(RouteDown):
+        fund._run_shareholder_step(
+            cfg,
+            date(2024, 12, 31),
+            "run-daily",
+            "top_holders",
+            fetch,
+            daily_by="record_date",
+            daily_lookback_days=30,
+        )
 
 
 def test_top_holders_partial_page_rows_publish_without_claiming_window_complete(cfg, monkeypatch):
@@ -700,10 +805,9 @@ def test_top_holders_partial_page_rows_publish_without_claiming_window_complete(
 
 
 def test_top_holders_real_archive_partial_page_reaches_curated_with_gap(tmp_path, monkeypatch):
-    from cnequity.adapters.eastmoney import shareholders as sh
     from cnequity.query.reader import load
     from cnequity.steps.finalize import step_compact
-    from cnequity.storage.state import StateStore
+    from cnequity.storage import resume_units
 
     config = Config(data_root=tmp_path / "isolated-lake", raw_archive_enabled=True)
     set_backfill(config, active=True, start=date(2024, 1, 1), end=date(2024, 3, 31))
@@ -723,9 +827,10 @@ def test_top_holders_real_archive_partial_page_reaches_curated_with_gap(tmp_path
             self.calls = 0
             self.config = kwargs.get("config")
 
-        def get(self, url):
+        def get(self, url, **kwargs):
             self.calls += 1
             if self.calls > 1:
+                # Page 2, its one retry and every resume time out.
                 raise httpx.ReadTimeout("page 2 timed out")
             return httpx.Response(
                 200,
@@ -736,19 +841,24 @@ def test_top_holders_real_archive_partial_page_reaches_curated_with_gap(tmp_path
         def close(self):
             return None
 
-    monkeypatch.setattr(sh, "EastMoneyClient", PageThenTimeout)
-    monkeypatch.setattr(sh, "_SWEEP_RETRIES", 1)
+    monkeypatch.setattr("cnequity.sources.eastmoney_client.EastMoneyClient", PageThenTimeout)
+    monkeypatch.setattr("cnequity.datasets.eastmoney_windows.ATTEMPTS", 1)
+    monkeypatch.setattr("cnequity.sources.eastmoney_dc.TIMEOUT_RETRY_PAUSE_SECONDS", 0.0)
+    monkeypatch.setattr("cnequity.sources.eastmoney_dc.RESUME_PAUSE_SECONDS", 0.0)
     result = fund.step_top_holders(config, date(2024, 3, 31), "partial-wire", {})
     assert result["status"] == "degraded"
     assert result["batch_settled"] is True
     assert result["rows_written"] == 1
-    assert StateStore(config.meta_root).get_payload("top_holders")["missing_units"]
+    (missing,) = _findings(result, "shareholder_missing_windows")
+    (window,) = missing["missing_units"]
+    assert window not in _staged_units(result)
 
-    step_compact(config, date(2024, 3, 31), "partial-wire", {})
+    step_compact(config, date(2024, 3, 31), "partial-wire", result["context_updates"])
     published = load("top_holders", config=config, as_of=date(2024, 5, 1), pit_mode="best_effort")
     assert published.height == 1
     assert published["holder_scope"].to_list() == ["float"]
-    assert StateStore(config.meta_root).get_payload("top_holders")["missing_units"]
+    # The partial window is published but not recorded as done: the next run asks again.
+    assert not resume_units.published(config, "top_holders", fund._resume_scope("top_holders"))
 
     class CompleteWindow:
         def __init__(self, *args, **kwargs):
@@ -765,13 +875,15 @@ def test_top_holders_real_archive_partial_page_reaches_curated_with_gap(tmp_path
         def close(self):
             return None
 
-    monkeypatch.setattr(sh, "EastMoneyClient", CompleteWindow)
+    monkeypatch.setattr("cnequity.sources.eastmoney_client.EastMoneyClient", CompleteWindow)
     repaired = fund.step_top_holders(config, date(2024, 3, 31), "partial-wire", {})
     assert repaired["rows_written"] == 2
-    step_compact(config, date(2024, 3, 31), "partial-wire", {})
+    assert not _findings(repaired, "shareholder_missing_windows")
+    step_compact(config, date(2024, 3, 31), "partial-wire", repaired["context_updates"])
     published = load("top_holders", config=config, as_of=date(2024, 5, 1), pit_mode="best_effort")
     assert set(published["holder_scope"].to_list()) == {"float", "total"}
-    assert not StateStore(config.meta_root).get_payload("top_holders").get("missing_units")
+    (named,) = _findings(repaired, resume_units.CHECK)
+    assert window in resume_units.published(config, "top_holders", named["scope"])
 
 
 def test_share_structure_symbol_refresh_is_one_window_scoped_to_the_names(cfg, monkeypatch):
@@ -784,7 +896,7 @@ def test_share_structure_symbol_refresh_is_one_window_scoped_to_the_names(cfg, m
         calls.append((start, end, kwargs.get("symbols")))
         return pl.DataFrame()
 
-    monkeypatch.setattr("cnequity.adapters.eastmoney.shareholders.fetch_share_structure", fetch)
+    monkeypatch.setattr("cnequity.steps.fundamentals.fetch_share_structure", fetch)
     fund.step_share_structure(cfg, date(2026, 9, 29), "run-symbols", {})
     assert calls == [(date(1990, 1, 1), date(2026, 9, 29), ["603014.SH"])]
 
@@ -802,8 +914,6 @@ def _fsi_row(period: str, statement_type: str) -> dict:
 
 def test_financial_backfill_resumes_after_units_an_interrupted_run_published(cfg, monkeypatch):
     """A new run skips units an earlier run published; ``--refetch`` does not."""
-    from cnequity.storage.state import StateStore
-
     set_backfill(cfg, active=True, start=date(2024, 1, 1), end=date(2024, 3, 31))
     unit = "2024-03-31|RPT_LICO_FN_CPD"
     calls: list[set[str]] = []
@@ -815,9 +925,9 @@ def test_financial_backfill_resumes_after_units_an_interrupted_run_published(cfg
         return pl.DataFrame()
 
     monkeypatch.setattr(fund, "fetch_financial_statement_items", fake_fetch)
-    fund.step_financial_statement_items(cfg, date(2024, 6, 28), "run-killed", {})
+    killed = fund.step_financial_statement_items(cfg, date(2024, 6, 28), "run-killed", {})
     # The next invocation's staging recovery compacts the killed run.
-    StateStore(cfg.meta_root).commit_staged_units("financial_statement_items", "run-killed")
+    _publish_units(cfg, "run-killed", killed, "financial_statement_items")
     curated = cfg.curated_root / "financial_statement_items" / "report_period=2024Q1"
     curated.mkdir(parents=True)
     pl.DataFrame(
@@ -836,8 +946,6 @@ def test_financial_backfill_resumes_after_units_an_interrupted_run_published(cfg
 
 
 def test_scoped_financial_repair_does_not_stand_in_for_the_market(cfg, monkeypatch):
-    from cnequity.storage.state import StateStore
-
     set_backfill(
         cfg, active=True, start=date(2024, 1, 1), end=date(2024, 3, 31), symbols=["600519.SH"]
     )
@@ -851,8 +959,8 @@ def test_scoped_financial_repair_does_not_stand_in_for_the_market(cfg, monkeypat
         return pl.DataFrame()
 
     monkeypatch.setattr(fund, "fetch_financial_statement_items", fake_fetch)
-    fund.step_financial_statement_items(cfg, date(2024, 6, 28), "run-scoped", {})
-    StateStore(cfg.meta_root).commit_staged_units("financial_statement_items", "run-scoped")
+    scoped = fund.step_financial_statement_items(cfg, date(2024, 6, 28), "run-scoped", {})
+    _publish_units(cfg, "run-scoped", scoped, "financial_statement_items")
 
     set_backfill(cfg, symbols=None)
     fund.step_financial_statement_items(cfg, date(2024, 6, 28), "run-market", {})
@@ -860,8 +968,6 @@ def test_scoped_financial_repair_does_not_stand_in_for_the_market(cfg, monkeypat
 
 
 def test_shareholder_backfill_resumes_after_windows_an_interrupted_run_published(cfg, monkeypatch):
-    from cnequity.storage.state import StateStore
-
     set_backfill(cfg, active=True, start=date(2024, 1, 1), end=date(2024, 12, 31))
     calls = []
     fail = {"value": True}
@@ -881,14 +987,16 @@ def test_shareholder_backfill_resumes_after_windows_an_interrupted_run_published
 
     monkeypatch.setattr(fund, "write_fetched", write)
     kwargs = {"daily_by": "record_date", "daily_lookback_days": 240}
-    fund._run_shareholder_step(cfg, date(2024, 12, 31), "run-a", "top_holders", fetch, **kwargs)
-    StateStore(cfg.meta_root).commit_staged_units("top_holders", "run-a")
+    interrupted = fund._run_shareholder_step(
+        cfg, date(2024, 12, 31), "run-a", "top_holders", fetch, **kwargs
+    )
+    _publish_units(cfg, "run-a", interrupted, "top_holders")
 
     resumed = fund._run_shareholder_step(
         cfg, date(2024, 12, 31), "run-b", "top_holders", fetch, **kwargs
     )
-    assert calls == [1, 4, 7, 7, 10]
-    assert resumed["windows_reused"] == 2
+    assert calls == [1, 4, 7, 10, 7]
+    assert resumed["windows_reused"] == 3
     assert "missing_units" not in resumed
 
     set_backfill(cfg, refetch=True)

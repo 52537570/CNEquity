@@ -9,8 +9,8 @@ from pathlib import Path
 
 import polars as pl
 
-from cnequity.adapters.sina import dce_futures
 from cnequity.config import Config
+from cnequity.datasets.derivatives import dce_sina as dce_futures
 from cnequity.domain.schemas import validate_dataframe, with_provenance
 from cnequity.steps import derivatives
 
@@ -83,11 +83,28 @@ def test_a_quote_is_only_an_answer_for_its_latest_session():
     assert dce_futures.parse_quotes(stale, date(2026, 9, 23)).is_empty()
 
 
+def test_a_quote_holding_a_night_session_is_no_answer():
+    """Sina's quote read on Saturday 2026-12-19: M2701 holds Friday night's
+    trading, stamped 12-18 with no settlement; JD2701 has no night session."""
+    night = (
+        'var hq_str_nf_M2701="豆粕2701,230000,3100.000,3116.000,3093.000,0.000,3093.000,'
+        "3101.000,3096.000,0.000,3114.000,7,3,378586.000,81146,连,豆粕,2026-12-18,0,,,,,,,,,"
+        '3104.919,0.000,0,0.000,0,0.000,0,0.000,0,0.000,0,0.000,0,0.000,0,0.000,0";\n'
+    )
+    day = (
+        'var hq_str_nf_JD2701="鸡蛋2701,150348,3086.000,3110.000,3064.000,3066.000,3067.000,'
+        "3068.000,3066.000,3086.000,3085.000,2,12,52377.000,27149,连,鸡蛋,2026-12-18,0,,,,,,,,,"
+        '3086.992,0.000,0,0.000,0,0.000,0,0.000,0,0.000,0,0.000,0,0.000,0,0.000,0";\n'
+    )
+    assert dce_futures.parse_quotes(day, date(2026, 12, 18))["settle"].to_list() == [3086.0]
+    assert dce_futures.parse_quotes(night + day, date(2026, 12, 18)).is_empty()
+
+
 def test_experimental_official_mapping_requires_numeric_fields_and_published_totals():
     import pytest
 
-    from cnequity.adapters.futures_exchange.common import FuturesPayloadError
-    from cnequity.adapters.futures_exchange.dce import parse_futures
+    from cnequity.datasets.derivatives.dce import parse_futures
+    from cnequity.sources.futures_exchange import FuturesPayloadError
 
     # Synthetic contract fixture: validates fail-closed behavior, not the live
     # endpoint's undocumented field mapping or coverage.
@@ -117,3 +134,43 @@ def test_experimental_official_mapping_requires_numeric_fields_and_published_tot
         parse_futures(payload([row, {**total, "volumn": 11}]), date(2026, 9, 24))
     with pytest.raises(FuturesPayloadError, match="numeric fields"):
         parse_futures(payload([{**row, "openInterest": None}, total]), date(2026, 9, 24))
+
+
+def test_a_session_repeating_the_last_trade_reads_as_no_trade():
+    """Sina's own payloads (2026-12-18). I1906 traded 479 on 2018-06-11; 06-12
+    keeps its open, high, volume and position, with low 479 and the
+    settlement as close. In 2018-08 it alternates its own untraded days with
+    copies of the 08-20 candle. A new low and close with the settlement between
+    stays a trade."""
+    payload = [
+        {"d": "2018-06-11", "o": "479.000", "h": "479.000", "l": "478.500", "c": "479.000", "v": "10", "p": "0", "s": "478.500"},
+        {"d": "2018-06-12", "o": "479.000", "h": "479.000", "l": "479.000", "c": "478.500", "v": "10", "p": "0", "s": "478.500"},
+        {"d": "2018-06-13", "o": "479.000", "h": "479.000", "l": "479.000", "c": "478.500", "v": "10", "p": "0", "s": "478.500"},
+        {"d": "2018-08-20", "o": "507.000", "h": "513.000", "l": "500.000", "c": "512.500", "v": "8", "p": "8", "s": "507.500"},
+        {"d": "2018-08-23", "o": "507.000", "h": "513.000", "l": "500.000", "c": "495.500", "v": "0", "p": "8", "s": "495.500"},
+        {"d": "2018-08-24", "o": "507.000", "h": "513.000", "l": "500.000", "c": "495.500", "v": "8", "p": "8", "s": "495.500"},
+        {"d": "2018-08-28", "o": "507.000", "h": "513.000", "l": "500.000", "c": "492.000", "v": "8", "p": "8", "s": "492.000"},
+        {"d": "2023-04-21", "o": "4000.000", "h": "4000.000", "l": "3999.000", "c": "3999.000", "v": "2", "p": "49", "s": "3999.000"},
+        {"d": "2023-04-24", "o": "4000.000", "h": "4000.000", "l": "3992.000", "c": "3992.000", "v": "2", "p": "49", "s": "3996.000"},
+    ]  # fmt: skip
+    rows = dce_futures._history_rows("I1906", payload)
+    first = rows[date(2018, 6, 11)]
+    assert (first["open"], first["low"], first["close"], first["volume"]) == (
+        479.0,
+        478.5,
+        479.0,
+        5,
+    )
+    for day, settle in (
+        (date(2018, 6, 12), 478.5),
+        (date(2018, 6, 13), 478.5),
+        (date(2018, 8, 24), 495.5),
+        (date(2018, 8, 28), 492.0),
+    ):
+        row = rows[day]
+        assert row["volume"] == 0, day
+        assert row["open"] is row["high"] is row["low"] is row["close"] is None
+        # The settlement is that day's; no trade leaves the position as it was.
+        assert row["settle"] == settle
+    assert rows[date(2018, 8, 20)]["volume"] == 4
+    assert rows[date(2023, 4, 24)]["volume"] == 2

@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 
 import polars as pl
 
-from cnequity.domain.datasets import DATASETS, PIT_DATASET_NAMES
+from cnequity.domain.datasets import DATASETS, PIT_DATASET_NAMES, RESAMPLED_MINUTE_DATASETS
 from cnequity.domain.pit import (
     PIT_STORAGE_COLUMNS,
     PIT_STORAGE_DTYPES,
 )
+
+logger = logging.getLogger(__name__)
 
 PROVENANCE = ["source", "data_version", "fetched_at"]
 
@@ -48,6 +51,10 @@ OPTIONAL_COLUMNS = frozenset(
         "l3_code",
         "l3_name",
         "float_a_shares",
+        # financial_statement_items schema v2; rows written before it.
+        "consolidation",
+        "vintage_kind",
+        "evidence",
         # economic_calendar rows written before 2026-10-30 carry no Jin10 id.
         "indicator_code",
         # Jin10 calendar and events rows written before 2026-10-31.
@@ -118,7 +125,7 @@ RESAMPLED_MINUTE_BARS_SCHEMA = {
 
 # Transaction records (分笔). Not tick data — A-share Level-1 is a 3-second
 # snapshot, so one row aggregates however many real trades landed in one frame
-# (6–33 on average, measured). See adapters/tdx_protocol/trade_ticks.py.
+# (6–33 on average, measured). See sources/tdx_protocol/trade_ticks.py.
 TRADE_TICKS_SCHEMA = {
     "symbol": pl.Utf8,
     "trade_date": pl.Date,
@@ -148,7 +155,37 @@ TRADE_TICKS_SCHEMA = {
     "fetched_at": FETCHED_AT_DTYPE,
 }
 
-# Domestic commodity futures main-continuous daily bars (东财主连).
+# Intraday quote snapshots, recorded by `cne realtime record` (opt-in). One
+# row per symbol each time its quote changed between polls; a poll that finds
+# the same quote time writes nothing. Level-1 snapshots of the vendor, not
+# trades: the exchange publishes one every ~3 seconds.
+QUOTE_SNAPSHOTS_SCHEMA = {
+    "symbol": pl.Utf8,
+    "trade_date": pl.Date,
+    # Beijing wall time the vendor stamped the quote with (to the second); the
+    # poll's time where the vendor stamps none.
+    "quote_time": pl.Datetime(time_unit="us"),
+    "last": pl.Float64,
+    "prev_close": pl.Float64,
+    "open": pl.Float64,
+    "high": pl.Float64,
+    "low": pl.Float64,
+    # Session totals so far: shares and yuan.
+    "volume": pl.Int64,
+    "amount": pl.Float64,
+    **{
+        f"{side}{suffix}{level}": (pl.Int64 if suffix else pl.Float64)
+        for side in ("bid", "ask")
+        for suffix in ("", "_vol")
+        for level in range(1, 6)
+    },
+    "status": pl.Utf8,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+# Domestic commodity futures main-continuous daily bars (Sina 主连).
 # symbol = {ROOT}0.{EXCH} e.g. AU0.SHF / I0.DCE — not A-share .SH/.SZ.
 COMMODITY_BARS_SCHEMA = {
     "symbol": pl.Utf8,
@@ -167,7 +204,7 @@ COMMODITY_BARS_SCHEMA = {
     "fetched_at": FETCHED_AT_DTYPE,
 }
 
-# Futures and options (ADR-0013). Contracts live in their own tables rather
+# Futures and options. Contracts live in their own tables rather
 # than in `instruments`: CZCE's one-digit year codes repeat every decade, and
 # every equity path assumes a SH/SZ/BJ symbol. Symbols are the canonical form
 # in `domain/derivatives.py` (CU2511.SHF, TA2601.CZC, IO2512C4000.CFE);
@@ -325,27 +362,6 @@ OPTION_GREEKS_SCHEMA = {
     "fetched_at": FETCHED_AT_DTYPE,
 }
 
-# One-minute futures bars for a chosen set of contracts (adapters/sina/
-# futures_minute.py). bar_time is the closing minute, Beijing wall clock; a
-# night-session bar belongs to the next trading day, so here — unlike the
-# equity minute bars — trade_date is not bar_time.date().
-FUTURES_MINUTE_BARS_SCHEMA = {
-    "symbol": pl.Utf8,
-    "exchange": pl.Utf8,
-    "trade_date": pl.Date,
-    "bar_time": pl.Datetime(time_unit="us"),
-    "frequency": pl.Utf8,
-    "open": pl.Float64,
-    "high": pl.Float64,
-    "low": pl.Float64,
-    "close": pl.Float64,
-    "volume": pl.Int64,
-    "open_interest": pl.Int64,
-    "source": pl.Utf8,
-    "data_version": pl.Utf8,
-    "fetched_at": FETCHED_AT_DTYPE,
-}
-
 INSTRUMENTS_SCHEMA = {
     "symbol": pl.Utf8,
     "name": pl.Utf8,
@@ -449,9 +465,15 @@ FINANCIAL_STATEMENT_ITEMS_SCHEMA = {
     "symbol": pl.Utf8,
     "report_period": pl.Utf8,
     "statement_type": pl.Utf8,
+    # One of domain/financial_items.ITEMS.
     "item_code": pl.Utf8,
     "item_value": pl.Float64,
     "announce_date": pl.Date,
+    # Schema v2 (domain/financial_statements): null on rows written before it,
+    # which are consolidated figures whose evidence follows from `source`.
+    "consolidation": pl.Utf8,
+    "vintage_kind": pl.Utf8,
+    "evidence": pl.Int8,
     "source": pl.Utf8,
     "data_version": pl.Utf8,
     "fetched_at": FETCHED_AT_DTYPE,
@@ -546,6 +568,17 @@ MARGIN_TRADING_SCHEMA = {
     "margin_buy": pl.Float64,
     "short_balance": pl.Float64,
     "short_sell_volume": pl.Float64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+# An ETF's total shares after the session's clearing, as the exchanges publish
+# them the next morning: raw, not restated for later splits.
+ETF_SHARES_SCHEMA = {
+    "symbol": pl.Utf8,
+    "trade_date": pl.Date,
+    "total_shares": pl.Float64,
     "source": pl.Utf8,
     "data_version": pl.Utf8,
     "fetched_at": FETCHED_AT_DTYPE,
@@ -1275,7 +1308,7 @@ SECTOR_BARS_SCHEMA = {
     "fetched_at": FETCHED_AT_DTYPE,
 }
 
-# 同花顺 money flow (adapters/ths/fund_flow.py): a different measure from
+# 同花顺 money flow (sources/ths_funds.py): a different measure from
 # EastMoney's — total inflow / outflow / net, no main-force split — so its own
 # tables. Fetched only on days push2 cannot deliver `fund_flow`.
 FUND_FLOW_THS_SCHEMA = {
@@ -1444,6 +1477,46 @@ DELISTING_EVENTS_SCHEMA = {
     "fetched_at": FETCHED_AT_DTYPE,
 }
 
+#: What the strict research profiles prove survivorship coverage from, in the
+#: lake so a pinned snapshot gives the same verdict. One row per symbol and
+#: source: ``sina`` is the catalogue probe (``status`` delisted or
+#: never_issued, ``last_traded_date`` its last traded session); ``baostock``
+#: is the vendor identity observation (``list_date``, ``delist_date``).
+DELISTING_EVIDENCE_SCHEMA = {
+    "symbol": pl.Utf8,
+    "status": pl.Utf8,
+    "last_traded_date": pl.Date,
+    "list_date": pl.Date,
+    "delist_date": pl.Date,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+#: What the correction rules (``domain.session_rules``) concluded about one
+#: security's session, committed together with the row they changed. A log:
+#: the latest ``decided_at`` of a (dataset, symbol, trade_date) is in force.
+#: ``before`` and ``after`` are whole rows of ``dataset`` as JSON (null: no
+#: row), which is what undoing a decision restores; ``evidence`` is every
+#: reading the rule was given.
+CELL_DECISIONS_SCHEMA = {
+    "dataset": pl.Utf8,
+    "symbol": pl.Utf8,
+    "trade_date": pl.Date,
+    "decided_at": FETCHED_AT_DTYPE,
+    "verdict": pl.Utf8,  # settled | agrees | disputed | reverted
+    "state": pl.Utf8,  # traded | no_print | halted; null when disputed
+    "reason": pl.Utf8,
+    "rule": pl.Utf8,
+    "rule_version": pl.Int64,
+    "before": pl.Utf8,
+    "after": pl.Utf8,
+    "evidence": pl.Utf8,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
 DATASET_SCHEMAS = {
     "instruments": INSTRUMENTS_SCHEMA,
     "etf_profiles": ETF_PROFILES_SCHEMA,
@@ -1453,10 +1526,9 @@ DATASET_SCHEMAS = {
     "index_bars": {**DAILY_BARS_SCHEMA, "frequency": pl.Utf8},
     "minute_bars": MINUTE_BARS_SCHEMA,
     "minute_bars_5m": MINUTE_BARS_SCHEMA,
-    "minute_bars_15m": RESAMPLED_MINUTE_BARS_SCHEMA,
-    "minute_bars_30m": RESAMPLED_MINUTE_BARS_SCHEMA,
-    "minute_bars_60m": RESAMPLED_MINUTE_BARS_SCHEMA,
+    **dict.fromkeys(RESAMPLED_MINUTE_DATASETS, RESAMPLED_MINUTE_BARS_SCHEMA),
     "trade_ticks": TRADE_TICKS_SCHEMA,
+    "quote_snapshots": QUOTE_SNAPSHOTS_SCHEMA,
     "commodity_bars": COMMODITY_BARS_SCHEMA,
     "futures_contracts": FUTURES_CONTRACTS_SCHEMA,
     "option_contracts": OPTION_CONTRACTS_SCHEMA,
@@ -1464,7 +1536,6 @@ DATASET_SCHEMAS = {
     "option_bars": OPTION_BARS_SCHEMA,
     "futures_continuous": FUTURES_CONTINUOUS_SCHEMA,
     "option_greeks": OPTION_GREEKS_SCHEMA,
-    "futures_minute_bars": FUTURES_MINUTE_BARS_SCHEMA,
     "corporate_actions": CORPORATE_ACTIONS_SCHEMA,
     "adj_factors": ADJ_FACTORS_SCHEMA,
     "financial_statement_items": FINANCIAL_STATEMENT_ITEMS_SCHEMA,
@@ -1473,6 +1544,7 @@ DATASET_SCHEMAS = {
     "top_holders": TOP_HOLDERS_SCHEMA,
     "fund_flow": FUND_FLOW_SCHEMA,
     "margin_trading": MARGIN_TRADING_SCHEMA,
+    "etf_shares": ETF_SHARES_SCHEMA,
     "northbound_holdings": NORTHBOUND_HOLDINGS_SCHEMA,
     "northbound_flows": NORTHBOUND_FLOWS_SCHEMA,
     "valuation_metrics": VALUATION_METRICS_SCHEMA,
@@ -1531,6 +1603,8 @@ DATASET_SCHEMAS = {
     "economic_events": ECONOMIC_EVENTS_SCHEMA,
     "market_holidays": MARKET_HOLIDAYS_SCHEMA,
     "delisting_events": DELISTING_EVENTS_SCHEMA,
+    "delisting_evidence": DELISTING_EVIDENCE_SCHEMA,
+    "cell_decisions": CELL_DECISIONS_SCHEMA,
 }
 
 PRIMARY_KEYS = {
@@ -1542,12 +1616,14 @@ PRIMARY_KEYS = {
     "index_bars": ["symbol", "trade_date", "frequency"],
     "minute_bars": ["symbol", "trade_date", "bar_time", "frequency"],
     "minute_bars_5m": ["symbol", "trade_date", "bar_time", "frequency"],
-    "minute_bars_15m": ["symbol", "trade_date", "bar_time", "frequency"],
-    "minute_bars_30m": ["symbol", "trade_date", "bar_time", "frequency"],
-    "minute_bars_60m": ["symbol", "trade_date", "bar_time", "frequency"],
+    **{
+        name: ["symbol", "trade_date", "bar_time", "frequency"]
+        for name in RESAMPLED_MINUTE_DATASETS
+    },
     # Not trade_time: it has no seconds, so a busy minute holds twenty records
     # sharing one. tick_seq is the only thing that separates them.
     "trade_ticks": ["symbol", "trade_date", "tick_seq"],
+    "quote_snapshots": ["symbol", "trade_date", "quote_time"],
     "commodity_bars": ["symbol", "trade_date"],
     "futures_contracts": ["symbol"],
     "option_contracts": ["symbol"],
@@ -1555,7 +1631,6 @@ PRIMARY_KEYS = {
     "option_bars": ["symbol", "trade_date"],
     "futures_continuous": ["symbol", "series", "trade_date"],
     "option_greeks": ["symbol", "trade_date"],
-    "futures_minute_bars": ["symbol", "bar_time"],
     "corporate_actions": ["symbol", "ex_date", "action_type"],
     "adj_factors": ["symbol", "trade_date", "adjust_type"],
     # announce_date is part of the key, not an attribute of it: a restatement
@@ -1593,6 +1668,7 @@ PRIMARY_KEYS = {
     ],
     "fund_flow": ["symbol", "trade_date"],
     "margin_trading": ["symbol", "trade_date"],
+    "etf_shares": ["symbol", "trade_date"],
     "northbound_holdings": ["symbol", "trade_date", "channel"],
     "northbound_flows": ["trade_date", "channel"],
     "valuation_metrics": ["symbol", "trade_date"],
@@ -1651,6 +1727,8 @@ PRIMARY_KEYS = {
     "economic_events": ["event_id"],
     "market_holidays": ["holiday_id"],
     "delisting_events": ["symbol"],
+    "delisting_evidence": ["symbol", "source"],
+    "cell_decisions": ["dataset", "symbol", "trade_date", "decided_at"],
 }
 
 
@@ -1761,16 +1839,6 @@ def derivative_bar_violations(dataset: str) -> pl.Expr | None:
     stored = set(DATASET_SCHEMAS.get(dataset, ()))
     ohlc = ("open", "high", "low", "close")
     every = pl.all_horizontal([pl.col(c).is_not_null() for c in ohlc])
-    if dataset == "futures_minute_bars":
-        return pl.any_horizontal(
-            [
-                *[pl.col(c).is_not_null() & (pl.col(c) <= 0) for c in ohlc],
-                pl.col("volume").is_null() | (pl.col("volume") < 0),
-                pl.col("open_interest").is_null() | (pl.col("open_interest") < 0),
-                every & (pl.col("high") < pl.max_horizontal("open", "close")),
-                every & (pl.col("low") > pl.min_horizontal("open", "close")),
-            ]
-        )
     settle_floor = pl.col("settle") < 0 if dataset == "option_bars" else pl.col("settle") <= 0
     checks = [
         pl.col("settle").is_not_null() & settle_floor,
@@ -1833,6 +1901,45 @@ def _validate_finite_values(df: pl.DataFrame, dataset: str) -> None:
         detail = ", ".join(f"{col}={count}" for col, count in invalid.items())
         raise SchemaValidationError(
             f"dataset '{dataset}': non-finite numeric values are not allowed: {detail}"
+        )
+
+
+#: Within this of a whole number a float is noise from arithmetic (lots x 100).
+_NOISE = 1e-6
+
+
+def _note_integer_cast_loss(df: pl.DataFrame, dataset: str, schema: dict[str, pl.DataType]) -> None:
+    """Log a float column whose cast to its integer type changes values.
+
+    A measurement: the cast below truncates (1.5 -> 1, 12344.999999999998 ->
+    12344). Values are not changed here.
+    """
+    for col, dtype in schema.items():
+        if not dtype.is_integer() or col not in df.columns or not df.schema[col].is_float():
+            continue
+        value = pl.col(col)
+        off = (value - value.round(0)).abs()
+        found = df.select(
+            fractional=(off > _NOISE).sum(),
+            noise=((off > 0) & (off <= _NOISE)).sum(),
+            truncated=(
+                value.is_finite() & (value.cast(pl.Int64, strict=False) != value.round(0))
+            ).sum(),
+            rows=value.is_not_null().sum(),
+        ).row(0, named=True)
+        if not found["fractional"] and not found["noise"]:
+            continue
+        samples = df.filter(off > 0).get_column(col).head(3).to_list()
+        logger.info(
+            "integer-cast-loss dataset=%s column=%s rows=%d fractional=%d noise=%d "
+            "truncated=%d samples=%s",
+            dataset,
+            col,
+            found["rows"],
+            found["fractional"],
+            found["noise"],
+            found["truncated"],
+            samples,
         )
 
 
@@ -1950,6 +2057,11 @@ def validate_dataframe(
             raise SchemaValidationError("unit_split cannot carry stock distribution terms")
         df = df.with_columns(factor.fill_null(1.0).alias("split_factor"))
 
+    if dataset == "financial_statement_items":
+        from cnequity.domain.financial_statements import validate_items
+
+        validate_items(df)
+
     if dataset == "valuation_metrics":
         from cnequity.domain.valuation import MV_BASES
 
@@ -1983,6 +2095,7 @@ def validate_dataframe(
     if missing and not allow_missing_optional:
         raise SchemaValidationError(f"dataset '{dataset}': missing columns {missing}")
 
+    _note_integer_cast_loss(df, dataset, {col: schema[col] for col in columns})
     casts = []
     for col in columns:
         dtype = schema[col]
@@ -2141,3 +2254,22 @@ def frame_from_rows(rows: list[dict], dataset: str) -> pl.DataFrame:
     present = {key for row in rows for key in row}
     overrides = {col: dtype for col, dtype in schema.items() if col in present}
     return pl.DataFrame(rows, schema_overrides=overrides, infer_schema_length=None)
+
+
+def normalize_with_source(
+    df: pl.DataFrame,
+    source: str,
+    *,
+    dataset: str | None = None,
+) -> pl.DataFrame:
+    """Stamp provenance. *dataset* selects the version — daily_bars is on v2
+    (volume in 股); everything else defaults to v1.
+
+    *source* is required on purpose. It used to default to ``"tdx_protocol"``,
+    which labeled `trading_status` rows with a vendor that serves no status
+    feed: the step called this without a source, and the default answered for
+    it. A caller that has to name the vendor cannot make
+    that mistake silently, and one sitting in this module is the likeliest to
+    make it — the trading-status fallback forwards straight to EastMoney.
+    """
+    return with_provenance(df, source=source, data_version=data_version_for(dataset or ""))

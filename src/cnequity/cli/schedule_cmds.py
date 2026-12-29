@@ -11,17 +11,24 @@ repository checkout had.
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import sys
+import time
 from pathlib import Path
+from typing import Any
 
 import click
 
 from cnequity.cli._root import cli, run
 from cnequity.cli._shared import _cfg, attach_log_file, config_option, resolve_config_path
 from cnequity.domain.market_time import shanghai_today
-from cnequity.i18n import N_, _
+from cnequity.i18n import N_, Message, _
+from cnequity.orchestrator.run_table import RUNS
+from cnequity.progress import step_scope
 from cnequity.sqlite_readonly import connect_readonly
+
+logger = logging.getLogger(__name__)
 
 #: (label, `cne` arguments, whether a failure makes the day unhealthy).
 #: Probes, SLO and run evidence are observations about sources and history,
@@ -43,7 +50,24 @@ _LEGACY_LAUNCHD = (
 
 
 def _cne(*args: str) -> list[str]:
-    return [sys.executable, "-X", "utf8", "-m", "cnequity", *args]
+    return [sys.executable, "-u", "-X", "utf8", "-m", "cnequity", *args]
+
+
+def _maintenance_check(label: str, argv: list[str]) -> int:
+    started = time.monotonic()
+    click.echo(f"--- {_(label)} ---", err=True)
+    logger.info("starting maintenance phase %s", label, extra={"file_only": True})
+    with step_scope(Message(label)):
+        code = subprocess.run(argv, check=False).returncode
+    logger.log(
+        logging.WARNING if code else logging.INFO,
+        "maintenance phase %s (exit=%d, elapsed=%.1fs)",
+        label,
+        code,
+        time.monotonic() - started,
+        extra={"file_only": True},
+    )
+    return code
 
 
 def _scheduled_groups(cfg) -> list[str]:
@@ -63,32 +87,43 @@ def _scheduled_groups(cfg) -> list[str]:
 def _group_failures(cfg, session) -> tuple[dict[str, str], set[str]]:
     """Failed groups (``group -> status``) and every group that ran for *session*.
 
-    "Failed" is what fails the command (`orchestrator.outcomes.execution_exit_code`):
-    ``degraded`` and ``warning`` runs delivered and are not counted.
+    "Failed" is what fails the command (``orchestrator.verdict``): a group that
+    did not get what was due. Older gaps are not counted.
     """
     from contextlib import closing
 
     from cnequity.orchestrator.outcomes import execution_exit_code
+    from cnequity.orchestrator.verdict import stored_verdict
 
     path = Path(cfg.manifest_path)
     if not path.exists():
         return {}, set()
-    query = (
-        "SELECT job_name, status FROM ingestion_runs "
-        "WHERE job_name LIKE 'daily:%' AND json_extract(metadata_json, '$.trade_date') = ? "
-        "ORDER BY started_at"
-    )
-    latest: dict[str, str] = {}
+    latest: dict[str, str | None] = {}
     with closing(connect_readonly(path)) as conn:
-        for job_name, status in conn.execute(query, (session.isoformat(),)):
-            group = job_name.removeprefix("daily:")
-            if group in cfg.schedule_groups:
-                latest[group] = str(status)
-    return {g: s for g, s in latest.items() if execution_exit_code(s)}, set(latest)
+        query = (
+            f"SELECT run_id, job_name, status, reason_code, error_message FROM {RUNS} "
+            "WHERE job_name LIKE 'daily:%' AND json_extract(metadata_json, '$.trade_date') = ? "
+            "ORDER BY started_at"
+        )
+        names = ("run_id", "job_name", "status", "reason_code", "error_message")
+        for values in conn.execute(query, (session.isoformat(),)).fetchall():
+            row: dict[str, Any] = dict(zip(names, values, strict=True))
+            group = row["job_name"].removeprefix("daily:")
+            if group not in cfg.schedule_groups:
+                continue
+            if row["status"] in {"success", "degraded", "failed", "interrupted"}:
+                verdict = stored_verdict(conn, row)
+                latest[group] = None if verdict.ok else verdict.state.value
+            else:
+                failed = execution_exit_code(row["status"], row["reason_code"])
+                latest[group] = row["status"] if failed else None
+    return {g: state for g, state in latest.items() if state}, set(latest)
 
 
 def _streak_path(cfg, group: str) -> Path:
-    return Path(cfg.meta_root) / "state" / "soft_streak" / group
+    from cnequity.meta_layout import SOFT_STREAK
+
+    return Path(cfg.meta_root) / SOFT_STREAK / group
 
 
 def _bump_streak(cfg, group: str, session) -> int:
@@ -115,6 +150,7 @@ def _bump_streak(cfg, group: str, session) -> int:
 
 def _check_daily_groups(cfg) -> tuple[list[str], list[str]]:
     """(problems, notes) from the last closed session's daily group runs."""
+    from cnequity.config.failure_policy import daily_group_streak
     from cnequity.domain.market_time import last_closed_session
 
     session = last_closed_session()
@@ -123,7 +159,7 @@ def _check_daily_groups(cfg) -> tuple[list[str], list[str]]:
     failed, seen = _group_failures(cfg, session)
     problems: list[str] = []
     notes: list[str] = []
-    limit = cfg.maintenance_soft_fail_max_days
+    policy = daily_group_streak(cfg)
     for group in sorted(seen - set(failed)):
         _streak_path(cfg, group).unlink(missing_ok=True)
         (Path(cfg.data_root) / "state" / "soft_streak" / group).unlink(missing_ok=True)
@@ -135,32 +171,60 @@ def _check_daily_groups(cfg) -> tuple[list[str], list[str]]:
         label = _("daily group {group} failed {days} session(s) in a row").format(
             group=group, days=days
         )
-        (problems if limit and days >= limit else notes).append(label)
+        (problems if policy.reached(days) else notes).append(label)
     return problems, notes
 
 
 def _owed_datasets(cfg) -> list[str]:
-    """Datasets whose debt ledger still lists keys a tolerated gap left unfilled."""
+    """Datasets this lake keeps current, owed per key, that the planner says still owe some."""
+    if getattr(cfg, "lake_profile", None) == "sample":
+        return []
     from cnequity.domain.datasets import DATASETS
-    from cnequity.storage.state import StateStore
+    from cnequity.domain.market_time import shanghai_today
+    from cnequity.orchestrator import upkeep
+    from cnequity.quality.planned_coverage import coverage_of, owed_cells
 
-    store = StateStore(cfg.meta_root)
+    today = shanghai_today()
+    scheduled = upkeep.scheduled_outputs(cfg)
     return sorted(
-        path.stem
-        for path in store.root.glob("*.json")
-        if path.stem in DATASETS and store.get_outstanding_keys(path.stem)
+        name
+        for name, spec in DATASETS.items()
+        if coverage_of(spec, today, cfg).entity is not None
+        and upkeep.kept_current(cfg, name, scheduled=scheduled)
+        and owed_cells(cfg, name, None, today)
     )
 
 
 def _notify(title: str, message: str) -> None:
-    """A desktop notification on macOS; nothing elsewhere."""
-    if sys.platform != "darwin":
-        return
-    script = f"display notification {json.dumps(message)} with title {json.dumps(title)}"
-    try:
-        subprocess.run(["osascript", "-e", script], capture_output=True, timeout=10, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+    """A desktop notification where the machine can show one; nothing elsewhere."""
+    from cnequity.notify import desktop_notify
+
+    desktop_notify(title, message)
+
+
+def _run_due_full_audit(cfg, config_path: str, today) -> int | None:
+    """Record a completed audit, including one that returned quality findings."""
+    from cnequity.cli.quality_cmds import full_audit
+    from cnequity.meta_layout import SCHEDULER
+    from cnequity.ops.records import atomic_write
+    from cnequity.orchestrator.run_window import FULL_AUDIT_JOB, marker_path, pending_full_audit
+    from equitylake_core.lock import LockLevel, exclusive_lock
+
+    if pending_full_audit(cfg, today) is None:
+        return None
+    with exclusive_lock(
+        cfg.meta_root / SCHEDULER / "full-audit.lock", blocking=True, level=LockLevel.JOB
+    ):
+        due = pending_full_audit(cfg, today)
+        if due is None:
+            return None
+        click.echo(f"--- {_('Whole-lake audit')} ---", err=True)
+        result = full_audit(cfg, quality_only=True)
+        atomic_write(
+            marker_path(cfg.meta_root, FULL_AUDIT_JOB, due),
+            {"date": today.isoformat(), "exit_code": result},
+        )
+        return result
 
 
 @run.command("maintain")
@@ -174,120 +238,151 @@ def _notify(title: str, message: str) -> None:
     ),
 )
 @click.option(
-    "--notify", is_flag=True, help=N_("On problems, also show a desktop notification (macOS).")
+    "--notify",
+    is_flag=True,
+    help=N_("On problems, also show a desktop notification (macOS, Linux desktops, Windows)."),
 )
-def maintain(config_path: str, groups: str | None, notify: bool):
-    """Check the day's update, back up what cannot be rebuilt, and preview expiry.
+@click.option("--full-audit-only", is_flag=True, help=N_("Run only the due weekly full audit."))
+def maintain(config_path: str, groups: str | None, notify: bool, full_audit_only: bool):
+    """Check the daily update, apply catalog retention, and back up metadata.
 
     \b
-    The scheduled timer runs this once after each session's daily update. In order:
-    the session's daily group runs ([job.maintenance].gate_groups fail at once, others after
-    soft_fail_max_days sessions in a row), a retry of keys in the debt ledger
-    (`cne backfill <dataset> --outstanding`), the run audit (the whole lake on
-    [job.maintenance].full_audit_weekday), the freshness gate,
-    source probes and SLO, run evidence over 20 sessions, a merge of partitions that writes
-    left in several files, a sweep of what interrupted commits left behind (temporary
-    copies, unpublished generations, a stale state file), a metadata backup
-    (manifest DB, receipts, quality findings; never curated Parquet), and a preview of `cne run clean`.
-    The preview passes --dry-run, so this command never asks to delete.
-    Exits 1 when a group run, the audit, the freshness gate or the backup fails; source,
-    debt-retry and run-evidence findings are reported without failing.
+    Checks daily group results, retries outstanding keys, applies the repairs the lake
+    itself proves are needed (listing dates, traded status keys, fund volumes,
+    misattributed and missing corporate actions), runs the audit and freshness
+    gate, probes sources, and checks run evidence. If a catalog exists, maintenance
+    merges small files of settled partitions, then applies retention and can delete
+    expired snapshots and files. It also writes
+    and rotates metadata backups, backs up each finished raw capture day once,
+    packs raw-archive days older than
+    [raw_archive].pack_after_days, deletes week-old lock files nobody holds,
+    previews routine cleanup, and fails when free disk space is below [storage.free_space].warn_gb.
+    The timer schedules the weekly whole-lake audit separately. Use --full-audit-only
+    to run just the audit when it is due.
 
     """
     from cnequity.diagnostics.source_health import effective_vantage
-    from cnequity.storage.meta_backup import backup_meta
+    from cnequity.storage.meta_backup import backup_meta, backup_raw
+    from cnequity.storage.staging_cleanup import LOCK_RETENTION_DAYS, clean_stale_lock_files
 
     cfg = _cfg(config_path)
     attach_log_file(cfg, "run-maintain")
     path = str(resolve_config_path(config_path).resolve())
-    weekday = cfg.maintenance_full_audit_weekday
-    full = bool(weekday) and shanghai_today().isoweekday() == weekday
-    audit = (
-        (N_("Whole-lake audit"), ("audit", "--full", "--quality-only"), True)
-        if full
-        else (N_("Run audit"), ("audit",), True)
-    )
+    today = shanghai_today()
+    if full_audit_only:
+        result = _run_due_full_audit(cfg, path, today)
+        if result:
+            if notify:
+                _notify(
+                    _("cnequity maintenance"),
+                    _("Problems: {names}").format(names=_("Whole-lake audit")),
+                )
+            raise SystemExit(result)
+        return
+    audit = (N_("Run audit"), ("audit",), True)
     gate_groups = groups if groups is not None else " ".join(_scheduled_groups(cfg))
     click.echo("--- " + _("Daily group runs") + " ---", err=True)
     problems, notes = _check_daily_groups(cfg)
     for line in [*problems, *notes]:
         click.echo(f"  {line}", err=True)
-    # Nothing else revisits the debt ledger: a key a source could not answer
-    # yet (Baostock posts halts about a week late) stayed owed until someone
-    # ran the repair by hand.
+    # The daily run retries the last 45 days of owed keys; older ones (a key a
+    # source could not answer yet, Baostock posts halts about a week late) are
+    # asked here.
     for dataset in _owed_datasets(cfg):
-        click.echo(
-            "--- " + _("Outstanding keys: {dataset}").format(dataset=dataset) + " ---", err=True
-        )
-        argv = _cne("backfill", dataset, "--outstanding", "--config", path)
-        if subprocess.run(argv, check=False).returncode:
+        argv = _cne("sync", "--datasets", dataset, "--outstanding", "--config", path)
+        if _maintenance_check(_("Outstanding keys: {dataset}").format(dataset=dataset), argv):
             notes.append(_("Outstanding keys: {dataset}").format(dataset=dataset))
+    # Derivations a killed backfill recorded and did not finish; the audit
+    # below sees the factors they bring up to date.
+    from cnequity.cli.backfill_cmds import settle_owed_derivations
+
+    click.echo("--- " + _("Owed derivations") + " ---", err=True)
+    try:
+        owed = settle_owed_derivations(cfg)
+    except Exception as exc:  # noqa: BLE001 — reported; the record stays for next time
+        owed = []
+        line = _("Owed derivations: failed ({error})").format(error=f"{type(exc).__name__}: {exc}")
+        notes.append(line)
+        click.echo(f"  {line}", err=True)
+    for item in owed:
+        line = (
+            _("{kind}: {count:,} symbols derived (owed since {since})")
+            if item["settled"]
+            else _("{kind}: {count:,} symbols still owed (since {since}); retried next time")
+        ).format(kind=item["kind"], count=item["symbols"], since=item["owed_since"][:19])
+        if item["settled"] and item.get("status") == "degraded":
+            line += _(" (degraded)")
+            notes.append(line)
+        elif not item["settled"]:
+            notes.append(line)
+        click.echo(f"  {line}", err=True)
+    if not owed:
+        click.echo("  " + _("nothing owed"), err=True)
+    # Repairs whose need the lake itself proves; the audit below sees their rows.
+    from cnequity.storage.repairs.routine import run_routine_repairs
+
+    click.echo("--- " + _("Routine repairs") + " ---", err=True)
+    for outcome in run_routine_repairs(cfg, today):
+        if outcome.get("error"):
+            line = _("{repair}: failed ({error})").format(
+                repair=outcome["repair"], error=outcome["error"]
+            )
+            notes.append(line)
+        elif outcome["applied"] and outcome.get("removed"):
+            line = _("{repair}: {rows} wrong rows removed").format(
+                repair=outcome["repair"], rows=outcome["rows"]
+            )
+        elif outcome["applied"]:
+            line = _("{repair}: {rows} rows published").format(
+                repair=outcome["repair"], rows=outcome["rows"]
+            )
+        else:
+            line = _("{repair}: nothing to repair").format(repair=outcome["repair"])
+        click.echo(f"  {line}", err=True)
+        if outcome.get("held"):
+            line = _(
+                "{repair}: {rows} suspect rows kept, evidence incomplete (see the log)"
+            ).format(repair=outcome["repair"], rows=outcome["held"])
+            click.echo(f"  {line}", err=True)
     for label, args, gating in (audit, *_CHECKS):
         argv = list(args)
         if args[0] == "status" and gate_groups:
             argv += ["--groups", gate_groups]
+            if groups is None:
+                argv.append("--core-only")
         if args[:2] == ("sources", "probe"):
             argv += ["--vantage", effective_vantage(cfg)]
-        click.echo(f"--- {_(label)} ---", err=True)
-        if subprocess.run(_cne(*argv, "--config", path), check=False).returncode:
+        if _maintenance_check(label, _cne(*argv, "--config", path)):
             (problems if gating else notes).append(_(label))
 
-    # Writes append new keys as files of their own; fold them back in here,
-    # once, rather than rewriting a partition on every write.
-    click.echo(f"--- {_('Partition file merge')} ---", err=True)
-    if subprocess.run(
-        _cne("storage", "merge-files", "--apply", "--config", path), check=False
-    ).returncode:
-        notes.append(_("Partition file merge"))
-
-    click.echo(f"--- {_('Revision sweep')} ---", err=True)
-    try:
-        from cnequity.storage.revisions import RevisionStore
-
-        swept = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root).sweep(apply=True)
-        click.echo(
-            _(
-                "Removed {temporary} temporary cop(ies) and {unpublished} unpublished generation(s); "
-                "rebuilt {state} state file(s); {unreceipted} generation(s) without a receipt left in place."
-            ).format(
-                temporary=len(swept["temporary"]),
-                unpublished=len(swept["unpublished"]),
-                state=len(swept["state_synced"]),
-                unreceipted=len(swept["unreceipted"]),
-            ),
-            err=True,
-        )
-        for path in swept["unreceipted"]:
-            click.echo(f"  {path}", err=True)
-    except Exception as exc:  # noqa: BLE001 - reported; the lake reads stay correct
-        click.echo(_("Revision sweep failed: {exc}").format(exc=exc), err=True)
-        notes.append(_("Revision sweep"))
-
-    # Only a lake that already has a catalog is kept in step; building one is
-    # a deliberate `cne storage sync-catalog --create`.
+    # A lake that has not been upgraded onto its catalog has none to keep.
     from cnequity.storage.catalog_bridge import lake_root
     from equitylake_core.catalog import CATALOG_FILE
 
     if (lake_root(cfg) / CATALOG_FILE).exists():
-        click.echo(f"--- {_('Lake catalog sync')} ---", err=True)
-        if subprocess.run(
-            _cne("storage", "sync-catalog", "--config", path), check=False
-        ).returncode:
-            notes.append(_("Lake catalog sync"))
-        click.echo(f"--- {_('Lake catalog retention')} ---", err=True)
-        if subprocess.run(
-            _cne("storage", "catalog-retention", "--apply", "--config", path), check=False
-        ).returncode:
+        # Before retention: the files a merge replaces then go when their
+        # revision ages out, like any other.
+        if _maintenance_check(
+            N_("Merging small files"),
+            _cne("storage", "compact", "--apply", "--config", path),
+        ):
+            notes.append(_("Merging small files"))
+        if _maintenance_check(
+            N_("Lake catalog retention"),
+            _cne("storage", "catalog-retention", "--apply", "--config", path),
+        ):
             notes.append(_("Lake catalog retention"))
 
     click.echo(f"--- {_('Metadata backup')} ---", err=True)
     try:
-        result = backup_meta(
-            cfg.meta_root,
-            cfg.backup_root,
-            retention_days=cfg.maintenance_backup_retention_days,
-            retention_count=cfg.maintenance_backup_retention_count,
-        )
+        with step_scope(Message(N_("Metadata backup"))):
+            result = backup_meta(
+                cfg.meta_root,
+                cfg.backup_root,
+                retention_days=cfg.maintenance_backup_retention_days,
+                retention_count=cfg.maintenance_backup_retention_count,
+                catalog=lake_root(cfg) / CATALOG_FILE,
+            )
         click.echo(
             _("Wrote {archive} ({size:,} bytes); {kept} archives kept, {removed} removed.").format(
                 archive=result.archive,
@@ -300,10 +395,76 @@ def maintain(config_path: str, groups: str | None, notify: bool):
     except (OSError, ValueError) as exc:
         click.echo(_("Metadata backup failed: {exc}").format(exc=exc), err=True)
         problems.append(_("Metadata backup"))
+    # Before packing: a day is copied in whatever form it has, once.
+    try:
+        with step_scope(Message(N_("Raw archive backup"))):
+            raw = backup_raw(cfg.meta_root, cfg.backup_root)
+        if raw.busy:
+            click.echo(_("Raw archive backup skipped: packing is running."), err=True)
+        else:
+            click.echo(
+                _("Backed up {days} raw capture day(s) ({size:,} bytes); {kept} kept.").format(
+                    days=len(raw.written), size=raw.size_bytes, kept=raw.kept
+                ),
+                err=True,
+            )
+    except OSError as exc:
+        click.echo(_("Raw archive backup failed: {exc}").format(exc=exc), err=True)
+        problems.append(_("Raw archive backup"))
 
-    click.echo(f"--- {_('Expiry preview')} ---", err=True)
-    if subprocess.run(_cne("run", "clean", "--dry-run", "--config", path), check=False).returncode:
+    if cfg.raw_archive_pack_after_days and _maintenance_check(
+        N_("Raw archive packing"), _cne("storage", "raw-pack", "--apply", "--config", path)
+    ):
+        notes.append(_("Raw archive packing"))
+
+    # Every run and every cached answer leaves an empty lock file behind. Each is deleted under its own
+    # lock, so one that a process holds stays.
+    click.echo(f"--- {_('Lock files')} ---", err=True)
+    try:
+        removed = clean_stale_lock_files(cfg.meta_root, retention_days=LOCK_RETENTION_DAYS)
+        click.echo(
+            _("Deleted {count} lock files older than {days} days that no process holds.").format(
+                count=removed, days=LOCK_RETENTION_DAYS
+            ),
+            err=True,
+        )
+    except OSError as exc:
+        click.echo(_("Deleting lock files failed: {exc}").format(exc=exc), err=True)
+        notes.append(_("Lock files"))
+
+    if _maintenance_check(
+        N_("Expiry preview"), _cne("run", "clean", "--dry-run", "--config", path)
+    ):
         notes.append(_("Expiry preview"))
+
+    click.echo(f"--- {_('Free space')} ---", err=True)
+    from cnequity.storage.free_space import free_space
+
+    space = free_space(cfg)
+    click.echo(
+        _("{free:.1f} GB free of {total:.1f} GB.").format(
+            free=space.free_bytes / 1e9, total=space.total_bytes / 1e9
+        ),
+        err=True,
+    )
+    if space.critical:
+        click.echo(
+            _(
+                "Below [storage.free_space].stop_gb ({stop:g} GB): runs, backfills, derives and "
+                "repairs refuse to start. `cne storage usage` shows where the space goes."
+            ).format(stop=space.stop_bytes / 1e9),
+            err=True,
+        )
+        problems.append(_("Free space"))
+    elif space.low:
+        click.echo(
+            _(
+                "Below [storage.free_space].warn_gb ({warn:g} GB): retention keeps replaced "
+                "revisions for one day. `cne storage usage` shows where the space goes."
+            ).format(warn=space.warn_bytes / 1e9),
+            err=True,
+        )
+        problems.append(_("Free space"))
 
     if notes:
         click.echo(_("Reported, not failing: {names}").format(names=", ".join(notes)), err=True)
@@ -323,7 +484,7 @@ def schedule():
     \b
     The timer belongs to the current user (launchd on macOS, cron on Linux, Task Scheduler
     on Windows) and checks once a minute. Each trading day, once [job.daily].run_at
-    (Beijing time) has passed, it runs `cne run daily`, then `cne run maintain`; after
+    (Beijing time) has passed, it runs `cne sync`, then `cne run maintain`; after
     [job.stale].run_at it retries the snapshots the day missed. It is the same timer the
     dashboard's operations page manages, so either place shows and changes it.
 
@@ -366,12 +527,20 @@ def _legacy_jobs() -> list[str]:
 def schedule_status(config_path: str, as_json: bool):
     """Show whether the timer is installed and active, what it runs, and when it last checked."""
     from cnequity.ops.catalog import OpsError
+    from equitylake_core.app.install import installed_from
 
     try:
-        home = _service(config_path).home()
+        service = _service(config_path)
+        home = service.home()
     except OpsError as exc:
         raise click.ClickException(str(exc)) from None
     legacy = _legacy_jobs()
+    # The code the installed timer runs: a pinned commit, or this install.
+    code = (
+        installed_from(service.backend.argv[0], "cnequity")
+        if (home.get("native") or {}).get("installed")
+        else None
+    )
     if as_json:
         keys = ("backend", "enabled", "daily", "stale", "daily_run_at", "stale_run_at")
         payload = {key: home.get(key) for key in keys}
@@ -383,6 +552,7 @@ def schedule_status(config_path: str, as_json: bool):
             timer_health=home.get("timer_health"),
             last_tick=home.get("last_tick"),
             native=home.get("native"),
+            code=code,
             legacy_jobs=legacy,
         )
         click.echo(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
@@ -398,6 +568,8 @@ def schedule_status(config_path: str, as_json: bool):
     click.echo(
         _("Scheduled update: {state} ({backend})").format(state=state, backend=home.get("backend"))
     )
+    if code:
+        click.echo(_("  Runs cnequity {code}").format(code=code))
     if home.get("daily"):
         click.echo(
             _("  Daily update after {at} Beijing time, then maintenance").format(

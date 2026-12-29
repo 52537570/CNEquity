@@ -1,4 +1,4 @@
-"""Backup-source snapshot storage (ADR-0003 — never write to curated)."""
+"""Backup-source snapshot storage (never write to curated)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import polars as pl
 
 from cnequity.domain.canonical import dedupe_by_primary_key
 from cnequity.domain.schemas import validate_dataframe
-from cnequity.storage.atomic import write_json_atomic, write_parquet_atomic
+from equitylake_core.files import write_json_atomic, write_parquet_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -185,6 +185,20 @@ class SnapshotStore:
         latest = self._latest_snapshot_key(dataset, source=source)
         return latest[1] if latest is not None else None
 
+    def read_session(self, dataset: str, *, source: str, trade_date: date) -> pl.DataFrame:
+        """Every run's rows for *trade_date*, the latest fetch winning a key.
+
+        A session is often captured whole and then again in part (a repair of
+        a few symbols); the newest run alone can hold a handful of the rows
+        the session has.
+        """
+        part = f"trade_date={trade_date.isoformat()}"
+        files = [f for f in self.list_files(dataset, source=source) if part in f.parts]
+        if not files:
+            return pl.DataFrame()
+        out = pl.concat([pl.read_parquet(f) for f in files], how="diagonal_relaxed")
+        return dedupe_by_primary_key(out, dataset)
+
     def read_latest(self, dataset: str, *, source: str) -> pl.DataFrame:
         """Load only the newest run_id's parquet parts (not the full history)."""
         latest = self._latest_snapshot_key(dataset, source=source)
@@ -218,10 +232,11 @@ def clean_source_snapshots(
     dry_run: bool = False,
     now: datetime | None = None,
 ) -> SnapshotCleanupResult:
-    """Delete ``run_id=`` snapshot dirs older than *retention_days*.
+    """Delete ``run_id=`` snapshot dirs older than *retention_days* that newer runs repeat.
 
     Always keeps the newest run_id per ``(dataset, source, data_version)`` so
-    ``read_latest`` / source_diff still have a peer even after long idle gaps.
+    ``read_latest`` / source_diff still have a peer even after long idle gaps,
+    and any run holding a reading no newer run repeats (``_runs_repeated_later``).
     """
     from cnequity.storage.lifecycle.resources import resource_holds
 
@@ -246,32 +261,76 @@ def _clean_source_snapshots(
         for source_dir in sorted(p for p in dataset_dir.iterdir() if p.is_dir()):
             if not source_dir.name.startswith("source="):
                 continue
+            runs: list[Path] = []
+            newest: set[Path] = set()
             for ver_dir in sorted(p for p in source_dir.iterdir() if p.is_dir()):
                 if not ver_dir.name.startswith("data_version="):
                     continue
-                run_dirs = sorted(
+                version_runs = sorted(
                     (p for p in ver_dir.iterdir() if p.is_dir() and p.name.startswith("run_id=")),
                     key=lambda p: (SnapshotStore._run_timestamp(p), p.name),
                 )
-                if not run_dirs:
+                if version_runs:
+                    newest.add(version_runs[-1])
+                    runs.extend(version_runs)
+            runs.sort(key=lambda p: (SnapshotStore._run_timestamp(p), p.parent.name, p.name))
+            candidates = [
+                run_dir
+                for run_dir in runs
+                if run_dir not in newest
+                and f"source_snapshot/{run_dir.relative_to(root).as_posix()}" not in holds
+                and SnapshotStore._run_timestamp(run_dir) < cutoff
+            ]
+            repeated = _runs_repeated_later(runs) if candidates else set()
+            for run_dir in runs:
+                rel = run_dir.relative_to(root).as_posix()
+                if run_dir not in candidates or run_dir not in repeated:
+                    result.kept_run_dirs.append(rel)
                     continue
-                newest = run_dirs[-1]
-                for run_dir in run_dirs:
-                    rel = run_dir.relative_to(root).as_posix()
-                    if run_dir == newest or f"source_snapshot/{rel}" in holds:
-                        result.kept_run_dirs.append(rel)
-                        continue
-                    if SnapshotStore._run_timestamp(run_dir) >= cutoff:
-                        result.kept_run_dirs.append(rel)
-                        continue
-                    size = _dir_size(run_dir)
-                    result.removed_run_dirs.append(rel)
-                    result.bytes_freed += size
-                    if not dry_run:
-                        shutil.rmtree(run_dir)
-                        logger.info(
-                            "removed stale source_snapshot %s (%.1f MiB)",
-                            rel,
-                            size / (1024 * 1024),
-                        )
+                size = _dir_size(run_dir)
+                result.removed_run_dirs.append(rel)
+                result.bytes_freed += size
+                if not dry_run:
+                    shutil.rmtree(run_dir)
+                    logger.info(
+                        "removed repeated source_snapshot %s (%.1f MiB)",
+                        rel,
+                        size / (1024 * 1024),
+                    )
     return result
+
+
+def _runs_repeated_later(runs: list[Path]) -> set[Path]:
+    """Runs whose every reading a newer run of the same source repeats.
+
+    A snapshot run is a source's readings, and some cannot be fetched again
+    (no valuation history upstream; the exchange boards show only today). A
+    run is spare only when later runs said the same thing: every row, all
+    columns but ``fetched_at``, recurs in a newer run. An unreadable run is
+    never spare.
+    """
+    frames: list[pl.DataFrame] = []
+    unreadable: set[int] = set()
+    for order, run_dir in enumerate(runs):
+        try:
+            parts = [pl.read_parquet(f) for f in sorted(run_dir.rglob("*.parquet"))]
+        except (OSError, pl.exceptions.PolarsError, ValueError):
+            unreadable.add(order)
+            continue
+        for part in parts:
+            frames.append(part.drop("fetched_at", strict=False).with_columns(_run=pl.lit(order)))
+    if not frames:
+        return set()
+    try:
+        frame = pl.concat(frames, how="diagonal_relaxed")
+    except pl.exceptions.PolarsError:
+        return set()  # runs whose columns cannot be lined up are all kept
+    values = sorted(c for c in frame.columns if c != "_run")
+    spare = (
+        frame.select(pl.col("_run"), _h=frame.select(values).hash_rows())
+        .with_columns(_later=pl.col("_run").max().over("_h") > pl.col("_run"))
+        .group_by("_run")
+        .agg(pl.col("_later").all())
+        .filter(pl.col("_later"))
+    )
+    return {runs[order] for order in spare["_run"].to_list() if order not in unreadable}

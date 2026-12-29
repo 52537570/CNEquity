@@ -4,10 +4,12 @@ from datetime import date, datetime, timedelta, timezone
 
 import polars as pl
 import pytest
+from tests.catalog_seed import commit_tree, publish_rows
 
 from cnequity.config import Config
 from cnequity.derive.stock_factors import stock_event_series
 from cnequity.quality.factor_policy import advisory_factor_findings
+from cnequity.query.parquet_scan import scan_dataset
 from cnequity.storage.repairs.adj_factors import repair_adj_factors
 from cnequity.storage.revisions import RevisionStore
 
@@ -181,20 +183,32 @@ def _lake(tmp_path):
             "fetched_at": [stamp] * 2,
         }
     )
+    store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root)
     for dataset, frame, root in (
         ("daily_bars", bars, cfg.curated_root),
         ("corporate_actions", actions, cfg.curated_root),
         ("adj_factors", factors, cfg.derived_root),
     ):
+        written = []
         if dataset == "adj_factors":
             for day in DAYS:
                 path = root / dataset / f"trade_date={day}" / "part.parquet"
                 path.parent.mkdir(parents=True, exist_ok=True)
                 frame.filter(pl.col("trade_date") == day).write_parquet(path)
-            continue
-        path = root / dataset / "part.parquet"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        frame.write_parquet(path)
+                written.append(path)
+        else:
+            path = root / dataset / "part.parquet"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            frame.write_parquet(path)
+            written.append(path)
+        commit_tree(
+            store,
+            dataset,
+            run_id="seed",
+            changed_files=written,
+            schema_version=1,
+            contract_fingerprint="seed",
+        )
     raw = cfg.meta_root / "adj_factors_cache" / "600001_SH_hfq.parquet"
     raw.parent.mkdir(parents=True)
     vendor.write_parquet(raw)
@@ -207,39 +221,87 @@ def test_preview_apply_and_second_apply_are_reproducible(tmp_path, monkeypatch):
     report = repair_adj_factors(cfg, symbols=["600001.SH"])
     assert report["rows"] == 7 and not report["applied"]
     store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root, create=False)
-    assert store.current_pointer("adj_factors") is None
+    seeded = store.current_pointer("adj_factors")["revision"]
     applied = repair_adj_factors(cfg, symbols=["600001.SH"], apply=True, plan_id=report["plan_id"])
     assert applied["rows"] == 7 and applied["applied"]
     old_revision = store.latest("adj_factors").revision
+    assert old_revision == seeded + 1
     assert store.latest("adj_factors").metadata["factor_event_proofs"]
     assert repair_adj_factors(cfg, symbols=["600001.SH"], apply=True)["rows"] == 0
     assert store.latest("adj_factors").revision == old_revision
 
 
+def test_a_stored_correction_the_rebuild_no_longer_makes_comes_out(tmp_path, monkeypatch):
+    """000430.SZ 1996-12-27: an old repair stepped a day early; the new rules do not."""
+    cfg = _lake(tmp_path)
+    monkeypatch.setattr("cnequity.quality.publication._errors", lambda *a, **k: [])
+    stored = scan_dataset(cfg, "adj_factors", partition_col="trade_date").collect()
+    early = pl.col("trade_date") == DAYS[1]
+    publish_rows(
+        cfg,
+        "adj_factors",
+        stored.with_columns(
+            pl.when(early).then(3.0).otherwise(pl.col("factor")).alias("factor"),
+            pl.when(early)
+            .then(pl.lit("derived_stock_actions"))
+            .otherwise("source")
+            .alias("source"),
+        ),
+    )
+    # Before the first new correction (DAYS[3]): reverted alongside the 7 new rows.
+    report = repair_adj_factors(cfg, symbols=["600001.SH"])
+    assert report["rows"] == 8
+
+    # With nothing new to correct, it still comes out.
+    path = cfg.curated_root / "daily_bars" / "part.parquet"
+    frame = pl.read_parquet(path).with_columns(pl.lit(None, dtype=pl.Float64).alias("pre_close"))
+    frame.write_parquet(path)
+    store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root)
+    commit_tree(
+        store,
+        "daily_bars",
+        run_id="no-reference",
+        changed_files=[path],
+        schema_version=1,
+        contract_fingerprint="seed",
+    )
+    report = repair_adj_factors(cfg, symbols=["600001.SH"])
+    assert not any("correction" in e for e in report["events"])
+    assert report["rows"] == 1
+
+
 def test_stale_plan_cannot_change_the_lake(tmp_path):
     cfg = _lake(tmp_path)
     plan = repair_adj_factors(cfg, symbols=["600001.SH"])
+    store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root)
+    before = store.current_pointer("adj_factors")["revision_id"]
     path = cfg.curated_root / "daily_bars" / "part.parquet"
     pl.read_parquet(path).with_columns(pl.lit(10.0).alias("pre_close")).write_parquet(path)
+    commit_tree(
+        store,
+        "daily_bars",
+        run_id="restated",
+        changed_files=[path],
+        schema_version=1,
+        contract_fingerprint="seed",
+    )
     with pytest.raises(ValueError, match="refresh the preview"):
         repair_adj_factors(cfg, symbols=["600001.SH"], apply=True, plan_id=plan["plan_id"])
-    assert not RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root).current_pointer(
-        "adj_factors"
-    )
+    assert store.current_pointer("adj_factors")["revision_id"] == before
 
 
 def test_publish_failure_preserves_source_and_generation(tmp_path, monkeypatch):
     cfg = _lake(tmp_path)
     store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root)
-    old = store.ensure_current("adj_factors")
+    old = store.revision_id("adj_factors")
 
     def fail(*args, **kwargs):
         raise RuntimeError("publication failed")
 
-    monkeypatch.setattr("cnequity.storage.repairs.adj_factors.check_repair_publication", fail)
+    monkeypatch.setattr("cnequity.quality.publication.check_repair_publication", fail)
     with pytest.raises(RuntimeError, match="publication failed"):
         repair_adj_factors(cfg, symbols=["600001.SH"], apply=True)
-    assert store.current_root("adj_factors") == old
+    assert store.revision_id("adj_factors") == old
     assert (
         pl.scan_parquet(str(cfg.derived_root / "adj_factors" / "**/*.parquet"))
         .collect()["factor"]
@@ -328,8 +390,6 @@ def test_adjusted_receipt_is_available_with_unresolved_history(tmp_path):
     from cnequity.query import load_with_receipt
 
     cfg = _lake(tmp_path)
-    store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root)
-    store.ensure_current("adj_factors")
     diagnostics = publish_factor_diagnostics(cfg)
     assert diagnostics["assessed"]
     result = load_with_receipt(
@@ -365,7 +425,7 @@ def test_refresh_failure_keeps_cached_and_other_supported_repairs_available(tmp_
 def test_explicit_scope_does_not_replace_historical_cursor(tmp_path, monkeypatch):
     import json
 
-    from cnequity.storage.atomic import write_json_atomic
+    from equitylake_core.files import write_json_atomic
 
     cfg = _lake(tmp_path)
     path = cfg.meta_root / "quality" / "factor_repairs" / "cursor.json"
@@ -408,19 +468,15 @@ def test_later_factor_revision_retains_committed_event_proofs(tmp_path, monkeypa
     repair_adj_factors(cfg, symbols=["600001.SH"], apply=True)
     store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root)
     proofs = store.latest("adj_factors").metadata["factor_event_proofs"]
-    path = cfg.derived_root / "adj_factors" / f"trade_date={DAYS[-1]}" / "part-0.parquet"
-    files = sorted((cfg.derived_root / "adj_factors" / f"trade_date={DAYS[-1]}").glob("*.parquet"))
-    path = files[0]
-    pl.read_parquet(path).with_columns(
-        (pl.col("fetched_at") + pl.duration(hours=1)).alias("fetched_at")
-    ).write_parquet(path)
-    revision = store.commit(
-        "adj_factors",
-        run_id="ordinary-derive",
-        changed_files=[path],
-        schema_version=1,
-        contract_fingerprint="test",
+    from cnequity.query import load
+
+    rows = load("adj_factors", config=cfg).with_columns(
+        pl.when(pl.col("trade_date") == DAYS[-1])
+        .then(pl.col("fetched_at") + pl.duration(hours=1))
+        .otherwise(pl.col("fetched_at"))
+        .alias("fetched_at")
     )
+    revision = publish_rows(cfg, "adj_factors", rows, run_id="ordinary-derive")
     assert revision.metadata["factor_event_proofs"] == proofs
     assert repair_adj_factors(cfg, symbols=["600001.SH"])["rows"] == 0
 
@@ -456,7 +512,6 @@ def test_plain_adjusted_load_skips_diagnostics_and_receipt_survives_them(tmp_pat
     from cnequity.query import load, load_with_receipt
 
     cfg = _lake(tmp_path)
-    RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root).ensure_current("adj_factors")
 
     def fail(*args, **kwargs):
         raise ValueError("corrupt diagnostics snapshot")
@@ -490,11 +545,40 @@ def test_daily_slice_does_not_step_on_a_correction_older_than_stored_history(tmp
         (cfg.derived_root / "adj_factors" / f"trade_date={day}" / "part.parquet").unlink()
     out, findings = _daily_slice(cfg, DAYS[8:])
     # Stored DAYS[3..7] still carry the uncorrected 2.0, so the new sessions
-    # must continue that level rather than jump by the 10/9 correction.
+    # must continue that level rather than jump by the 10/9 correction. The
+    # slice holds no event and shares its week with the stored tip, so it is
+    # continued without a rebuild and says nothing new.
     assert out["factor"].to_list() == [2.0, 2.0]
     assert out["source"].to_list() == ["sina", "sina"]
+    assert findings == []
+
+
+def test_the_first_slice_of_a_week_rebuilds_and_reports_a_pending_correction(tmp_path):
+    cfg = _lake(tmp_path)
+    # Stored through Thursday 2024-01-11; the next Monday starts a new week.
+    out, findings = _daily_slice(cfg, [date(2024, 1, 15)])
+    assert out["factor"].to_list() == [2.0]
     pending = [f for f in findings if "pending_scale" in f]
     assert pending and pending[0]["pending_scale"] == pytest.approx(10 / 9)
+
+
+def test_a_continued_slice_carries_a_stored_correction_forward_exactly(tmp_path):
+    cfg = _lake(tmp_path)
+    corrected = 2.0 * 10 / 9
+    stored = scan_dataset(cfg, "adj_factors", partition_col="trade_date").collect()
+    last = pl.col("trade_date") == DAYS[-1]
+    publish_rows(
+        cfg,
+        "adj_factors",
+        stored.with_columns(
+            pl.when(last).then(corrected).otherwise(pl.col("factor")).alias("factor"),
+            pl.when(last).then(pl.lit("derived_stock_actions")).otherwise("source").alias("source"),
+        ),
+    )
+    out, _ = _daily_slice(cfg, [date(2024, 1, 12)])
+    # The vendor did not step since the tip, so the stored level is kept bit for bit.
+    assert out["factor"].to_list() == [corrected]
+    assert out["_vendor"].to_list() == ["derived_stock_actions"]
 
 
 def test_daily_slice_keeps_a_correction_dated_inside_it(tmp_path):
@@ -521,3 +605,135 @@ def test_an_exchange_reference_row_proves_a_step_bars_cannot():
     issuer = terms.with_columns(pl.lit(["cninfo"]).alias("_term_sources"))
     result, events = stock_event_series(bars, vendor, issuer, pl.DataFrame())
     assert result["factor"].to_list() == pytest.approx([2.0] * 10)
+
+
+def test_a_flat_reference_gives_way_to_the_terms_when_the_open_shows_the_step():
+    """000419.SZ 1996-12-30, 10送10: Tushare's reference and pre_close repeat 29.99."""
+    bars = pl.DataFrame(
+        {
+            "trade_date": DAYS,
+            "close": [29.99] * 5 + [15.0] * 5,
+            "open": [29.99] * 5 + [14.9] + [15.0] * 4,
+            "pre_close": [None] * 5 + [29.99] + [None] * 4,
+            "source": ["tushare"] * 10,
+        }
+    )
+    vendor = pl.DataFrame({"trade_date": DAYS, "factor": [2.0] * 10})
+    terms = _terms((5,)).with_columns(
+        _dividend=0.0,
+        _bonus=1.0,
+        _reference=pl.lit(29.99),
+        _term_sources=pl.lit(["tdx_protocol", "tushare"]),
+    )
+    result, events = stock_event_series(bars, vendor, terms, pl.DataFrame())
+    assert result["factor"].to_list() == pytest.approx([2.0] * 5 + [4.0] * 5)
+    assert events[0]["flat_reference"] == 29.99
+    assert events[0]["evidence"] == {"opening_gap": pytest.approx(29.99 / 14.9)}
+
+    # The open alone, without a flat reference to explain away, proves nothing.
+    plain = terms.drop("_reference").with_columns(_term_sources=pl.lit(["tdx_protocol"]))
+    result, events = stock_event_series(bars.drop("pre_close"), vendor, plain, pl.DataFrame())
+    assert result.equals(vendor)
+    assert events[0]["reason"] == "independent reference missing or disagrees"
+
+    # Where the open did not gap, the flat reference stands: it proves no step.
+    unmoved = bars.with_columns(open=pl.lit(29.5))
+    result, events = stock_event_series(unmoved, vendor, terms, pl.DataFrame())
+    assert result.equals(vendor) and events == []
+
+    # Another source's pre_close is the exchange's own and is never set aside.
+    exchange = bars.with_columns(source=pl.lit("tdx_protocol"))
+    plain = terms.drop("_reference").with_columns(_term_sources=pl.lit(["tdx_protocol"]))
+    result, events = stock_event_series(exchange, vendor, plain, pl.DataFrame())
+    assert result.equals(vendor)
+    assert events[0]["evidence"] == {"native_pre_close": pytest.approx(1.0)}
+
+
+def test_a_reference_at_the_previous_close_still_stands_when_the_terms_imply_no_step():
+    bars = pl.DataFrame({"trade_date": DAYS, "close": [10.0] * 10, "pre_close": [None] * 10})
+    vendor = pl.DataFrame({"trade_date": DAYS, "factor": [2.0] * 5 + [2.5] * 5})
+    terms = _terms((5,)).with_columns(
+        _dividend=0.0, _reference=pl.lit(10.0), _term_sources=pl.lit(["tushare"])
+    )
+    # Then it proves there was no step, and the vendor's step comes out.
+    result, events = stock_event_series(bars, vendor, terms, pl.DataFrame())
+    assert result["factor"].to_list() == pytest.approx([2.0] * 10)
+    assert events[0]["evidence"] == {"exchange_reference": pytest.approx(1.0)}
+    assert "flat_reference" not in events[0]
+
+
+def test_an_exchange_reference_a_session_early_is_not_a_second_step():
+    """000419.SZ: Tushare quotes 14.63 on 1996-12-27 and 29.99 on the ex-right 12-30."""
+    closes = [29.25] * 4 + [29.99] + [15.99] * 5
+    bars = pl.DataFrame(
+        {
+            "trade_date": DAYS,
+            "close": closes,
+            "open": [29.25] * 4 + [29.2, 14.9] + [15.99] * 4,
+            "pre_close": [None] * 4 + [14.63, 29.99] + [None] * 4,
+            "source": ["tushare"] * 10,
+        }
+    )
+    # Sina already steps on the ex-right session.
+    vendor = pl.DataFrame({"trade_date": DAYS, "factor": [1.0] * 5 + [2.0] * 5})
+    early = _terms((4,)).with_columns(
+        _dividend=0.0, _reference=pl.lit(14.63), _term_sources=pl.lit(["tushare"])
+    )
+    ex_right = _terms((5,)).with_columns(
+        _dividend=0.0,
+        _bonus=1.0,
+        _reference=pl.lit(29.99),
+        _term_sources=pl.lit(["tdx_protocol", "tushare"]),
+    )
+    result, events = stock_event_series(bars, vendor, pl.concat([early, ex_right]), pl.DataFrame())
+    assert result.equals(vendor)
+    assert events == [
+        {
+            "trade_date": str(DAYS[4]),
+            "ex_dates": [str(DAYS[4])],
+            "confirmed": "the adjacent session holds this event",
+        }
+    ]
+
+
+def test_terms_listed_again_on_the_next_session_are_one_event():
+    """000793.SZ: TDX lists 10配3 on 2000-03-13 and 03-14; the price ex-righted on 03-13."""
+    bars = pl.DataFrame(
+        {
+            "trade_date": DAYS,
+            "close": [23.46] * 4 + [20.92] + [19.43] * 5,
+            "open": [23.46] * 4 + [20.97, 19.87] + [19.43] * 4,
+            "pre_close": [None] * 4 + [23.46, 18.63] + [None] * 4,
+            "source": ["tushare"] * 10,
+        }
+    )
+    step = 23.46 / ((23.46 + 0.3 * 8.0) / 1.3)
+    # Sina steps once, on 03-13, as the terms imply.
+    vendor = pl.DataFrame({"trade_date": DAYS, "factor": [1.0] * 4 + [step] * 6})
+    rights = _terms((4, 5)).with_columns(_dividend=0.0, _allotment=0.3, _allot_cash=0.3 * 8.0)
+    result, events = stock_event_series(bars, vendor, rights, pl.DataFrame())
+    assert result.equals(vendor)
+    assert [e.get("confirmed") for e in events] == ["the adjacent session holds this event"]
+
+
+def test_a_flat_reference_in_the_share_reform_window_still_stands():
+    reform = [date(2006, 3, 1) + timedelta(days=i) for i in range(10)]
+    bars = pl.DataFrame(
+        {
+            "trade_date": reform,
+            "close": [10.0] * 5 + [8.0] * 5,
+            "open": [10.0] * 5 + [8.0] * 5,
+            "pre_close": [None] * 5 + [10.0] + [None] * 4,
+            "source": ["tushare"] * 10,
+        }
+    )
+    vendor = pl.DataFrame({"trade_date": reform, "factor": [1.0] * 10})
+    terms = _terms((5,)).with_columns(
+        pl.Series("ex_date", [reform[5]]),
+        _dividend=0.0,
+        _bonus=0.25,
+        _reference=pl.lit(10.0),
+        _term_sources=pl.lit(["tushare"]),
+    )
+    result, events = stock_event_series(bars, vendor, terms, pl.DataFrame())
+    assert result.equals(vendor) and events == []

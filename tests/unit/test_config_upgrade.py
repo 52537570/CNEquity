@@ -79,7 +79,7 @@ def test_an_up_to_date_config_is_left_alone(tmp_path):
 def test_a_missing_group_is_copied_with_its_comments(tmp_path):
     text = example_toml_text()
     start = text.index("# Futures and options.")
-    end = text.index("# Not scheduled by anything")
+    end = text.index("[job.daily.groups.intraday]")
     path = _old_config(tmp_path, text[:start] + text[end:])
 
     plan = plan_upgrade(path)
@@ -90,14 +90,33 @@ def test_a_missing_group_is_copied_with_its_comments(tmp_path):
     assert list(groups)[-1] == "derivatives", "appended after the existing groups"
 
 
+def test_upgrade_adds_minute_resamples_to_explicit_intraday_steps(tmp_path):
+    text = re.sub(
+        r'(?m)^  "derive_minute_bars_15m", "derive_minute_bars_30m", "derive_minute_bars_60m",\n',
+        "",
+        example_toml_text(),
+    )
+    path = _old_config(tmp_path, text)
+    plan = plan_upgrade(path)
+    group = tomllib.loads(plan.text)["job"]["daily"]["groups"]["intraday"]
+
+    assert group["steps"] == [
+        "minute_bars",
+        "minute_bars_5m",
+        "compact",
+        "derive_minute_bars_15m",
+        "derive_minute_bars_30m",
+        "derive_minute_bars_60m",
+    ]
+
+
 def test_operator_settings_survive(tmp_path):
-    text = example_toml_text().replace('at = "17:00"', 'at = "17:05"  # my slot')
+    text = example_toml_text().replace("soft_fail_max_days = 3", "soft_fail_max_days = 5  # mine")
     path = _old_config(tmp_path, text)
 
     plan = plan_upgrade(path)
 
-    assert 'at = "17:05"  # my slot' in plan.text
-    assert tomllib.loads(plan.text)["job"]["daily"]["groups"]["capital"]["at"] == "17:05"
+    assert "soft_fail_max_days = 5  # mine" in plan.text
 
 
 @pytest.mark.usefixtures("chinese_output")
@@ -224,3 +243,39 @@ def test_loading_an_old_key_name_warns_once(tmp_path, caplog):
     warned = [r.getMessage() for r in caplog.records if "old name" in r.getMessage()]
     assert len(warned) == 4
     assert any("[derive] workers" in m and "derive_workers" in m for m in warned)
+
+
+def test_keys_that_no_longer_do_anything_are_deleted(tmp_path):
+    from cnequity.config import load_config
+
+    text = example_toml_text()
+    text = text.replace(
+        "[job.daily.groups.core]\n", '[job.daily.groups.core]\nat = "16:30"  # old\n', 1
+    )
+    text = text.replace(
+        "[job.events.groups.disclosures]\n",
+        '[job.events.groups.disclosures]\nat = "20:00"\n',
+        1,
+    )
+    text = text.replace("[datasets]\n", "[datasets]\nplanned = true\n", 1)
+    path = _old_config(tmp_path, text)
+    before = load_config(path)
+
+    plan = plan_upgrade(path)
+
+    assert {(i.old_table, i.old_key, i.retired) for i in plan.renamed_keys} == {
+        ("job.daily.groups.core", "at", True),
+        ("job.events.groups.disclosures", "at", True),
+        ("datasets", "planned", True),
+    }
+    result = CliRunner().invoke(cli, ["config", "upgrade", "--config", str(path)])
+    assert result.exit_code == 0, result.output
+    assert "no longer does anything" in result.output
+    raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    assert "at" not in raw["job"]["daily"]["groups"]["core"]
+    assert "at" not in raw["job"]["events"]["groups"]["disclosures"]
+    assert "planned" not in raw["datasets"]
+    after = load_config(path)
+    assert after.schedule_groups.keys() == before.schedule_groups.keys()
+    assert after.events_groups == before.events_groups
+    assert plan_upgrade(path).renamed_keys == []

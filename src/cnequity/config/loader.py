@@ -3,22 +3,52 @@ from __future__ import annotations
 import logging
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from cnequity.config.errors import ConfigError
-from cnequity.domain.rate_limit import RateLimitSpec
+from cnequity.config.failure_policy import (
+    DEFAULT_DAILY_FAILURE_STREAK,
+    DEFAULT_RUN_FAILURE_STREAK,
+    DEFAULT_RUN_FAILURE_WINDOW_HOURS,
+)
+from cnequity.config.logging import LoggingSettings, parse_logging
+from cnequity.config.resources import (
+    DEFAULT_READ_MEMORY,
+    DEFAULT_READ_THREADS,
+    DEFAULT_SCAN_BUDGET_ROWS,
+    DuckDBResources,
+    parse_resources,
+)
+from cnequity.config.retention import (
+    DEFAULT_KEEP_DAYS,
+    DEFAULT_KEEP_GENERATIONS,
+    revision_keep,
+    revision_keep_days,
+)
+from cnequity.domain.source_defaults import DEFAULT_SOURCE_CONCURRENCY
 from cnequity.domain.symbols import INGEST_UNIVERSES
+from cnequity.meta_layout import MANIFEST_FILE, META_DIR
 from cnequity.run_scope import (
     BackfillWindow,
     RunFlags,
 )
+from equitylake_core.rate_limit import RateLimitSpec
 
 logger = logging.getLogger(__name__)
+
+#: `[financial_statement_items].statements`: which collection writes the statement items.
+FINANCIAL_STATEMENT_SOURCES = frozenset({"dmsk", "f10"})
+DEFAULT_WORKERS = 8
+DEFAULT_BATCH_SIZE = 100
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_RETRY_BACKOFF_SECONDS = 5
+DEFAULT_BATCH_STALE_SECONDS = 3600
+DEFAULT_BATCH_STALL_SECONDS = 600
 
 try:
     import tomllib
@@ -35,7 +65,6 @@ class WaveConfig:
 
 @dataclass
 class ScheduleGroup:
-    at: str
     steps: list[str]
     # Groups use the same dependency DAG as configured waves.  The default is
     # parallel so a group invocation does not silently discard independent
@@ -103,14 +132,16 @@ class Config:
     # it promised. Nothing else branches on it, and a production config has
     # no reason to set it.
     lake_profile: str | None = None
-    workers: int = 8
-    batch_size: int = 100
-    max_retries: int = 3
-    retry_backoff_seconds: int = 5
-    batch_stale_seconds: int = 3600
-    batch_stall_seconds: int = 600
+    workers: int = DEFAULT_WORKERS
+    batch_size: int = DEFAULT_BATCH_SIZE
+    max_retries: int = DEFAULT_MAX_RETRIES
+    retry_backoff_seconds: int = DEFAULT_RETRY_BACKOFF_SECONDS
+    batch_stale_seconds: int = DEFAULT_BATCH_STALE_SECONDS
+    batch_stall_seconds: int = DEFAULT_BATCH_STALL_SECONDS
     tdx_enabled: bool = True
-    tdx_min_interval_ms: int = 100
+    # 50 requests a second at most. Requests overlap on a connection, so the
+    # pace is this and the in-flight cap, not the round trip.
+    tdx_min_interval_ms: int = 20
     tdx_lock_timeout_sec: float = 15.0
     tdx_servers: str = "auto"
     tdx_connect_timeout_sec: int = 10
@@ -122,7 +153,7 @@ class Config:
     tdx_allow_mock: bool = False
     sources: dict[str, bool] = field(default_factory=dict)
     source_intervals: dict[str, float] = field(default_factory=dict)
-    # Optional HTTP(S) proxy for EastMoneyClient (e.g. mainland egress for push2his).
+    # Optional HTTP(S) proxy for EastMoneyClient (a mainland egress).
     # Env HTTPS_PROXY / HTTP_PROXY still work when this is unset.
     # Hidden from repr like the credentials below: a proxy URL can carry
     # user:password.
@@ -152,6 +183,11 @@ class Config:
     ths_official_api_key: str | None = field(default=None, repr=False)
     #: Dotted keys of credentials written inline in the config file (`cne doctor` warns).
     inline_credentials: tuple[str, ...] = ()
+    #: Where each keyed source's credential came from: env, file, inline or none.
+    credential_origins: dict[str, str] = field(default_factory=dict)
+    #: ``[sources.tushare].daily``: the user asked for Tushare datasets in the
+    #: daily run. They join it only while the last key check passed.
+    tushare_daily: bool = False
     ths_official_timeout_sec: float = 30.0
     # Verification (arbitration, cross-checks) is safe to run whenever a key is
     # present — it writes source snapshots and findings, never curated rows.
@@ -175,13 +211,10 @@ class Config:
     ingest_eligible_etfs: bool = False
     # Fetch exchange-listed ETF/LOF quotes independently of research eligibility.
     ingest_listed_funds: bool = False
-    # How many trailing sessions the per-symbol Sina leg reconciles on a daily
-    # run. TDX has no Beijing route, so all ~580 BJ symbols come through that
-    # one-request-per-symbol endpoint; running daily_bars' full 5-session
-    # lookback through it is ~2,900 requests a run, which is what earns HTTP
-    # 456 and a vendor-wide cooldown. The tip itself now comes from the BSE
-    # board snapshot (~30 paginated requests), so this only governs how deep
-    # the per-symbol backstop reaches behind it.
+    # How many trailing sessions of Beijing bars a daily run re-reads, one
+    # request per symbol. The tip comes from the BSE board snapshot, so this
+    # only governs how far behind it the run reaches. An init or a backfill
+    # takes its whole window whatever this says (``_bj_history_start``).
     bj_history_lookback_days: int = 1
     daily_waves: list[WaveConfig] = field(default_factory=list)
     schedule_groups: dict[str, ScheduleGroup] = field(default_factory=dict)
@@ -199,7 +232,7 @@ class Config:
     # Daily groups whose failed run fails maintenance at once; any other failed
     # group fails it after this many consecutive sessions (0 never escalates).
     maintenance_gate_groups: tuple[str, ...] = ("core",)
-    maintenance_soft_fail_max_days: int = 3
+    maintenance_soft_fail_max_days: int = DEFAULT_DAILY_FAILURE_STREAK
     # [source_health].vantage: the egress label probes and health records carry.
     source_vantage: str | None = None
     # Continuous event streams. Same shape as a daily schedule group, but the
@@ -213,17 +246,31 @@ class Config:
     #: ``best_effort`` datasets this config turned on (see config/layers.py).
     #: None on a hand-built Config: every dataset stays on, as before.
     best_effort_enabled: frozenset[str] | None = None
+    #: ``[datasets.history_from]``: where this lake's history of a dataset begins.
+    #: Days before it are not owed, though the source may serve them; a fact
+    #: about this lake, so it lives here rather than in the dataset spec.
+    history_from: dict[str, date] = field(default_factory=dict)
+    #: ``[datasets.history_until]``: the last day this lake's history of a
+    #: dataset runs to, when its only source is gone (EastMoney push2 for
+    #: ``fund_flow``). Later days are not owed until a new source is set up.
+    history_until: dict[str, date] = field(default_factory=dict)
     init_phases: list[str] = field(default_factory=list)
     on_demand_enabled: bool = True
     on_demand_datasets: list[str] = field(default_factory=list)
     duckdb_path: Path | None = None
-    duckdb_memory_limit: str = "2GB"
-    duckdb_threads: int = 4
+    duckdb_memory_limit: str = DEFAULT_READ_MEMORY
+    duckdb_threads: int | None = DEFAULT_READ_THREADS
     # Who owns `margin_trading` rows: "exchange" (SSE + SZSE, the bodies that
     # compile the balances) or "eastmoney". The exchange path matched EastMoney
     # exactly on every compared field and carries more securities, but SSE does
     # not publish 融券余额, so `short_balance` is null on SH rows there.
     margin_trading_source: str = "exchange"
+    # Which collection writes the statement items of `financial_statement_items`:
+    # "dmsk" (EastMoney's results and DMSK reports, the old path; F10 meanwhile
+    # adds only the items DMSK never had and reports how it agrees on the rest)
+    # or "f10" (EastMoney's F10 statements; the results report keeps only the
+    # per-share and ratio indicators).
+    financial_statements_source: str = "dmsk"
     adj_factors_source: str = "sina"
     adj_factors_types: list[str] = field(default_factory=lambda: ["hfq"])
     # Recompute each factor step from curated corporate_actions and report the
@@ -245,11 +292,9 @@ class Config:
     # (1m -> minute_bars, 5m -> minute_bars_5m) because their horizons differ:
     # the source keeps 95 trading days of 1m against 491 of 5m.
     minute_bars_frequencies: list[str] = field(default_factory=lambda: ["1m"])
-    # Concurrent TDX connections for intraday capture. 1 = one connection,
-    # today's behaviour. This does NOT raise the request rate — the limiter
-    # is cross-process and paces every request regardless — it only stops a
-    # single lane idling on network latency between calls.
-    minute_bars_fetch_workers: int = 4
+    # Requests in flight at once for intraday capture; None fills the TDX
+    # in-flight cap (source_concurrency.tdx_protocol), which bounds it anyway.
+    minute_bars_fetch_workers: int | None = None
     # Transaction records (分笔) get their own block rather than riding on
     # [minute_bars]. Both are opt-in intraday capture, but they are different
     # decisions by an order of magnitude: enabling 1m for an index is ~2MB a
@@ -269,8 +314,17 @@ class Config:
     # therefore fails here until the user raises this deliberately — the
     # friction is the point, because the cost is theirs to accept.
     trade_ticks_max_symbols: int = 200
-    trade_ticks_fetch_workers: int = 4
-    # Futures and options (ADR-0013). Off by default and outside `cne init`:
+    trade_ticks_fetch_workers: int | None = None  # as minute_bars_fetch_workers
+    # Intraday quote snapshots (`quote_snapshots`), recorded by
+    # `cne realtime record` during the session and published after the close.
+    # Off by default: a missed hour cannot be fetched again later.
+    quote_snapshots_enabled: bool = False
+    # "watchlist" (the symbols below) or "all" (every A-share listing).
+    quote_snapshots_scope: str = "watchlist"
+    quote_snapshots_symbols: list[str] = field(default_factory=list)
+    # Seconds between polls; None: 60 for "all", 10 for a watchlist.
+    quote_snapshots_interval: float | None = None
+    # Futures and options. Off by default and outside `cne init`:
     # the equity lake does not pay for a family nobody asked for. `exchanges`
     # empty means every exchange this release can read.
     futures_enabled: bool = False
@@ -281,10 +335,6 @@ class Config:
     futures_dce_route: str = "sina"
     # One-minute bars for a watchlist: `minute_products` takes each product's
     # main and second contract ("CU.SHF"), `minute_contracts` names contracts.
-    futures_minute_enabled: bool = False
-    futures_minute_products: list[str] = field(default_factory=list)
-    futures_minute_contracts: list[str] = field(default_factory=list)
-    futures_minute_max_contracts: int = 100
     # `[research] holdout_start`: evidence inventories (`cne decision-data`)
     # refuse any window reaching this date, keeping an out-of-sample period
     # unseen. Unset, every window is allowed.
@@ -334,22 +384,19 @@ class Config:
     raw_archive_datasets: list[str] = field(default_factory=list)
     raw_archive_compression: str = "gzip"
     raw_archive_max_payload_bytes: int | None = 32 * 1024 * 1024
-    # How long a source-empty observation may suppress another expensive
-    # per-symbol retry.  The evidence is still invalidated by instrument /
-    # status identity changes; this TTL is only a bound on a quiet source.
-    # Keep the option at the end so historical positional Config(...) callers
-    # retain their argument order.
-    negative_evidence_ttl_days: int = 7
+    # `cne run maintain` packs archive days at least this old into two Parquet
+    # files each (storage/raw_pack.py); 0 leaves every day as loose files.
+    raw_archive_pack_after_days: int = 7
     # ISO weekday (1=Mon..7=Sun) on which datasets that declare a shallow
     # reconciliation window walk their full one instead. 0 disables tiering.
     deep_reconciliation_dow: int = 6
     # Probe keys this deployment's network cannot reach at all. They are still
     # measured and reported, but under `not_applicable` rather than as SLO
     # failures: a source that is absent is not a source that is degraded, and a
-    # gate held open on one never closes. An egress whose IP EastMoney push2 has
-    # banned lists its probes here while the ban lasts — the same host behind a
-    # proxy onto an unbanned IP does not, which is exactly why this is declared
-    # rather than inferred.
+    # gate held open on one never closes. An egress whose IP a source has banned
+    # lists its probes here while the ban lasts — the same host behind a proxy
+    # onto an unbanned IP does not, which is exactly why this is declared rather
+    # than inferred.
     slo_unreachable_sources: tuple[str, ...] = ()
     # "off" | "shadow" | "block".  The audit runs after compact, so it has
     # never been able to stop bad data reaching curated; "shadow" records what
@@ -358,48 +405,32 @@ class Config:
     audit_gate: str = "shadow"
     # Full offline candidate audit; independent of post-publication run status.
     publication_gate: str = "off"
-    # Keep new compatibility options at the end for the same reason. If an
-    # explicit proxy fails only for push2his, this permits one retry without
-    # proxy/environment routing; default-off avoids bypassing mandatory proxy
-    # policies in existing deployments.
-    eastmoney_direct_fallback: bool = False
-    # Refuse every push2 / push2his / push2delay request before it is sent.
-    # push2 bans an egress IP that crawls it too hard, and a daily run that
-    # keeps knocking may keep the ban alive; this lets the IP rest while the
-    # affected datasets fail fast exactly as they do under the ban.
-    eastmoney_push2_paused: bool = False
-    # After the first push2 refusal (403/429/5xx, a dropped connection, a
-    # timeout), refuse every push2 request, on every host, until local
-    # midnight. A failover to the backup hosts is what spread the 2026-09 ban.
-    eastmoney_push2_breaker: bool = True
-    # Hard cap on push2 requests per local day, across processes; 0 = no cap.
-    # Size a deployment from its own ledger, not from another lake's counts.
-    eastmoney_push2_daily_budget: int = 150
-    # Serve every full-market clist caller (instruments list_date, valuation,
-    # fund_flow, the clist bar fallback) from one union-field sweep per
-    # closed market session instead of one sweep each.
-    eastmoney_push2_shared_snapshot: bool = True
     # datacenter-web: breaker trips after this many refusals in a row (403/429/
-    # 5xx, a refused/reset/dropped connection; not a slow-report timeout), or at
-    # once on "busy" through every backoff. It serves most EastMoney datasets.
+    # 5xx, a refused/reset/dropped connection; not a slow-report timeout, nor
+    # this machine being offline), or at once on "busy" through every backoff.
+    # It serves most EastMoney datasets.
     eastmoney_datacenter_breaker: bool = True
     eastmoney_datacenter_breaker_strikes: int = 3
-    # Fast-news lane (handshake + list host): after this many refused sweeps in a
-    # row it is closed until local midnight instead of probing on every tick.
-    eastmoney_news_breaker: bool = True
-    eastmoney_news_breaker_strikes: int = 3
     # Requests per local day; 0 counts them (meta/rate_limits/eastmoney_guard.json)
     # without a cap. Set a cap from measured usage, not a guess: backfills of the
     # large reports legitimately need thousands.
     eastmoney_datacenter_daily_budget: int = 0
-    # Optional egress-wide cap across push2 and datacenter; 0 = observe only.
+    # Optional egress-wide cap on every guarded EastMoney request; 0 = observe only.
     eastmoney_daily_budget: int = 0
-    # Deno binary for the 同花顺 hexin-v token (adapters/ths/hexin.py); None
+    # Deno binary for the 同花顺 hexin-v token (sources/ths_hexin.py); None
     # finds it on PATH or in the usual install locations.
     ths_js_runtime: str | None = None
     # Generations kept after ``cne backfill`` and ``cne run daily``. Matches
     # the existing retention count of 5. 0 keeps every generation.
-    revision_keep_generations: int = 5
+    revision_keep_generations: int = DEFAULT_KEEP_GENERATIONS
+    # A superseded revision is kept only if it was current within this many
+    # days (0: no limit). The current revision and held ones always stay.
+    revision_keep_days: int = DEFAULT_KEEP_DAYS
+    # [storage.free_space]: below warn_gb retention keeps one day and `run
+    # maintain` reports it; below stop_gb nothing is fetched or published. 0 is off;
+    # None ("auto") scales with the disk, see storage.free_space.
+    free_space_warn_gb: float | None = None
+    free_space_stop_gb: float | None = None
     # Hosts that use ``eastmoney_proxy`` (a name also covers its subdomains);
     # the others connect directly. Empty sends every EastMoney host through it.
     eastmoney_proxy_hosts: tuple[str, ...] = ()
@@ -414,6 +445,11 @@ class Config:
     backfill_window: BackfillWindow = field(default_factory=BackfillWindow, repr=False)
     # One-off switches a command sets for this run; see ``run_scope.RunFlags``.
     run_flags: RunFlags = field(default_factory=RunFlags, repr=False)
+    duckdb_resources: dict[str, DuckDBResources] = field(default_factory=dict)
+    query_scan_budget_rows: int = DEFAULT_SCAN_BUDGET_ROWS
+    run_failure_window_hours: int = DEFAULT_RUN_FAILURE_WINDOW_HOURS
+    run_failure_streak: int = DEFAULT_RUN_FAILURE_STREAK
+    logging: LoggingSettings = field(default_factory=LoggingSettings)
 
     def __post_init__(self) -> None:
         """Normalize path-like fields for programmatic configurations.
@@ -438,7 +474,7 @@ class Config:
     def rate_limit(self, source: str) -> None:
         self._validate_source_limits()
         if self._rate_limiters is None:
-            from cnequity.adapters.throttle import SourceRateLimiters
+            from cnequity.sources.throttle import SourceRateLimiters
 
             self._rate_limiters = SourceRateLimiters(self)
         self._rate_limiters.wait(source)  # type: ignore[union-attr]
@@ -447,7 +483,7 @@ class Config:
         """Share a source cooling-off deadline with all local processes."""
         self._validate_source_limits()
         if self._rate_limiters is None:
-            from cnequity.adapters.throttle import SourceRateLimiters
+            from cnequity.sources.throttle import SourceRateLimiters
 
             self._rate_limiters = SourceRateLimiters(self)
         limiters = self._rate_limiters
@@ -461,7 +497,7 @@ class Config:
         """Hold one in-flight slot for an upstream request, without pacing it."""
         self._validate_source_limits()
         if self._rate_limiters is None:
-            from cnequity.adapters.throttle import SourceRateLimiters
+            from cnequity.sources.throttle import SourceRateLimiters
 
             self._rate_limiters = SourceRateLimiters(self)
         limiters = self._rate_limiters
@@ -486,7 +522,7 @@ class Config:
         """
         self._validate_source_limits()
         if self._rate_limiters is None:
-            from cnequity.adapters.throttle import SourceRateLimiters
+            from cnequity.sources.throttle import SourceRateLimiters
 
             self._rate_limiters = SourceRateLimiters(self)
         limiters = self._rate_limiters
@@ -591,6 +627,11 @@ class Config:
         # ``announcement_index`` rows, so the wire capture that backs it is the
         # announcement one. Archiving it again would store the same CNINFO
         # pages twice under two dataset names.
+        if dataset == "margin_trading":
+            # The EastMoney path is on the core source protocol (stage 4): its
+            # pages (about nine a day) are kept so a parser change is replayed
+            # offline. The exchange path keeps nothing yet.
+            return self.margin_trading_source == "eastmoney"
         return dataset in {
             "announcement_index",
             "financial_statement_items",
@@ -601,6 +642,12 @@ class Config:
             # Backfillable, but a day's consensus is only seen live: the
             # rolling capture is the point-in-time record of each forecast.
             "economic_calendar",
+            # Backfillable from 同花顺, but only ~25 days back: the daily capture
+            # is the only record of anything older.
+            "news_headlines",
+            # EastMoney shows only today's membership; the Shenwan backfill is
+            # another classification. About 4 pages (~1 MB) a day.
+            "industry_members",
         } or (
             # A snapshot this config can replay by date (a keyed history source
             # with its credentials) has an honest historical source after all.
@@ -637,13 +684,9 @@ class Config:
                 self.source_intervals.get("tdx_protocol", 0.0),
             ),
             self.tdx_lock_timeout_sec,
-            # Fall back to the TDX lane width, not the global ``workers``
-            # budget.  This cap is a socket-level semaphore; when it is
-            # tighter than the pool feeding it, every TDX lane serializes
-            # behind it.  ``cne config create`` writes ``workers = 1`` on
-            # macOS/Windows, so the old fallback silently collapsed the whole
-            # L0/L1 fan-out to one in-flight request on a default install.
-            self.source_concurrency_for("tdx_protocol", self.tdx_daily_worker_count()),
+            # Not a lane or worker count: every TDX source fills this cap over
+            # shared connections (``sources.tdx.Session``).
+            self.source_concurrency_for("tdx_protocol", DEFAULT_SOURCE_CONCURRENCY["tdx_protocol"]),
             str(self.rate_limit_root),
             self.tdx_lock_timeout_sec,
         )
@@ -651,12 +694,11 @@ class Config:
     @property
     def rate_limit_root(self) -> Path:
         """One local ledger directory for HTTP and wire traffic on this egress."""
-        value = os.environ.get("CNE_RATE_LIMIT_ROOT")
-        return _absolute(Path(value).expanduser()) if value else self.meta_root / "rate_limits"
+        return rate_limit_root_override() or self.meta_root / "rate_limits"
 
     @property
     def manifest_path(self) -> Path:
-        return self.data_root / "meta" / "manifest.db"
+        return self.meta_root / MANIFEST_FILE
 
     @property
     def staging_root(self) -> Path:
@@ -672,7 +714,7 @@ class Config:
 
     @property
     def meta_root(self) -> Path:
-        return self.data_root / "meta"
+        return self.data_root / META_DIR
 
     @property
     def backup_root(self) -> Path:
@@ -716,9 +758,27 @@ def _credential(
     return value or inline, inline is not None
 
 
+def _credential_origin(sources_raw: dict, keyed, value: str | None) -> str:
+    """``env``, ``file``, ``inline`` or ``none``, in the order ``_credential`` prefers them."""
+    if value is None:
+        return "none"
+    if os.environ.get(keyed.env, "").strip():
+        return "env"
+    section = sources_raw.get(keyed.id)
+    if isinstance(section, dict) and section.get(f"{keyed.key}_file"):
+        return "file"
+    return "inline"
+
+
 def _absolute(path: Path) -> Path:
     """Normalize a path to an absolute lexical path without following links."""
     return Path(os.path.abspath(os.fspath(path)))
+
+
+def rate_limit_root_override() -> Path | None:
+    """The shared egress ledger directory, including for callers without a lake."""
+    value = os.environ.get("CNE_RATE_LIMIT_ROOT")
+    return _absolute(Path(value).expanduser()) if value else None
 
 
 def _parse_proxy_hosts(raw: object) -> tuple[str, ...]:
@@ -752,6 +812,10 @@ def _parse_tdx_host_pool(hosts_raw: object) -> list[str]:
     return pool
 
 
+def _optional_int(value) -> int | None:
+    return None if value is None else int(value)
+
+
 def _optional_date(value) -> date | None:
     """A TOML date (bare `2025-01-01`) or its quoted string form."""
     if value is None or value == "":
@@ -759,11 +823,6 @@ def _optional_date(value) -> date | None:
     if isinstance(value, date):
         return value
     return date.fromisoformat(str(value))
-
-
-def push2_paused_by_env() -> bool:
-    """Whether ``CNE_PUSH2_PAUSED`` forces push2 off, ahead of the config file."""
-    return os.environ.get("CNE_PUSH2_PAUSED", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 _WARNED_LEGACY_ROOTS: set[Path] = set()
@@ -847,6 +906,8 @@ class RenamedKey:
     #: The new key, or an earlier old spelling, already sets the value: the
     #: old key is ignored and only needs deleting.
     shadowed: bool
+    #: Nothing replaces the key: it does nothing now and only needs deleting.
+    retired: bool = False
 
 
 def renamed_keys(raw: Mapping) -> list[RenamedKey]:
@@ -878,6 +939,26 @@ def renamed_keys(raw: Mapping) -> list[RenamedKey]:
     return found
 
 
+def retired_keys(raw: Mapping) -> list[RenamedKey]:
+    """Each key *raw* still sets that does nothing now: a group's ``at``, the 0.25 planner switches."""
+    found: list[RenamedKey] = []
+    job = raw.get("job")
+    for scope in ("daily", "events"):
+        groups = _dotted_table(job, f"{scope}.groups") if isinstance(job, Mapping) else None
+        if not isinstance(groups, Mapping):
+            continue
+        for name, group in groups.items():
+            if isinstance(group, Mapping) and "at" in group:
+                table = f"job.{scope}.groups.{name}"
+                found.append(RenamedKey(table, "at", table, "at", True, retired=True))
+    datasets = raw.get("datasets")
+    if isinstance(datasets, Mapping):
+        for key in RETIRED_DATASET_KEYS:
+            if key in datasets:
+                found.append(RenamedKey("datasets", key, "datasets", key, True, retired=True))
+    return found
+
+
 def _dotted_table(raw: Mapping, dotted: str):
     node = raw
     for part in dotted.split("."):
@@ -904,6 +985,211 @@ def _warn_renamed_keys(raw: Mapping) -> None:
         )
 
 
+#: ``[datasets]`` keys of the switch from ``meta/state`` to the coverage planner
+#: (0.25). Every dataset now plans from the coverage ledger; a config that still
+#: names them loads, and is told the keys do nothing.
+RETIRED_DATASET_KEYS = ("planned", "planner_only")
+
+
+def _warn_retired_dataset_keys(datasets_raw: Mapping) -> None:
+    for key in RETIRED_DATASET_KEYS:
+        if key in datasets_raw and ("datasets", key) not in _WARNED_RENAMES:
+            _WARNED_RENAMES.add(("datasets", key))
+            logger.warning(
+                "[datasets] %s no longer does anything: every dataset's coverage comes from "
+                "the coverage planner; remove the key.",
+                key,
+            )
+
+
+def _warn_group_at(group: Mapping, where: str) -> None:
+    """A group's ``at`` never set when it ran; say so once, and ignore it."""
+    if "at" in group and ("group_at", "") not in _WARNED_RENAMES:
+        _WARNED_RENAMES.add(("group_at", ""))
+        logger.warning(
+            "[%s] at no longer does anything: every daily group runs at [job.daily] run_at, "
+            "and event groups follow [[job.events.schedules]]; remove the key.",
+            where,
+        )
+
+
+def _without_retired_steps(steps: list[str], where: str) -> list[str]:
+    from cnequity.domain.datasets import RETIRED_STEPS
+
+    for step in steps:
+        if step in RETIRED_STEPS and ("steps", step) not in _WARNED_RENAMES:
+            _WARNED_RENAMES.add(("steps", step))
+            logger.warning(
+                "%s: step %s was removed (%s); remove it from the config.",
+                where,
+                step,
+                RETIRED_STEPS[step],
+            )
+    return [step for step in steps if step not in RETIRED_STEPS]
+
+
+def _dataset_dates(section, key: str) -> dict[str, date]:
+    """``[datasets.<key>]``: dataset name to a date this lake bounds its history by."""
+    from cnequity.domain.datasets import DATASETS
+
+    if not isinstance(section, dict):
+        raise ConfigError(f"datasets.{key} must be a table of dataset = date")
+    out: dict[str, date] = {}
+    for name, value in section.items():
+        if name not in DATASETS:
+            raise ConfigError(f"datasets.{key} names an unknown dataset: {name}")
+        if isinstance(value, str):
+            try:
+                value = date.fromisoformat(value)
+            except ValueError:
+                raise ConfigError(f"datasets.{key}.{name} must be a date, not {value!r}") from None
+        if type(value) is not date:
+            raise ConfigError(f"datasets.{key}.{name} must be a date, not {value!r}")
+        out[name] = value
+    return out
+
+
+def _minimum_int(raw: dict, key: str, default: int, minimum: int) -> int:
+    value = raw.get(key, default)
+    if type(value) is not int or value < minimum:
+        raise ConfigError(f"{key} must be an integer >= {minimum}")
+    return value
+
+
+def _stripped(value: object) -> str:
+    return str(value).strip()
+
+
+def _text_or_none(value: object) -> str | None:
+    return str(value or "").strip() or None
+
+
+def _base_url(value: object) -> str | None:
+    return str(value or "").strip().rstrip("/") or None
+
+
+def _lowered(value: object) -> str:
+    return str(value).strip().lower()
+
+
+def _texts(value: Iterable[object]) -> list[str]:
+    return [str(item) for item in value]
+
+
+def _names(value: Iterable[object]) -> tuple[str, ...]:
+    return tuple(str(item).strip() for item in value or () if str(item).strip())
+
+
+def _exchange_codes(value: Iterable[object]) -> list[str]:
+    return [str(item).strip().upper() for item in value]
+
+
+#: Options read as they stand: the ``Config`` field, where its value sits in the
+#: file, and how it is read. Absent ones keep the default the field declares, so
+#: a new option is one field and one line here.
+_OPTIONS: tuple[tuple[str, str, Callable[[Any], Any]], ...] = (
+    ("workers", "orchestrator.workers", int),
+    ("tdx_daily_workers", "orchestrator.tdx_daily_workers", int),
+    ("batch_size", "orchestrator.batch_size", int),
+    ("max_retries", "orchestrator.max_retries", int),
+    ("retry_backoff_seconds", "orchestrator.retry_backoff_seconds", int),
+    ("batch_stale_seconds", "orchestrator.batch_stale_seconds", int),
+    ("batch_stall_seconds", "orchestrator.batch_stall_seconds", int),
+    ("raw_archive_enabled", "raw_archive.enabled", bool),
+    ("raw_archive_datasets", "raw_archive.datasets", _texts),
+    ("raw_archive_compression", "raw_archive.compression", str),
+    ("tdx_enabled", "tdx_protocol.enabled", bool),
+    ("tdx_min_interval_ms", "tdx_protocol.min_interval_ms", int),
+    ("tdx_lock_timeout_sec", "tdx_protocol.lock_timeout_sec", float),
+    ("tdx_servers", "tdx_protocol.servers", str),
+    ("tdx_connect_timeout_sec", "tdx_protocol.connect_timeout_sec", int),
+    ("tdx_host_pool", "tdx_protocol.hosts", _parse_tdx_host_pool),
+    ("tdx_allow_mock", "tdx_protocol.allow_mock", bool),
+    ("eastmoney_proxy", "sources.eastmoney.proxy", _text_or_none),
+    ("eastmoney_proxy_hosts", "sources.eastmoney.proxy_hosts", _parse_proxy_hosts),
+    ("eastmoney_datacenter_breaker", "sources.eastmoney.datacenter_breaker", bool),
+    ("eastmoney_datacenter_breaker_strikes", "sources.eastmoney.datacenter_breaker_strikes", int),
+    ("eastmoney_datacenter_daily_budget", "sources.eastmoney.datacenter_daily_budget", int),
+    ("eastmoney_daily_budget", "sources.eastmoney.daily_budget", int),
+    ("eastmoney_timeout_sec", "sources.eastmoney.timeout_sec", float),
+    ("ths_js_runtime", "sources.ths.js_runtime", _text_or_none),
+    ("baostock_batch_size", "sources.baostock.batch_size", int),
+    ("baostock_batch_rest_seconds", "sources.baostock.batch_rest_seconds", float),
+    ("tushare_timeout_sec", "sources.tushare.timeout_sec", float),
+    ("tushare_api_url", "sources.tushare.api_url", _base_url),
+    ("tushare_daily", "sources.tushare.daily", bool),
+    ("ths_official_timeout_sec", "sources.ths_official.timeout_sec", float),
+    ("ths_official_verify_enabled", "sources.ths_official.verify", bool),
+    ("ths_official_backfill_enabled", "sources.ths_official.backfill", bool),
+    ("slo_unreachable_sources", "sources.slo.unreachable", _names),
+    ("bj_history_lookback_days", "sources.sina_bars.reconciliation_lookback_days", int),
+    ("source_vantage", "source_health.vantage", _text_or_none),
+    ("ingest_universe", "universe.ingest", _lowered),
+    ("daily_run_at", "job.daily.run_at", _stripped),
+    ("stale_run_at", "job.stale.run_at", _stripped),
+    ("maintenance_full_audit_weekday", "job.maintenance.full_audit_weekday", int),
+    ("maintenance_backup_retention_days", "job.maintenance.backup_retention_days", int),
+    ("maintenance_backup_retention_count", "job.maintenance.backup_retention_count", int),
+    ("maintenance_soft_fail_max_days", "job.maintenance.soft_fail_max_days", int),
+    ("on_demand_enabled", "on_demand.enabled", bool),
+    ("on_demand_datasets", "on_demand.datasets", list),
+    ("margin_trading_source", "margin_trading.source", str),
+    ("adj_factors_source", "adj_factors.source", str),
+    ("adj_factors_types", "adj_factors.adjust_types", list),
+    ("adj_factors_crosscheck_enabled", "adj_factors.crosscheck_enabled", bool),
+    ("adj_factors_crosscheck_tolerance_bps", "adj_factors.crosscheck_tolerance_bps", float),
+    ("adj_factors_crosscheck_error_bps", "adj_factors.crosscheck_error_bps", float),
+    ("sentiment_use_snownlp", "sentiment.use_snownlp", bool),
+    ("sentiment_news_symbol_limit", "sentiment.news_symbol_limit", int),
+    ("minute_bars_enabled", "minute_bars.enabled", bool),
+    ("minute_bars_scope", "minute_bars.scope", str),
+    ("minute_bars_symbols", "minute_bars.symbols", list),
+    ("minute_bars_frequencies", "minute_bars.frequencies", list),
+    ("minute_bars_fetch_workers", "minute_bars.fetch_workers", _optional_int),
+    ("trade_ticks_enabled", "trade_ticks.enabled", bool),
+    ("trade_ticks_scope", "trade_ticks.scope", str),
+    ("trade_ticks_symbols", "trade_ticks.symbols", list),
+    ("trade_ticks_max_symbols", "trade_ticks.max_symbols", int),
+    ("trade_ticks_fetch_workers", "trade_ticks.fetch_workers", _optional_int),
+    ("quote_snapshots_enabled", "quote_snapshots.enabled", bool),
+    ("quote_snapshots_scope", "quote_snapshots.scope", str),
+    ("quote_snapshots_symbols", "quote_snapshots.symbols", _texts),
+    ("quote_snapshots_interval", "quote_snapshots.interval", float),
+    ("futures_enabled", "futures.enabled", bool),
+    ("futures_exchanges", "futures.exchanges", _exchange_codes),
+    ("futures_options", "futures.options", bool),
+    ("futures_dce_route", "futures.dce_route", _lowered),
+    ("research_holdout_start", "research.holdout_start", _optional_date),
+    ("failover_enabled", "failover.enabled", bool),
+    ("failover_backfill_snapshots", "failover.backfill_snapshots", bool),
+    ("exchange_audit_price_tolerance_bps", "exchange_audit.price_tolerance_bps", float),
+    ("exchange_audit_turnover_tolerance_bps", "exchange_audit.turnover_tolerance_bps", float),
+    ("exchange_audit_turnover_max_fraction", "exchange_audit.turnover_max_fraction", float),
+    ("deep_reconciliation_dow", "incremental.deep_reconciliation_dow", int),
+    ("audit_gate", "quality.audit_gate", _lowered),
+    ("publication_gate", "quality.publication_gate", _lowered),
+)
+
+
+def _options(raw: dict) -> dict[str, Any]:
+    values: dict[str, Any] = {}
+    for field_name, path, read in _OPTIONS:
+        *tables, key = path.split(".")
+        table: Any = raw
+        for name in tables:
+            table = table.get(name) or {}
+            if not isinstance(table, dict):
+                # ``[sources] name = true`` has no options, and these two
+                # sections never stopped a load by being malformed.
+                if tables[0] in ("sources", "quality", "raw_archive"):
+                    table = {}
+                    break
+                raise ConfigError(f"[{'.'.join(tables)}] must be a table")
+        if table.get(key) is not None:
+            values[field_name] = read(table[key])
+    return values
+
+
 def load_config(path: str | Path) -> Config:
     from cnequity.config.layers import BEST_EFFORT_KEY, OPTED_OUT_KEY, effective_raw
 
@@ -912,13 +1198,18 @@ def load_config(path: str | Path) -> Config:
         raw = effective_raw(tomllib.load(f))
     opted_out_steps = frozenset(raw.pop(OPTED_OUT_KEY, ()))
     best_effort_enabled = frozenset(raw.pop(BEST_EFFORT_KEY, ()))
-    raw.pop("datasets", None)
+    datasets_raw = raw.pop("datasets", None) or {}
+    history_from = _dataset_dates(datasets_raw.get("history_from", {}), "history_from")
+    history_until = _dataset_dates(datasets_raw.get("history_until", {}), "history_until")
+    for name in history_from.keys() & history_until.keys():
+        if history_until[name] < history_from[name]:
+            raise ConfigError(f"datasets.history_until.{name} is before its history_from")
+    _warn_retired_dataset_keys(datasets_raw)
     _warn_renamed_keys(raw)
 
     data_root = _data_root(raw, config_path.parent)
     lake_profile = raw.get("data", {}).get("profile") or None
     orch = raw.get("orchestrator", {})
-    tdx = raw.get("tdx_protocol", {})
     sources_raw = raw.get("sources", {})
     derive_raw = raw.get("derive", {})
 
@@ -959,50 +1250,28 @@ def load_config(path: str | Path) -> Config:
 
     sources: dict[str, bool] = {}
     source_intervals: dict[str, float] = {}
-    eastmoney_proxy: str | None = None
-    eastmoney_direct_fallback = False
-    eastmoney_proxy_hosts: tuple[str, ...] = ()
-    eastmoney_push2_paused = False
-    eastmoney_push2_breaker = True
-    eastmoney_push2_daily_budget = 150
-    eastmoney_push2_shared_snapshot = True
-    eastmoney_datacenter_breaker = True
-    eastmoney_datacenter_breaker_strikes = 3
-    eastmoney_news_breaker = True
-    eastmoney_news_breaker_strikes = 3
-    eastmoney_datacenter_daily_budget = 0
-    eastmoney_daily_budget = 0
     # datacenter's own lane (source "eastmoney_dc"). It ran at 0.5 s / 4 in
     # flight for months without a busy reply; this halves the peak rate.
     datacenter_interval = 1.0
     datacenter_concurrency: object = 2
-    ths_js_runtime: str | None = None
-    # push2's own pacing lane (source "eastmoney_push2"): one request in flight,
-    # one every few seconds. A ~60-page sweep takes ~4 minutes this way.
-    push2_interval = 4.0
-    push2_concurrency: object = 1
-    eastmoney_timeout_sec = 15.0
-    baostock_batch_size = 20
-    baostock_batch_rest_seconds = 120.0
-    tushare_token, tushare_inline = _credential(
-        sources_raw, "tushare", "token", "TUSHARE_TOKEN", config_path.parent
+    from cnequity.config.keyed_sources import (
+        KEYED_SOURCES,
+        TUSHARE_DAILY_GROUP,
+        tushare_daily_steps,
     )
-    tushare_timeout_sec = 30.0
-    tushare_api_url: str | None = None
-    ths_official_api_key, ths_official_inline = _credential(
-        sources_raw, "ths_official", "api_key", "HITHINK_FINANCE_API_KEY", config_path.parent
-    )
-    inline_credentials = tuple(
-        name
-        for name, inline in (
-            ("sources.tushare.token", tushare_inline),
-            ("sources.ths_official.api_key", ths_official_inline),
-        )
-        if inline
-    )
-    ths_official_timeout_sec = 30.0
-    ths_official_verify_enabled = True
-    ths_official_backfill_enabled = False
+
+    credentials: dict[str, str | None] = {}
+    credential_origins: dict[str, str] = {}
+    inline_names: list[str] = []
+    for keyed in KEYED_SOURCES.values():
+        value, inline = _credential(sources_raw, keyed.id, keyed.key, keyed.env, config_path.parent)
+        credentials[keyed.attr] = value
+        if inline:
+            inline_names.append(f"sources.{keyed.id}.{keyed.key}")
+        credential_origins[keyed.id] = _credential_origin(sources_raw, keyed, value)
+    inline_credentials = tuple(inline_names)
+    tushare_token = credentials["tushare_token"]
+    ths_official_api_key = credentials["ths_official_api_key"]
     for name, val in sources_raw.items():
         if isinstance(val, dict):
             sources[name] = bool(val.get("enabled", True))
@@ -1019,70 +1288,17 @@ def load_config(path: str | Path) -> Config:
                     # silently inherit the global worker budget.
                     source_concurrency[name] = val[key]  # type: ignore[assignment]
                     break
-            if name == "eastmoney" and val.get("proxy"):
-                eastmoney_proxy = str(val["proxy"]).strip() or None
-            if name == "eastmoney" and val.get("proxy_hosts") is not None:
-                eastmoney_proxy_hosts = _parse_proxy_hosts(val["proxy_hosts"])
-            if name == "eastmoney" and val.get("direct_fallback") is not None:
-                eastmoney_direct_fallback = bool(val["direct_fallback"])
-            if name == "eastmoney" and val.get("push2_paused") is not None:
-                eastmoney_push2_paused = bool(val["push2_paused"])
-            if name == "eastmoney" and val.get("push2_breaker") is not None:
-                eastmoney_push2_breaker = bool(val["push2_breaker"])
-            if name == "eastmoney" and val.get("push2_daily_budget") is not None:
-                eastmoney_push2_daily_budget = int(val["push2_daily_budget"])
-            if name == "eastmoney" and val.get("push2_shared_snapshot") is not None:
-                eastmoney_push2_shared_snapshot = bool(val["push2_shared_snapshot"])
-            if name == "eastmoney" and val.get("push2_min_interval_seconds") is not None:
-                push2_interval = val["push2_min_interval_seconds"]
-            if name == "eastmoney" and val.get("push2_max_concurrency") is not None:
-                push2_concurrency = val["push2_max_concurrency"]
-            if name == "eastmoney" and val.get("datacenter_breaker") is not None:
-                eastmoney_datacenter_breaker = bool(val["datacenter_breaker"])
-            if name == "eastmoney" and val.get("datacenter_breaker_strikes") is not None:
-                eastmoney_datacenter_breaker_strikes = int(val["datacenter_breaker_strikes"])
-            if name == "eastmoney" and val.get("news_breaker") is not None:
-                eastmoney_news_breaker = bool(val["news_breaker"])
-            if name == "eastmoney" and val.get("news_breaker_strikes") is not None:
-                eastmoney_news_breaker_strikes = int(val["news_breaker_strikes"])
-            if name == "eastmoney" and val.get("datacenter_daily_budget") is not None:
-                eastmoney_datacenter_daily_budget = int(val["datacenter_daily_budget"])
-            if name == "eastmoney" and val.get("daily_budget") is not None:
-                eastmoney_daily_budget = int(val["daily_budget"])
             if name == "eastmoney" and val.get("datacenter_min_interval_seconds") is not None:
                 datacenter_interval = val["datacenter_min_interval_seconds"]
             if name == "eastmoney" and val.get("datacenter_max_concurrency") is not None:
                 datacenter_concurrency = val["datacenter_max_concurrency"]
-            if name == "ths" and val.get("js_runtime"):
-                ths_js_runtime = str(val["js_runtime"]).strip() or None
-            if name == "eastmoney" and val.get("timeout_sec") is not None:
-                eastmoney_timeout_sec = float(val["timeout_sec"])
             # No eastmoney batch_size / batch_rest_seconds: the batch cool-down
             # is a baostock mechanism. Parsing them here made them look wired up
             # while every EastMoney sweep ran on min_interval_seconds alone.
             # Unknown keys are ignored, so configs still carrying them load fine.
-            if name == "baostock":
-                if val.get("batch_size") is not None:
-                    baostock_batch_size = int(val["batch_size"])
-                if val.get("batch_rest_seconds") is not None:
-                    baostock_batch_rest_seconds = float(val["batch_rest_seconds"])
-            if name == "tushare":
-                if val.get("timeout_sec") is not None:
-                    tushare_timeout_sec = float(val["timeout_sec"])
-                if val.get("api_url"):
-                    tushare_api_url = str(val["api_url"]).strip().rstrip("/") or None
-            if name == "ths_official":
-                if val.get("timeout_sec") is not None:
-                    ths_official_timeout_sec = float(val["timeout_sec"])
-                if val.get("verify") is not None:
-                    ths_official_verify_enabled = bool(val["verify"])
-                if val.get("backfill") is not None:
-                    ths_official_backfill_enabled = bool(val["backfill"])
         else:
             sources[name] = bool(val)
-    # An explicit [sources.eastmoney_push2] or source_concurrency entry wins.
-    source_intervals.setdefault("eastmoney_push2", push2_interval)
-    source_concurrency.setdefault("eastmoney_push2", push2_concurrency)  # type: ignore[arg-type]
+    # An explicit [sources.eastmoney_dc] or source_concurrency entry wins.
     source_intervals.setdefault("eastmoney_dc", datacenter_interval)
     source_concurrency.setdefault("eastmoney_dc", datacenter_concurrency)  # type: ignore[arg-type]
     # 同花顺 data pages (money-flow fallback): one page every 3 s. Its list pages
@@ -1095,23 +1311,17 @@ def load_config(path: str | Path) -> Config:
     source_intervals.setdefault("cni", 1.0)
     source_concurrency.setdefault("sw", 1)
     source_concurrency.setdefault("cni", 1)
-    # The scheduler's late stale-only pass sets this so it never touches push2.
-    if push2_paused_by_env():
-        eastmoney_push2_paused = True
-
     daily_waves: list[WaveConfig] = []
     for wave in raw.get("job", {}).get("daily", {}).get("waves", []):
         daily_waves.append(
             WaveConfig(
                 name=wave["name"],
                 parallel=bool(wave.get("parallel", True)),
-                steps=list(wave.get("steps", [])),
+                steps=_without_retired_steps(list(wave.get("steps", [])), f"wave {wave['name']}"),
             )
         )
 
     schedule_groups: dict[str, ScheduleGroup] = {}
-    daily_run_at = str(raw.get("job", {}).get("daily", {}).get("run_at", "17:30")).strip()
-    stale_run_at = str(raw.get("job", {}).get("stale", {}).get("run_at", "21:00")).strip()
     maintenance_raw = raw.get("job", {}).get("maintenance", {}) or {}
     backup_dir_raw = str(maintenance_raw.get("backup_dir") or "").strip()
     maintenance_backup_dir = (
@@ -1119,19 +1329,27 @@ def load_config(path: str | Path) -> Config:
     )
     groups_raw = raw.get("job", {}).get("daily", {}).get("groups", {})
     for name, group in groups_raw.items():
+        _warn_group_at(group, f"job.daily.groups.{name}")
         schedule_groups[name] = ScheduleGroup(
-            at=group.get("at", "16:00"),
-            steps=list(group.get("steps", [])),
+            steps=_without_retired_steps(list(group.get("steps", [])), f"group {name}"),
             parallel=bool(group.get("parallel", True)),
             cadence=str(group.get("cadence", "daily")).strip().lower(),
             weekday=int(group.get("weekday", 5)),
         )
 
+    options = _options(raw)
+    if options.get("tushare_daily") and TUSHARE_DAILY_GROUP not in schedule_groups:
+        # The user's switch, not a default: the group runs only while the
+        # Tushare key passes its check (see `cadence.group_is_runnable`).
+        schedule_groups[TUSHARE_DAILY_GROUP] = ScheduleGroup(
+            steps=tushare_daily_steps(), parallel=True
+        )
+
     events_groups: dict[str, ScheduleGroup] = {}
     events_raw = raw.get("job", {}).get("events", {}).get("groups", {})
     for name, group in events_raw.items():
+        _warn_group_at(group, f"job.events.groups.{name}")
         events_groups[name] = ScheduleGroup(
-            at=group.get("at", "08:00"),
             steps=list(group.get("steps", [])),
             parallel=bool(group.get("parallel", True)),
         )
@@ -1151,7 +1369,16 @@ def load_config(path: str | Path) -> Config:
             )
         )
 
+    query_raw = raw.get("query", {})
+    if not isinstance(query_raw, dict):
+        raise ConfigError("[query] must be a table")
+    scan_budget = _minimum_int(query_raw, "scan_budget_rows", DEFAULT_SCAN_BUDGET_ROWS, 1)
     duckdb_raw = raw.get("duckdb", {})
+    if not isinstance(duckdb_raw, dict):
+        raise ConfigError("[duckdb] must be a table")
+    duckdb_resources = parse_resources(
+        duckdb_raw, lambda value: _expand(value, data_root, config_path.parent)
+    )
     duckdb_path_str = duckdb_raw.get("path")
     duckdb_path = (
         _expand(duckdb_path_str, data_root, config_path.parent)
@@ -1159,19 +1386,28 @@ def load_config(path: str | Path) -> Config:
         else data_root / "duckdb" / "cnequity.duckdb"
     )
 
-    on_demand = raw.get("on_demand", {})
     adj_raw = raw.get("adj_factors", {})
-    margin_raw = raw.get("margin_trading", {})
-    sentiment_raw = raw.get("sentiment", {})
+    fsi_raw = raw.get("financial_statement_items", {})
+    statements_source = str(fsi_raw.get("statements", "dmsk"))
+    if statements_source not in FINANCIAL_STATEMENT_SOURCES:
+        raise ConfigError(
+            "[financial_statement_items].statements must be one of "
+            f"{sorted(FINANCIAL_STATEMENT_SOURCES)}, got {statements_source!r}"
+        )
     failover_raw = raw.get("failover", {})
-    exchange_audit_raw = raw.get("exchange_audit", {})
-    incremental_raw = raw.get("incremental", {})
     quality_raw = raw.get("quality", {})
     if not isinstance(quality_raw, dict):
         quality_raw = {}
     raw_archive_raw = raw.get("raw_archive", {})
     if not isinstance(raw_archive_raw, dict):
         raw_archive_raw = {}
+    pack_after_days = raw_archive_raw.get("pack_after_days", 7)
+    if (
+        isinstance(pack_after_days, bool)
+        or not isinstance(pack_after_days, int)
+        or pack_after_days < 0
+    ):
+        raise ValueError("[raw_archive].pack_after_days must be an integer >= 0")
     failover_datasets: list[FailoverDatasetSpec] = []
     for item in failover_raw.get("datasets", []):
         failover_datasets.append(
@@ -1188,9 +1424,6 @@ def load_config(path: str | Path) -> Config:
             )
         )
 
-    minute_raw = raw.get("minute_bars", {})
-    ticks_raw = raw.get("trade_ticks", {})
-    futures_raw = raw.get("futures", {})
     init_raw = raw.get("job", {}).get("init", {})
     phases_block = init_raw.get("phases", init_raw)
     init_phases = list(phases_block.get("names", init_raw.get("names", [])))
@@ -1206,13 +1439,27 @@ def load_config(path: str | Path) -> Config:
     retention_raw = storage_raw.get("retention") or {}
     if not isinstance(retention_raw, dict):
         raise ValueError("[storage.retention] must be a table")
-    revision_keep_generations = retention_raw.get("keep_generations", 5)
-    if (
-        isinstance(revision_keep_generations, bool)
-        or not isinstance(revision_keep_generations, int)
-        or revision_keep_generations < 0
-    ):
-        raise ValueError("[storage.retention].keep_generations must be an integer >= 0")
+    revision_keep_generations = revision_keep(
+        None, retention_raw.get("keep_generations", DEFAULT_KEEP_GENERATIONS)
+    )
+    revision_keep_days_value = revision_keep_days(
+        None, retention_raw.get("keep_days", DEFAULT_KEEP_DAYS)
+    )
+    free_space_raw = storage_raw.get("free_space") or {}
+    if not isinstance(free_space_raw, dict):
+        raise ValueError("[storage.free_space] must be a table")
+    free_space_gb = {}
+    for key in ("warn_gb", "stop_gb"):
+        value = free_space_raw.get(key, "auto")
+        if value == "auto":
+            free_space_gb[key] = None
+            continue
+        if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
+            raise ValueError(f'[storage.free_space].{key} must be "auto" or a number >= 0')
+        free_space_gb[key] = float(value)
+    warn_gb, stop_gb = free_space_gb["warn_gb"], free_space_gb["stop_gb"]
+    if warn_gb and stop_gb is not None and stop_gb > warn_gb:
+        raise ValueError("[storage.free_space].stop_gb must not be above warn_gb")
     storage_publish = storage_raw.get("publish", "generation")
     if storage_publish not in ("generation", "catalog"):
         raise ValueError('[storage].publish must be "generation" or "catalog"')
@@ -1237,10 +1484,6 @@ def load_config(path: str | Path) -> Config:
     cfg = Config(
         data_root=data_root,
         lake_profile=str(lake_profile) if lake_profile else None,
-        workers=int(orch.get("workers", 8)),
-        tdx_daily_workers=(
-            int(orch["tdx_daily_workers"]) if orch.get("tdx_daily_workers") is not None else None
-        ),
         tdx_daily_backend=str(
             orch.get("tdx_daily_backend", orch.get("tdx_daily_executor", "auto"))
         ),
@@ -1251,137 +1494,54 @@ def load_config(path: str | Path) -> Config:
         source_concurrency=source_concurrency,
         http_workers=http_workers,
         source_workers=source_workers,
-        raw_archive_enabled=bool(raw_archive_raw.get("enabled", True)),
-        raw_archive_datasets=[str(item) for item in raw_archive_raw.get("datasets", [])],
-        raw_archive_compression=str(raw_archive_raw.get("compression", "gzip")),
+        raw_archive_pack_after_days=pack_after_days,
         raw_archive_max_payload_bytes=(
             int(raw_archive_raw["max_payload_bytes"])
             if raw_archive_raw.get("max_payload_bytes") is not None
             else None
         ),
-        batch_size=int(orch.get("batch_size", 100)),
-        max_retries=int(orch.get("max_retries", 3)),
-        retry_backoff_seconds=int(orch.get("retry_backoff_seconds", 5)),
-        batch_stale_seconds=int(orch.get("batch_stale_seconds", 3600)),
-        batch_stall_seconds=int(orch.get("batch_stall_seconds", 600)),
-        tdx_enabled=bool(tdx.get("enabled", True)),
-        tdx_min_interval_ms=int(tdx.get("min_interval_ms", 100)),
-        tdx_lock_timeout_sec=float(tdx.get("lock_timeout_sec", 15.0)),
-        tdx_servers=str(tdx.get("servers", "auto")),
-        tdx_connect_timeout_sec=int(tdx.get("connect_timeout_sec", 10)),
-        tdx_host_pool=_parse_tdx_host_pool(tdx.get("hosts", {})),
-        tdx_allow_mock=bool(tdx.get("allow_mock", False)),
         sources=sources,
         source_intervals=source_intervals,
-        eastmoney_proxy=eastmoney_proxy,
-        eastmoney_direct_fallback=eastmoney_direct_fallback,
-        eastmoney_proxy_hosts=eastmoney_proxy_hosts,
-        eastmoney_push2_paused=eastmoney_push2_paused,
-        eastmoney_push2_breaker=eastmoney_push2_breaker,
-        eastmoney_push2_daily_budget=eastmoney_push2_daily_budget,
-        eastmoney_push2_shared_snapshot=eastmoney_push2_shared_snapshot,
-        eastmoney_datacenter_breaker=eastmoney_datacenter_breaker,
-        eastmoney_datacenter_breaker_strikes=eastmoney_datacenter_breaker_strikes,
-        eastmoney_news_breaker=eastmoney_news_breaker,
-        eastmoney_news_breaker_strikes=eastmoney_news_breaker_strikes,
-        eastmoney_datacenter_daily_budget=eastmoney_datacenter_daily_budget,
-        eastmoney_daily_budget=eastmoney_daily_budget,
-        ths_js_runtime=ths_js_runtime,
         revision_keep_generations=revision_keep_generations,
+        revision_keep_days=revision_keep_days_value,
+        free_space_warn_gb=free_space_gb["warn_gb"],
+        free_space_stop_gb=free_space_gb["stop_gb"],
         storage_publish=storage_publish,
-        eastmoney_timeout_sec=eastmoney_timeout_sec,
-        baostock_batch_size=baostock_batch_size,
-        baostock_batch_rest_seconds=baostock_batch_rest_seconds,
         tushare_token=tushare_token,
-        tushare_timeout_sec=tushare_timeout_sec,
-        tushare_api_url=tushare_api_url,
         ths_official_api_key=ths_official_api_key,
         inline_credentials=inline_credentials,
-        ths_official_timeout_sec=ths_official_timeout_sec,
-        ths_official_verify_enabled=ths_official_verify_enabled,
-        ths_official_backfill_enabled=ths_official_backfill_enabled,
-        ingest_universe=str(raw.get("universe", {}).get("ingest", "all_a")).strip().lower(),
+        credential_origins=credential_origins,
         ingest_eligible_etfs=ingest_eligible_etfs,
         ingest_listed_funds=ingest_listed_funds,
-        bj_history_lookback_days=int(
-            raw.get("sources", {}).get("sina_bars", {}).get("reconciliation_lookback_days", 1)
-        ),
         daily_waves=daily_waves,
         schedule_groups=schedule_groups,
-        daily_run_at=daily_run_at,
-        stale_run_at=stale_run_at,
-        maintenance_full_audit_weekday=int(maintenance_raw.get("full_audit_weekday", 6)),
         maintenance_backup_dir=maintenance_backup_dir,
-        maintenance_backup_retention_days=int(maintenance_raw.get("backup_retention_days", 14)),
-        maintenance_backup_retention_count=int(maintenance_raw.get("backup_retention_count", 30)),
         maintenance_gate_groups=tuple(
             str(g) for g in maintenance_raw.get("gate_groups", ["core"]) or []
         ),
-        maintenance_soft_fail_max_days=int(maintenance_raw.get("soft_fail_max_days", 3)),
-        source_vantage=str((raw.get("source_health") or {}).get("vantage") or "").strip() or None,
         events_groups=events_groups,
         event_schedules=event_schedules,
         opted_out_steps=opted_out_steps,
         best_effort_enabled=best_effort_enabled,
+        history_from=history_from,
+        history_until=history_until,
         init_phases=init_phases,
-        on_demand_enabled=bool(on_demand.get("enabled", True)),
-        on_demand_datasets=list(on_demand.get("datasets", [])),
         duckdb_path=duckdb_path,
-        duckdb_memory_limit=str(duckdb_raw.get("memory_limit", "2GB")),
-        duckdb_threads=int(duckdb_raw.get("threads", 4)),
-        margin_trading_source=str(margin_raw.get("source", "exchange")),
-        adj_factors_source=str(adj_raw.get("source", "sina")),
-        adj_factors_types=list(adj_raw.get("adjust_types", ["hfq"])),
-        adj_factors_crosscheck_enabled=bool(adj_raw.get("crosscheck_enabled", True)),
-        adj_factors_crosscheck_tolerance_bps=float(adj_raw.get("crosscheck_tolerance_bps", 50.0)),
-        adj_factors_crosscheck_error_bps=float(adj_raw.get("crosscheck_error_bps", 200.0)),
-        sentiment_use_snownlp=bool(sentiment_raw.get("use_snownlp", False)),
-        sentiment_news_symbol_limit=int(sentiment_raw.get("news_symbol_limit", 50)),
-        minute_bars_enabled=bool(minute_raw.get("enabled", False)),
-        minute_bars_scope=str(minute_raw.get("scope", "index:000300.SH")),
-        minute_bars_symbols=list(minute_raw.get("symbols", [])),
-        minute_bars_frequencies=list(minute_raw.get("frequencies", ["1m"])),
-        minute_bars_fetch_workers=int(minute_raw.get("fetch_workers", 4)),
-        trade_ticks_enabled=bool(ticks_raw.get("enabled", False)),
-        trade_ticks_scope=str(ticks_raw.get("scope", "watchlist")),
-        trade_ticks_symbols=list(ticks_raw.get("symbols", [])),
-        trade_ticks_max_symbols=int(ticks_raw.get("max_symbols", 200)),
-        trade_ticks_fetch_workers=int(ticks_raw.get("fetch_workers", 4)),
-        futures_enabled=bool(futures_raw.get("enabled", False)),
-        futures_exchanges=[str(x).strip().upper() for x in futures_raw.get("exchanges", [])],
-        futures_options=bool(futures_raw.get("options", True)),
-        futures_dce_route=str(futures_raw.get("dce_route", "sina")).strip().lower(),
-        futures_minute_enabled=bool(futures_raw.get("minute_enabled", False)),
-        futures_minute_products=[
-            str(x).strip().upper() for x in futures_raw.get("minute_products", [])
-        ],
-        futures_minute_contracts=[
-            str(x).strip().upper() for x in futures_raw.get("minute_contracts", [])
-        ],
-        futures_minute_max_contracts=int(futures_raw.get("minute_max_contracts", 100)),
-        research_holdout_start=_optional_date(raw.get("research", {}).get("holdout_start")),
-        failover_enabled=bool(failover_raw.get("enabled", True)),
-        failover_backfill_snapshots=bool(failover_raw.get("backfill_snapshots", False)),
+        duckdb_memory_limit=duckdb_resources["read"].memory_limit,
+        duckdb_threads=duckdb_resources["read"].threads,
+        duckdb_resources=duckdb_resources,
+        query_scan_budget_rows=scan_budget,
+        logging=parse_logging(raw.get("logging", {})),
+        financial_statements_source=statements_source,
         failover_datasets=failover_datasets,
-        exchange_audit_price_tolerance_bps=float(
-            exchange_audit_raw.get("price_tolerance_bps", 10.0)
+        run_failure_window_hours=_minimum_int(
+            quality_raw, "run_failure_window_hours", DEFAULT_RUN_FAILURE_WINDOW_HOURS, 1
         ),
-        exchange_audit_turnover_tolerance_bps=float(
-            exchange_audit_raw.get("turnover_tolerance_bps", 100.0)
+        run_failure_streak=_minimum_int(
+            quality_raw, "run_failure_streak", DEFAULT_RUN_FAILURE_STREAK, 0
         ),
-        exchange_audit_turnover_max_fraction=float(
-            exchange_audit_raw.get("turnover_max_fraction", 0.15)
-        ),
-        negative_evidence_ttl_days=int(incremental_raw.get("negative_evidence_ttl_days", 7)),
-        deep_reconciliation_dow=int(incremental_raw.get("deep_reconciliation_dow", 6)),
-        slo_unreachable_sources=tuple(
-            str(value).strip()
-            for value in (raw.get("sources", {}).get("slo", {}).get("unreachable", []) or [])
-            if str(value).strip()
-        ),
-        audit_gate=str(quality_raw.get("audit_gate", "shadow")).strip().lower(),
-        publication_gate=str(quality_raw.get("publication_gate", "off")).strip().lower(),
         config_path=config_path,
+        **options,
     )
     return cfg
 
@@ -1529,8 +1689,6 @@ def validate_config(cfg: Config) -> list[str]:
         errors.append("orchestrator.batch_stall_seconds must be >= 0")
     if not 0 <= cfg.deep_reconciliation_dow <= 7:
         errors.append("[incremental].deep_reconciliation_dow must be 0-7 (0 disables tiering)")
-    if cfg.negative_evidence_ttl_days < 0:
-        errors.append("[incremental].negative_evidence_ttl_days must be >= 0")
     if cfg.bj_history_lookback_days < 1:
         errors.append("[sources.sina_bars].reconciliation_lookback_days must be >= 1")
     if cfg.ingest_universe not in INGEST_UNIVERSES:
@@ -1540,15 +1698,6 @@ def validate_config(cfg: Config) -> list[str]:
         errors.append("[quality].audit_gate must be one of: off, shadow, block")
     if cfg.publication_gate not in {"off", "shadow", "block"}:
         errors.append("[quality].publication_gate must be one of: off, shadow, block")
-    if cfg.storage_publish == "catalog":
-        # Both gates audit a full copy of the lake built from generations; a
-        # catalog write is gated inside its transaction instead (not yet built).
-        if cfg.publication_gate != "off":
-            errors.append(
-                '[storage].publish = "catalog" needs [quality].publication_gate = "off" for now'
-            )
-        if any(spec.revision_gate for spec in cfg.failover_datasets):
-            errors.append('[storage].publish = "catalog" does not support revision_gate yet')
     if cfg.raw_archive_compression not in {"gzip", "none"}:
         errors.append("[raw_archive].compression must be 'gzip' or 'none'")
     if cfg.raw_archive_max_payload_bytes is not None and cfg.raw_archive_max_payload_bytes < 1:
@@ -1579,11 +1728,11 @@ def validate_config(cfg: Config) -> list[str]:
 
     known_sources: set[str] = set()
     for ds_spec in DATASETS.values():
-        known_sources.add(ds_spec.primary_source)
-        if ds_spec.backup_source:
-            known_sources.add(ds_spec.backup_source)
-        if ds_spec.backfill_source:
-            known_sources.add(ds_spec.backfill_source)
+        known_sources.add(ds_spec.sources.primary_source)
+        if ds_spec.sources.backup_source:
+            known_sources.add(ds_spec.sources.backup_source)
+        if ds_spec.sources.backfill_source:
+            known_sources.add(ds_spec.sources.backfill_source)
 
     seen_failover_names: set[str] = set()
     for spec in cfg.failover_datasets:
@@ -1627,7 +1776,7 @@ def validate_config(cfg: Config) -> list[str]:
             )
     if cfg.minute_bars_enabled and not cfg.minute_bars_frequencies:
         errors.append("[minute_bars].enabled = true but frequencies is empty")
-    if cfg.minute_bars_fetch_workers < 1:
+    if cfg.minute_bars_fetch_workers is not None and cfg.minute_bars_fetch_workers < 1:
         errors.append("[minute_bars].fetch_workers must be >= 1")
 
     scope = (cfg.trade_ticks_scope or "").strip()
@@ -1647,12 +1796,30 @@ def validate_config(cfg: Config) -> list[str]:
         )
     if cfg.trade_ticks_enabled and scope == "watchlist" and not cfg.trade_ticks_symbols:
         errors.append("[trade_ticks].scope = 'watchlist' but symbols is empty")
+    if cfg.quote_snapshots_scope not in ("watchlist", "all"):
+        errors.append(
+            f"[quote_snapshots].scope {cfg.quote_snapshots_scope!r} is not understood "
+            "(expected 'watchlist' or 'all')"
+        )
+    if (
+        cfg.quote_snapshots_enabled
+        and cfg.quote_snapshots_scope == "watchlist"
+        and not cfg.quote_snapshots_symbols
+    ):
+        errors.append("[quote_snapshots].scope = 'watchlist' but symbols is empty")
+    if cfg.quote_snapshots_interval is not None:
+        floor = 30.0 if cfg.quote_snapshots_scope == "all" else 3.0
+        if cfg.quote_snapshots_interval < floor:
+            errors.append(
+                f"[quote_snapshots].interval must be >= {floor:g} seconds for scope "
+                f"{cfg.quote_snapshots_scope!r}"
+            )
     if cfg.trade_ticks_max_symbols < 1:
         errors.append("[trade_ticks].max_symbols must be >= 1")
-    if cfg.trade_ticks_fetch_workers < 1:
+    if cfg.trade_ticks_fetch_workers is not None and cfg.trade_ticks_fetch_workers < 1:
         errors.append("[trade_ticks].fetch_workers must be >= 1")
 
-    from cnequity.adapters.futures_exchange import SUPPORTED_EXCHANGES
+    from cnequity.datasets.derivatives import SUPPORTED_EXCHANGES
 
     for exchange in cfg.futures_exchanges:
         if exchange not in SUPPORTED_EXCHANGES:
@@ -1660,16 +1827,6 @@ def validate_config(cfg: Config) -> list[str]:
                 f"[futures].exchanges: {exchange!r} is not readable by this release "
                 f"(available: {', '.join(SUPPORTED_EXCHANGES)})"
             )
-    if cfg.futures_minute_max_contracts < 1:
-        errors.append("[futures].minute_max_contracts must be >= 1")
-    if (
-        cfg.futures_minute_enabled
-        and not cfg.futures_minute_products
-        and not cfg.futures_minute_contracts
-    ):
-        errors.append(
-            "[futures].minute_enabled = true but minute_products and minute_contracts are empty"
-        )
     if cfg.futures_dce_route not in {"sina", "official", "off"}:
         errors.append(
             f"[futures].dce_route: {cfg.futures_dce_route!r} is not understood "

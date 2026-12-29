@@ -20,6 +20,8 @@ import polars as pl
 
 from cnequity.config import Config
 from cnequity.orchestrator.registry import register_step
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
+from equitylake_core.files import replace_with_retry
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +33,7 @@ _SAMPLE = 20
 
 def _cached_package(config: Config, period: str, index: dict[str, str]) -> bytes | None:
     """The package for *period*, from the cache while its MD5 is unchanged."""
-    from cnequity.adapters.tdx_fin.packages import fetch_package, package_name
+    from cnequity.datasets.financial_statement_items.tdx_fin import fetch_package, package_name
 
     name = package_name(period)
     md5 = index.get(name)
@@ -54,21 +56,20 @@ def _cached_package(config: Config, period: str, index: dict[str, str]) -> bytes
 def _write_atomic(path: Path, content: bytes) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_bytes(content)
-    tmp.replace(path)
+    replace_with_retry(tmp, path)
 
 
 def _lake_rows(config: Config, periods: list[str]) -> pl.DataFrame:
     """The latest stored reading per statement item for *periods*."""
-    from cnequity.domain.canonical import dedupe_lazy_by_primary_key
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
-    root = config.curated_root / "financial_statement_items"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "financial_statement_items"):
         return pl.DataFrame()
     frame = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(root, partition_col="report_period"),
+        scan_dataset(
+            config,
             "financial_statement_items",
+            partition_col="report_period",
+            canonical="financial_statement_items",
         )
         .filter(pl.col("report_period").is_in(periods))
         .select(
@@ -184,7 +185,7 @@ def step_financial_statement_tdx_peer(
     config: Config, trade_date: date, run_id: str, context: dict
 ) -> dict:
     """After compact, so the session's own filings are in the comparison."""
-    from cnequity.adapters.tdx_fin.packages import (
+    from cnequity.datasets.financial_statement_items.tdx_fin import (
         fetch_index,
         latest_periods,
         operating_income,

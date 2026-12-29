@@ -11,7 +11,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import re
 import secrets
 import shutil
 import time
@@ -22,13 +21,12 @@ from pathlib import Path
 from typing import Any
 
 from cnequity.config import load_config
-from cnequity.config.loader import push2_paused_by_env
-from cnequity.config.upgrade import _table_span, tomllib
-from cnequity.file_lock import LockUnavailable, exclusive_lock
+from cnequity.config.upgrade import set_assignment, tomllib
 from cnequity.i18n import N_, _, use_language
 from cnequity.ops.catalog import OpsError, config_file
 from cnequity.ops.scheduler import replace_config, state_dir
 from cnequity.serve.display import en, zh
+from equitylake_core.lock import LockLevel, LockUnavailable, exclusive_lock
 
 HOME_NOTE = N_(
     "These switches affect all future fetching, including scheduled daily updates and closing catch-up. Saving does not start fetching. Instrument lists, frequencies and exchanges stay in the config file."
@@ -40,18 +38,11 @@ NOTE_UNCHANGED = N_("No changes to save.")
 ACKNOWLEDGEMENT = N_(
     "I confirm saving these settings. Scheduled daily updates, closing catch-up and later commands will use the new values."
 )
-PUSH2_ENV_NOTE = N_(
-    "The local environment variable CNE_PUSH2_PAUSED is on, so turning off the pause in config has no effect; push2 still sends no requests."
-)
 STRUCTURE = N_(
     "The config structure does not support changing these switches automatically; use standard TOML tables."
 )
 
 _PREVIEW_TTL = 600
-_VALUE = (
-    r"(?:true|false|\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|"
-    r"[+-]?\d+(?:\.\d+)?|[A-Za-z_][\w-]*)"
-)
 
 
 @dataclass(frozen=True)
@@ -104,15 +95,6 @@ def _futures_scope(config) -> str:
     ).format(exchanges=exchanges, options=options, route=config.futures_dce_route)
 
 
-def _futures_minute_scope(config) -> str:
-    products = _listed(config.futures_minute_products, empty=_("no products listed"))
-    contracts = _listed(config.futures_minute_contracts, empty=_("no contracts listed"))
-    return _(
-        "The scope stays in the config file: products {products}, contracts {contracts}, "
-        "limit {limit}."
-    ).format(products=products, contracts=contracts, limit=config.futures_minute_max_contracts)
-
-
 _INGEST = (
     ("all_a", N_("All A-shares")),
     ("all_a_sh_sz", N_("Excluding BSE")),
@@ -120,18 +102,6 @@ _INGEST = (
 )
 
 SETTINGS: tuple[Setting, ...] = (
-    Setting(
-        "push2_paused",
-        "sources",
-        "sources.eastmoney",
-        "push2_paused",
-        "bool",
-        N_("Pause push2"),
-        N_(
-            "Stops push2, push2his and push2delay; no requests are sent. datacenter and other EastMoney hosts continue. This is separate from the EastMoney master switch below."
-        ),
-        False,
-    ),
     Setting(
         "tdx",
         "sources",
@@ -210,7 +180,19 @@ SETTINGS: tuple[Setting, ...] = (
         "bool",
         N_("Tushare"),
         N_(
-            "Off by default. Needs your own token; the token stays in the config file. When off, no Tushare request is sent, and its datasets are not listed as stale."
+            "Off by default. Needs your own token. A token entered here is kept in its own key file on this machine; the config file names only that file. When off, no Tushare request is sent."
+        ),
+        False,
+    ),
+    Setting(
+        "tushare_daily",
+        "licensed",
+        "sources.tushare",
+        "daily",
+        "bool",
+        N_("Tushare in the daily update"),
+        N_(
+            "Off by default: Tushare only backfills history. When on, the daily update also fetches Tushare datasets, but only while the key passes its check; the daily run checks it again first."
         ),
         False,
     ),
@@ -222,7 +204,7 @@ SETTINGS: tuple[Setting, ...] = (
         "bool",
         N_("THS official API"),
         N_(
-            "Off by default. A licensed API; the key stays in the config file. When off, no request is sent."
+            "Off by default. A licensed API. A key entered here is kept in its own key file on this machine; the config file names only that file. When off, no request is sent."
         ),
         False,
     ),
@@ -258,17 +240,6 @@ SETTINGS: tuple[Setting, ...] = (
         N_("Off by default. When on, the daily update fetches futures and options."),
         False,
         scope=_futures_scope,
-    ),
-    Setting(
-        "futures_minute",
-        "capture",
-        "futures",
-        "minute_enabled",
-        "bool",
-        N_("Futures minute bars"),
-        N_("Off by default. When on, the daily update fetches futures minute bars."),
-        False,
-        scope=_futures_minute_scope,
     ),
     Setting(
         "ingest",
@@ -403,11 +374,6 @@ def _literal(spec: Setting, value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _assignment(key: str) -> re.Pattern[str]:
-    ident = rf'(?:{re.escape(key)}|"{re.escape(key)}"|\'{re.escape(key)}\')'
-    return re.compile(rf"^(\s*{ident}\s*=\s*)({_VALUE})(\s*(?:#.*)?)(\r?\n)?$")
-
-
 def _assign_expected(tree: dict, spec: Setting, value: Any) -> None:
     node = tree
     parts = spec.table.split(".")
@@ -427,30 +393,6 @@ def _assign_expected(tree: dict, spec: Setting, value: Any) -> None:
     if not isinstance(leaf, dict):
         raise OpsError(_(STRUCTURE))
     leaf[spec.key] = value
-
-
-def _set_assignment(text: str, table: str, key: str, literal: str) -> str:
-    lines = text.splitlines(keepends=True)
-    span = _table_span(lines, table)
-    pattern = _assignment(key)
-    if span is None:
-        newline = "\r\n" if "\r\n" in text else "\n"
-        return (
-            text.rstrip("\r\n") + f"{newline}{newline}[{table}]{newline}{key} = {literal}{newline}"
-        )
-    start, end = span
-    for index in range(start + 1, end):
-        match = pattern.match(lines[index])
-        if match is None:
-            continue
-        ending = match.group(4)
-        if ending is None:
-            ending = "" if index == len(lines) - 1 else "\n"
-        lines[index] = f"{match.group(1)}{literal}{match.group(3)}{ending}"
-        return "".join(lines)
-    newline = "\r\n" if lines[start].endswith("\r\n") else "\n"
-    lines.insert(start + 1, f"{key} = {literal}{newline}")
-    return "".join(lines)
 
 
 def revise(text: str, desired: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
@@ -482,7 +424,7 @@ def revise(text: str, desired: dict[str, Any]) -> tuple[str, list[dict[str, Any]
     for spec in SETTINGS:
         if current[spec.id] == desired[spec.id]:
             continue
-        edited = _set_assignment(edited, spec.table, spec.key, _literal(spec, desired[spec.id]))
+        edited = set_assignment(edited, spec.table, spec.key, _literal(spec, desired[spec.id]))
     try:
         parsed = tomllib.loads(edited)
     except ValueError as exc:
@@ -569,13 +511,9 @@ class SettingsService:
             sections.append(
                 {"id": group_id, "title": zh(title), "title_en": en(title), "settings": items}
             )
-        env = push2_paused_by_env()
         return {
             "note": zh(HOME_NOTE),
             "note_en": en(HOME_NOTE),
-            "push2_env_paused": env,
-            "push2_env_note": zh(PUSH2_ENV_NOTE) if env else None,
-            "push2_env_note_en": en(PUSH2_ENV_NOTE) if env else None,
             "sections": sections,
         }
 
@@ -589,7 +527,6 @@ class SettingsService:
                 _("The config file is not UTF-8 and cannot be edited on the page.")
             ) from exc
         edited, changes = revise(text, desired)
-        env = push2_paused_by_env()
         payload = {
             "token": None,
             "changes": _public(changes),
@@ -597,8 +534,6 @@ class SettingsService:
             "note_en": en(NOTE_CHANGED if changes else NOTE_UNCHANGED),
             "acknowledgement": zh(ACKNOWLEDGEMENT) if changes else None,
             "acknowledgement_en": en(ACKNOWLEDGEMENT) if changes else None,
-            "push2_env_note": zh(PUSH2_ENV_NOTE) if env else None,
-            "push2_env_note_en": en(PUSH2_ENV_NOTE) if env else None,
         }
         if not changes:
             return payload
@@ -623,7 +558,9 @@ class SettingsService:
         if not acknowledged:
             raise OpsError(_("First confirm these settings will be used for later fetches."))
         try:
-            with exclusive_lock(state_dir(self.config) / "control.lock", blocking=False):
+            with exclusive_lock(
+                state_dir(self.config) / "control.lock", blocking=False, level=LockLevel.JOB
+            ):
                 plan = self.previews.get(token)
                 if plan is None or plan["expires"] <= time.monotonic():
                     self.previews.pop(token, None)

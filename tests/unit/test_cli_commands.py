@@ -7,6 +7,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import click
 import polars as pl
 import pytest
 from click.testing import CliRunner
@@ -18,11 +19,11 @@ from cnequity.config.bootstrap import path_for_toml
 from cnequity.derive.adj_factors import AdjFactorsResult
 from cnequity.orchestrator.engine import JobEngine
 from cnequity.orchestrator.manifest import Manifest
-from cnequity.orchestrator.run_lock import RunLockError
 from cnequity.run_scope import backfill_of
 from cnequity.storage import StagingWriter
 from cnequity.storage.source_snapshots import SnapshotCleanupResult
 from cnequity.storage.staging_cleanup import StagingCleanupResult
+from equitylake_core.runs import RunLockError
 
 
 def _write_config(tmp_path, *, extra: str = "") -> str:
@@ -116,7 +117,7 @@ def test_backfill_recovers_terminal_staging_before_new_run(tmp_path):
             self.manifest = manifest
             self.calls = []
 
-        def run_step(self, name, trade_date, recovered_run_id):
+        def run_step(self, name, trade_date, recovered_run_id, context=None):
             self.calls.append((name, trade_date, recovered_run_id))
             return {"status": "success"}
 
@@ -216,7 +217,7 @@ def test_backfill_recovers_staging_from_a_degraded_run(tmp_path):
             self.manifest = manifest
             self.calls = []
 
-        def run_step(self, name, trade_date, recovered_run_id):
+        def run_step(self, name, trade_date, recovered_run_id, context=None):
             self.calls.append((name, trade_date, recovered_run_id))
             return {"status": "success"}
 
@@ -255,7 +256,7 @@ def test_backfill_reconciles_orphaned_running_staging_before_recovery(tmp_path):
     # Simulate a process that disappeared before it could finish the run.
     old = "2000-01-01T00:00:00+00:00"
     with manifest._connect() as conn:
-        conn.execute("UPDATE ingestion_runs SET started_at = ? WHERE run_id = ?", (old, run_id))
+        conn.execute("UPDATE runs SET started_at = ? WHERE run_id = ?", (old, run_id))
         conn.execute(
             "UPDATE ingestion_batches SET started_at = ?, heartbeat_at = ? WHERE run_id = ?",
             (old, old, run_id),
@@ -267,7 +268,7 @@ def test_backfill_reconciles_orphaned_running_staging_before_recovery(tmp_path):
             self.manifest = manifest
             self.calls = []
 
-        def run_step(self, name, trade_date, recovered_run_id):
+        def run_step(self, name, trade_date, recovered_run_id, context=None):
             self.calls.append((name, trade_date, recovered_run_id))
             return {"status": "success"}
 
@@ -422,14 +423,16 @@ def test_status_latest_run(cfg_path, monkeypatch):
             return 0
 
     monkeypatch.setattr("cnequity.cli.quality_cmds.Manifest", FakeManifest)
-    result = CliRunner().invoke(cli, ["status", "--config", cfg_path])
+    shown = CliRunner().invoke(cli, ["status", "--config", cfg_path])
+    assert "Run r1 (daily): Succeeded" in shown.output
+    result = CliRunner().invoke(cli, ["status", "--json", "--config", cfg_path])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     assert payload["run_id"] == "r1"
     assert payload["status"] == "success"
 
 
-def test_status_run_degraded_exits_two_and_lists_dataset_stages(tmp_path, cfg_path):
+def test_status_run_that_missed_a_dataset_exits_one_and_lists_dataset_stages(tmp_path, cfg_path):
     cfg = Config(data_root=tmp_path / "data")
     manifest = Manifest(cfg.manifest_path)
     run_id = manifest.start_run("daily")
@@ -446,15 +449,23 @@ def test_status_run_degraded_exits_two_and_lists_dataset_stages(tmp_path, cfg_pa
     )
     manifest.finish_run(run_id, "degraded")
 
-    result = CliRunner().invoke(cli, ["status", "--gate", "--run", "latest", "--config", cfg_path])
+    result = CliRunner().invoke(
+        cli, ["status", "--json", "--gate", "--run", "latest", "--config", cfg_path]
+    )
 
-    assert result.exit_code == 2, result.output
+    assert result.exit_code == 1, result.output
+    shown = CliRunner().invoke(cli, ["status", "--gate", "--config", cfg_path])
+    assert shown.exit_code == 1
+    assert "Error: adj_factors: source_down" in shown.output
+    assert "Next: cne run retry --run-id " in shown.output
+    [line] = [line for line in shown.output.splitlines() if line.startswith("  adj_factors")]
+    assert "Partly delivered" in line and "source_down" in line
     payload = json.loads(result.output)
     assert payload["dataset_status"] == "degraded"
     assert any(
         item["dataset"] == "adj_factors"
         and item["stage"] == "derive"
-        and item["status"] == "warning"
+        and item["status"] == "degraded"
         for item in payload["dataset_results"]
     )
 
@@ -473,7 +484,9 @@ def test_status_run_core_failure_exits_one(tmp_path, cfg_path):
     )
     manifest.finish_run(run_id, "failed")
 
-    result = CliRunner().invoke(cli, ["status", "--gate", "--run", run_id, "--config", cfg_path])
+    result = CliRunner().invoke(
+        cli, ["status", "--json", "--gate", "--run", run_id, "--config", cfg_path]
+    )
 
     assert result.exit_code == 1, result.output
     payload = json.loads(result.output)
@@ -624,7 +637,7 @@ def test_status_datasets_rejects_a_fresh_but_narrow_daily_bar_tip(cfg_path, monk
 def test_a_code_the_probe_found_unlisted_is_not_owed_a_bar(tmp_path):
     """001246.SZ / 301660.SZ / 301716.SZ held codes on 2026-09-24 without a
     listing; the daily_bars probe proved it, and the proof has to agree."""
-    from cnequity.cli.quality_cmds import _tip_scope
+    from cnequity.services.readiness import _tip_scope
     from cnequity.steps.common import record_negative_evidence
 
     cfg = Config(data_root=tmp_path / "data")
@@ -645,9 +658,17 @@ def test_a_code_the_probe_found_unlisted_is_not_owed_a_bar(tmp_path):
         if dataset == "trading_status":
             frame["is_trading"] = [True] * 3
         pl.DataFrame(frame).write_parquet(part / "part-0.parquet")
+    from cnequity.quality.planned_coverage import answered_cells
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core.catalog import Catalog
+
+    with Catalog(lake_root(cfg), create=True):
+        pass
+    # The probe's empty answer is a cell of the coverage ledger.
     record_negative_evidence(
         cfg, "daily_bars", ["001246.SZ"], tip, tip, reason="not_yet_listed", source="probe"
     )
+    assert (tip.isoformat(), "001246.SZ") in answered_cells(cfg, "daily_bars")
 
     for dataset in ("daily_bars", "trading_status"):
         catalog = pl.DataFrame(
@@ -671,7 +692,7 @@ def test_a_code_the_probe_found_unlisted_is_not_owed_a_bar(tmp_path):
 def test_daily_bar_tip_requires_every_symbol_or_explicit_suspension(
     tmp_path, suspended_evidence, expected_state
 ):
-    from cnequity.cli.quality_cmds import _tip_scope
+    from cnequity.services.readiness import _tip_scope
 
     cfg = Config(data_root=tmp_path / "data")
     tip = date(2024, 6, 28)
@@ -728,7 +749,7 @@ def test_daily_bar_tip_requires_every_symbol_or_explicit_suspension(
 
 @pytest.mark.usefixtures("chinese_output")
 def test_daily_bar_tip_cannot_prove_all_a_from_an_instrument_list_without_bj(tmp_path):
-    from cnequity.cli.quality_cmds import _tip_scope
+    from cnequity.services.readiness import _tip_scope
 
     cfg = Config(data_root=tmp_path / "data")
     tip = date(2024, 6, 28)
@@ -769,7 +790,7 @@ def test_daily_bar_tip_cannot_prove_all_a_from_an_instrument_list_without_bj(tmp
 
 @pytest.mark.usefixtures("chinese_output")
 def test_daily_bar_tip_rejects_an_instrument_table_smaller_than_its_success_receipt(tmp_path):
-    from cnequity.cli.quality_cmds import _tip_scope
+    from cnequity.services.readiness import _tip_scope
 
     cfg = Config(data_root=tmp_path / "data")
     tip = date(2024, 6, 28)
@@ -1061,11 +1082,14 @@ def test_retry_requires_exactly_one_scope(cfg_path):
 @pytest.mark.usefixtures("chinese_output")
 def test_derive_adj_factors(cfg_path, monkeypatch):
     monkeypatch.setattr(
-        "cnequity.query.parquet_scan.dataset_has_parquet", lambda _root, **kwargs: True
+        "cnequity.query.parquet_scan.has_dataset",
+        lambda *a, **kwargs: True,  # every input is published
     )
     monkeypatch.setattr(
         "cnequity.cli.maintain_cmds.compute_adj_factors",
-        lambda cfg, full=False: AdjFactorsResult(rows=12, task_count=12, failed=[], findings=[]),
+        lambda cfg, full=False, output=None: AdjFactorsResult(
+            rows=12, task_count=12, failed=[], findings=[]
+        ),
     )
     result = CliRunner().invoke(cli, ["derive", "adj_factors", "--config", cfg_path])
     assert result.exit_code == 0, result.output
@@ -1074,11 +1098,12 @@ def test_derive_adj_factors(cfg_path, monkeypatch):
 
 def test_derive_industry_index(cfg_path, monkeypatch):
     monkeypatch.setattr(
-        "cnequity.query.parquet_scan.dataset_has_parquet", lambda _root, **kwargs: True
+        "cnequity.query.parquet_scan.has_dataset",
+        lambda *a, **kwargs: True,  # every input is published
     )
     monkeypatch.setattr(
         "cnequity.derive.industry_index.derive_industry_index",
-        lambda cfg, full=False, start=None, end=None: {"rows": 3, "note": "ok"},
+        lambda cfg, full=False, start=None, end=None, output=None: {"rows": 3, "note": "ok"},
     )
     result = CliRunner().invoke(cli, ["derive", "industry_index", "--config", cfg_path])
     assert result.exit_code == 0, result.output
@@ -1119,40 +1144,23 @@ def test_clean_dry_run(cfg_path, monkeypatch):
     assert payload["logical_bytes_selected"] == 120
 
 
-def test_clean_with_changed_references_refuses_without_traceback(cfg_path, tmp_path, caplog):
-    from cnequity.config import load_config
-    from cnequity.storage.lifecycle import LifecycleStore, reference_fingerprint
+@pytest.mark.parametrize(("override", "keep"), [(None, 0), (2, 2)])
+def test_clean_previews_the_configured_retention_unless_overridden(
+    tmp_path, monkeypatch, override, keep
+):
+    config = _write_config(tmp_path, extra="[storage.retention]\nkeep_generations = 0")
+    observed = []
 
-    cfg = load_config(cfg_path)
-    evidence = tmp_path / "references"
-    evidence.mkdir()
-    roots = [{"path": str(evidence)}]
-    store = LifecycleStore(cfg.meta_root)
-    store.import_manifest(
-        {
-            "schema_version": 1,
-            "meta_root": str(store.meta),
-            "holds": {},
-            "reference_roots": roots,
-            "reference_fingerprint": reference_fingerprint(roots),
-        }
-    )
-    (evidence / "new.json").write_text("{}")
-    registry_before = store.registry_path.read_bytes()
-    staged = cfg.staging_root / "daily_bars/run_id=kept/input.parquet"
-    staged.parent.mkdir(parents=True)
-    staged.write_bytes(b"must survive the refusal")
+    def preview(cfg, *, apply, keep):
+        observed.append(keep)
+        return None
 
-    result = CliRunner().invoke(cli, ["run", "clean", "--config", cfg_path])
-
-    assert result.exit_code == 1
-    assert "References changed; refresh the lifecycle import before cleanup" in result.output
-    assert "Traceback" not in result.output
-    records = [record for record in caplog.records if record.name == "cnequity.cli"]
-    assert len(records) == 1
-    assert records[0].exc_info is None
-    assert staged.read_bytes() == b"must survive the refusal"
-    assert store.registry_path.read_bytes() == registry_before
+    monkeypatch.setattr("cnequity.cli.maintain_cmds.catalog_retention", preview)
+    options = ["--keep-revision-generations", str(override)] if override is not None else []
+    result = CliRunner().invoke(cli, ["run", "clean", "--dry-run", "--config", config, *options])
+    assert result.exit_code == 0, result.output
+    # Keep 0 turns retention off: nothing is previewed.
+    assert observed == ([keep] if keep else [])
 
 
 def test_stats_show_scans_curated_when_no_stats_exist(tmp_path, cfg_path):
@@ -1275,6 +1283,22 @@ def test_query_sql(cfg_path, monkeypatch):
     result = CliRunner().invoke(cli, ["query", "--config", cfg_path, "--sql", "SELECT 1 AS n"])
     assert result.exit_code == 0, result.output
     assert "1" in result.output
+
+
+def test_query_sql_on_an_empty_lake_names_the_missing_dataset(cfg_path):
+    result = CliRunner().invoke(
+        cli, ["query", "--config", cfg_path, "--sql", "SELECT * FROM daily_bars"]
+    )
+    assert result.exit_code != 0, result.output
+    assert "daily_bars" in result.output
+    assert "no parquet data" in result.output or "没有" in result.output
+
+
+def test_derive_without_a_name_lists_targets_and_writes_nothing():
+    result = CliRunner().invoke(cli, ["derive"])
+    assert result.exit_code == 0, result.output
+    assert "adj_factors" in result.output
+    assert "minute_bars_15m" in result.output
 
 
 def _stub_audit(monkeypatch, *, errors: int = 0, warnings: int = 0, total: int = 2):
@@ -1521,35 +1545,25 @@ def test_audit_full_defaults_to_the_legacy_all_a_profile(cfg_path, monkeypatch):
     assert observed["research_profile"] == "legacy_all_a"
 
 
-def test_audit_research_universe_maps_to_its_legacy_profile(cfg_path, monkeypatch):
-    observed = _capture_lake_health(monkeypatch)
+def test_audit_research_universe_was_removed_for_universe_profile(cfg_path, monkeypatch):
+    _capture_lake_health(monkeypatch)
     result = CliRunner().invoke(
         cli, ["audit", "--full", "--config", cfg_path, "--research-universe", "all_a_sh_sz"]
     )
 
-    assert result.exit_code == 0, result.output
-    assert observed["research_profile"] == "legacy_all_a_sh_sz"
-    assert "--universe-profile legacy_all_a_sh_sz" in result.output
+    assert result.exit_code == 2
+    assert "No such option" in result.output
 
 
-def test_audit_research_universe_conflicting_with_profile_is_refused(cfg_path, monkeypatch):
-    _capture_lake_health(monkeypatch)
+def test_audit_universe_profile_selects_the_legacy_shanghai_shenzhen_profile(cfg_path, monkeypatch):
+    observed = _capture_lake_health(monkeypatch)
     result = CliRunner().invoke(
         cli,
-        [
-            "audit",
-            "--full",
-            "--config",
-            cfg_path,
-            "--research-universe",
-            "all_a",
-            "--universe-profile",
-            "cn_a_sh_sz_research_v1",
-        ],
+        ["audit", "--full", "--config", cfg_path, "--universe-profile", "legacy_all_a_sh_sz"],
     )
 
-    assert result.exit_code != 0
-    assert "conflicts" in result.output
+    assert result.exit_code == 0, result.output
+    assert observed["research_profile"] == "legacy_all_a_sh_sz"
 
 
 def test_derive_trading_status_and_orphans(cfg_path, monkeypatch):
@@ -1560,7 +1574,7 @@ def test_derive_trading_status_and_orphans(cfg_path, monkeypatch):
         return 7
 
     monkeypatch.setattr(
-        "cnequity.query.parquet_scan.dataset_has_parquet", lambda _root, **kwargs: True
+        "cnequity.query.parquet_scan.folder_has_parquet", lambda _root, **kwargs: True
     )
     monkeypatch.setattr(
         "cnequity.derive.trading_status_history.derive_suspension_history", fake_derive
@@ -1601,7 +1615,7 @@ def test_derive_trading_status_failure_is_persisted_and_exits_nonzero(cfg_path, 
         raise RuntimeError("cannot derive suspension history")
 
     monkeypatch.setattr(
-        "cnequity.query.parquet_scan.dataset_has_parquet", lambda _root, **kwargs: True
+        "cnequity.query.parquet_scan.folder_has_parquet", lambda _root, **kwargs: True
     )
     monkeypatch.setattr(
         "cnequity.derive.trading_status_history.derive_suspension_history", fail_derive
@@ -1725,22 +1739,20 @@ def test_shfe_annual_plan_is_offline_and_requires_partial_fields(cfg_path, tmp_p
 
 
 def test_backfill_explains_a_watermark_it_pulled_back(cfg_path, monkeypatch):
-    from cnequity.config import load_config
-    from cnequity.storage.state import StateStore
+    from tests.coverage_fakes import covered
 
-    state = StateStore(load_config(cfg_path).meta_root)
-    state.set_date("margin_trading", date(2024, 3, 29))
+    covered(monkeypatch, "margin_trading", date(2024, 3, 29))
 
     class FakeEngine:
         def __init__(self, cfg):
             self.manifest = SimpleNamespace(finish_run=lambda *a, **k: None)
 
         def run_job(self, *a, **k):
-            # An older window left a hole, so finalize pulled the watermark back.
-            state.set_date("margin_trading", date(2024, 1, 5))
+            # An older window left a hole, so the published rows now cover less.
+            covered(monkeypatch, "margin_trading", date(2024, 1, 5))
             return {"run_id": "bf", "status": "success", "rows_read": 1, "rows_written": 1}
 
-        def run_step(self, name, trade_date, run_id):
+        def run_step(self, name, trade_date, run_id, context=None):
             return {"rows_written": 1}
 
     monkeypatch.setattr("cnequity.cli.backfill_cmds.JobEngine", FakeEngine)
@@ -1786,7 +1798,7 @@ def test_backfill_trading_status_uses_dedicated_history_path(cfg_path, monkeypat
                 "rows_written": 1,
             }
 
-        def run_step(self, name, trade_date, run_id):
+        def run_step(self, name, trade_date, run_id, context=None):
             assert name == "compact"
             return {"rows_written": 1}
 
@@ -1849,7 +1861,7 @@ def test_backfill_success_compacts(cfg_path, monkeypatch):
                 "rows_written": 1,
             }
 
-        def run_step(self, name, trade_date, run_id):
+        def run_step(self, name, trade_date, run_id, context=None):
             assert name == "compact"
             return {"rows_written": 1}
 
@@ -2058,10 +2070,12 @@ def test_a_scoped_gate_still_fails_on_its_own_group(cfg_path, monkeypatch):
 
 
 def test_an_unscoped_gate_still_fails_on_everything(cfg_path, monkeypatch):
-    """The default is unchanged: without --groups, any stale dataset fails."""
+    """With --all-datasets and no --groups, any stale dataset fails."""
     _stale_lake(monkeypatch, ["valuation_metrics"])
 
-    result = CliRunner().invoke(cli, ["status", "--gate", "--datasets", "--config", cfg_path])
+    result = CliRunner().invoke(
+        cli, ["status", "--gate", "--datasets", "--all-datasets", "--config", cfg_path]
+    )
 
     assert result.exit_code == 1, result.output
 
@@ -2102,14 +2116,14 @@ def test_quality_only_cannot_silently_change_a_per_run_audit(cfg_path):
 
 
 def test_group_ownership_includes_derived_outputs(tmp_path):
-    from cnequity.cli.quality_cmds import stale_datasets_by_group
     from cnequity.config import Config, ScheduleGroup
+    from cnequity.services.readiness import stale_datasets_by_group
 
     cfg = Config(
         data_root=tmp_path,
         schedule_groups={
             "core": ScheduleGroup(
-                at="16:00", steps=["daily_bars", "derive_adj_factors", "derive_industry_index"]
+                steps=["daily_bars", "derive_adj_factors", "derive_industry_index"]
             )
         },
     )
@@ -2119,18 +2133,18 @@ def test_group_ownership_includes_derived_outputs(tmp_path):
 
 
 def test_cli_derive_publishes_new_revision_and_preserves_old_reader(cfg_path, monkeypatch):
-    monkeypatch.setattr(
-        "cnequity.query.parquet_scan.dataset_has_parquet", lambda _root, **kwargs: True
-    )
+    from tests.catalog_seed import publish_rows
+
     from cnequity.config import load_config
     from cnequity.domain.schemas import ADJ_FACTORS_SCHEMA
-    from cnequity.query.parquet_scan import scan_parquet_root
+    from cnequity.query import catalog_read, load
     from cnequity.storage.revisions import RevisionStore
 
+    monkeypatch.setattr(
+        "cnequity.query.parquet_scan.folder_has_parquet", lambda _root, **kwargs: True
+    )
+    monkeypatch.setattr("cnequity.steps.finalize._planner_owes", lambda *_args, **_kwargs: False)
     cfg = load_config(cfg_path)
-    root = cfg.derived_root / "adj_factors"
-    path = root / "trade_date=2026-09-15" / "part-0.parquet"
-    path.parent.mkdir(parents=True)
     frame = pl.DataFrame(
         [
             {
@@ -2140,43 +2154,71 @@ def test_cli_derive_publishes_new_revision_and_preserves_old_reader(cfg_path, mo
                 "factor": 1.0,
                 "source": "sina",
                 "data_version": "v1",
-                "fetched_at": None,
+                "fetched_at": datetime(2026, 9, 15, tzinfo=timezone.utc),
             }
         ],
         schema=ADJ_FACTORS_SCHEMA,
     )
-    frame.write_parquet(path)
+    publish_rows(cfg, "daily_bars", _cli_bar(date(2026, 9, 15)))
+    first = publish_rows(cfg, "adj_factors", frame)
     store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root)
-    before = store.ensure_current("adj_factors")
 
-    def compute(config, full=False):
-        frame.with_columns(pl.lit(2.0).alias("factor")).write_parquet(path)
+    def compute(config, full=False, output=None):
+        output.write("trade_date=2026-09", frame.with_columns(pl.lit(2.0).alias("factor")), "x")
         return AdjFactorsResult(1, 1, [], [])
 
     monkeypatch.setattr("cnequity.cli.maintain_cmds.compute_adj_factors", compute)
     result = CliRunner().invoke(cli, ["derive", "adj_factors", "--config", cfg_path])
     assert result.exit_code == 0, result.output
-    assert store.current_root("adj_factors") != before
-    assert scan_parquet_root(root).collect()["factor"].to_list() == [2.0]
-    assert pl.read_parquet(before / "trade_date=2026-09-15" / "part-0.parquet")[
-        "factor"
-    ].to_list() == [1.0]
+    catalog_read.close_all()
+    assert store.current_pointer("adj_factors")["revision_id"] != first.revision_id
+    assert load("adj_factors", config=cfg)["factor"].to_list() == [2.0]
+    # A reader pinned to the old revision still sees it.
+    pinned = load("adj_factors", config=cfg, revision=first.revision_id)
+    assert pinned["factor"].to_list() == [1.0]
+
+
+def _cli_bar(day: date) -> pl.DataFrame:
+    from cnequity.domain.schemas import DAILY_BARS_SCHEMA
+
+    row = {name: None for name in DAILY_BARS_SCHEMA}
+    row.update(
+        symbol="920001.BJ",
+        trade_date=day,
+        open=1.0,
+        high=1.0,
+        low=1.0,
+        close=1.0,
+        volume=1,
+        amount=1.0,
+        source="test",
+        data_version="v1",
+        fetched_at=datetime(2026, 9, 15, tzinfo=timezone.utc),
+    )
+    return pl.DataFrame([row], schema=DAILY_BARS_SCHEMA)
 
 
 def test_cli_derive_source_limit_finishes_with_fallback(cfg_path, monkeypatch):
     monkeypatch.setattr(
-        "cnequity.query.parquet_scan.dataset_has_parquet", lambda _root, **kwargs: True
+        "cnequity.query.parquet_scan.has_dataset",
+        lambda *a, **kwargs: True,  # every input is published
     )
     monkeypatch.setattr(
         "cnequity.cli.maintain_cmds.compute_adj_factors",
-        lambda cfg, full=False: AdjFactorsResult(0, 1, ["920001.BJ:hfq"], []),
+        lambda cfg, full=False, output=None: AdjFactorsResult(0, 1, ["920001.BJ:hfq"], []),
     )
     result = CliRunner().invoke(cli, ["derive", "adj_factors", "--config", cfg_path])
-    assert result.exit_code == 0, result.output
-    payload = json.loads(result.output[result.output.index("{") :])
+    assert result.exit_code != 0, result.output
+    payload = json.loads(result.stdout[result.stdout.index("{") :])
     assert payload["status"] == "degraded"
     assert payload["coverage_status"] == "partial"
+    assert "920001.BJ" in (payload.get("error_message") or result.output)
     assert payload["fallback"][0]["retry_command"].startswith("cne derive adj_factors")
+    from cnequity.config import load_config
+
+    persisted = Manifest(load_config(cfg_path).manifest_path).get_run(payload["run_id"])
+    assert persisted is not None
+    assert "920001.BJ" in (persisted["error_message"] or "")
 
 
 def test_run_daily_all_groups_runs_each_group_and_survives_one_failure(tmp_path, monkeypatch):
@@ -2279,7 +2321,7 @@ def test_all_groups_honors_weekly_history_but_keeps_snapshots(
     else:
         assert "daily:signals" not in seen
         assert seen["daily:capital"] == ["fund_flow", "compact"]
-        assert "skipped_not_scheduled" in result.output
+        assert '"reason_code": "not_scheduled"' in result.output
 
 
 _DAY_GROUPS = (
@@ -2438,7 +2480,7 @@ def test_run_daily_leaves_a_running_event_stream_alone(tmp_path, monkeypatch):
     result = CliRunner().invoke(cli, ["run", "daily", "--config", cfg])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output[result.output.index("{") :])
-    assert payload["events"]["status"] == "skipped_locked"
+    assert (payload["events"]["status"], payload["events"]["reason_code"]) == ("skipped", "locked")
 
 
 def test_run_daily_reports_a_failed_event_stream(tmp_path, monkeypatch):
@@ -2515,15 +2557,14 @@ def _tip_scope_lake(tmp_path, *, missing: int = 1):
     return cfg, tip, symbols, catalog
 
 
-def test_a_key_the_ingest_side_already_tolerated_is_not_a_second_failure(tmp_path):
+def test_a_key_the_ingest_side_already_tolerated_is_not_a_second_failure(tmp_path, monkeypatch):
     """`daily_bars` carries an explicit unresolved-key budget — refusing a
     checkpoint over 14 of 5,500 threw away two hours of `cne init` — and every
-    key it lets through is written to the outstanding ledger and reported
+    key it lets through stays a gap the coverage planner owes, reported
     separately. Failing the status gate for those same keys would be the two
     halves of one system contradicting each other, with the operator between.
     """
-    from cnequity.cli.quality_cmds import _tip_scope
-    from cnequity.storage.state import StateStore
+    from cnequity.services.readiness import _tip_scope
 
     cfg, tip, symbols, catalog = _tip_scope_lake(tmp_path)
     cfg.meta_root.mkdir(parents=True, exist_ok=True)
@@ -2532,11 +2573,10 @@ def test_a_key_the_ingest_side_already_tolerated_is_not_a_second_failure(tmp_pat
     assert before["state"] == "incomplete"
     assert before["missing"] == [symbols[-1]]
 
-    StateStore(cfg.meta_root).record_outstanding_keys(
-        "daily_bars",
-        [(symbols[-1], tip)],
-        run_id="run-1",
-        reason="unresolved_tip",
+    # The fetch left the key unanswered, so the planner owes it.
+    monkeypatch.setattr(
+        "cnequity.quality.planned_coverage.gap_keys",
+        lambda config, dataset, day: [(symbols[-1], tip)] if dataset == "daily_bars" else [],
     )
 
     after = _tip_scope(cfg, catalog)
@@ -2545,17 +2585,14 @@ def test_a_key_the_ingest_side_already_tolerated_is_not_a_second_failure(tmp_pat
     assert after["owed"] == 1
 
 
-def test_an_owed_key_for_a_different_day_does_not_excuse_this_one(tmp_path):
-    from cnequity.cli.quality_cmds import _tip_scope
-    from cnequity.storage.state import StateStore
+def test_an_owed_key_for_a_different_day_does_not_excuse_this_one(tmp_path, monkeypatch):
+    from cnequity.services.readiness import _tip_scope
 
     cfg, tip, symbols, catalog = _tip_scope_lake(tmp_path)
     cfg.meta_root.mkdir(parents=True, exist_ok=True)
-    StateStore(cfg.meta_root).record_outstanding_keys(
-        "daily_bars",
-        [(symbols[-1], date(2024, 6, 27))],
-        run_id="run-1",
-        reason="unresolved_tip",
+    monkeypatch.setattr(
+        "cnequity.quality.planned_coverage.gap_keys",
+        lambda config, dataset, day: [(symbols[-1], date(2024, 6, 27))],
     )
 
     assert _tip_scope(cfg, catalog)["state"] == "incomplete"
@@ -2565,7 +2602,7 @@ def test_scope_gate_respects_the_groups_flag_that_owns_daily_bars(cfg_path, monk
     """`--groups` promises to gate only on what this host is scheduled to
     fetch. A cross-section hole in daily_bars is a claim about whoever owns
     daily_bars, so it answers to the same promise."""
-    from cnequity.cli import quality_cmds as qc
+    from cnequity.services import readiness as qc
 
     monkeypatch.setattr(
         qc,
@@ -2621,7 +2658,7 @@ def test_unprovable_coverage_exits_two_not_one(cfg_path, monkeypatch):
     """ "5,207 securities have no bar" is a repair; "instruments is missing, so
     I cannot check" is a setup problem. A caller that reads both as the same
     red light learns to ignore both."""
-    from cnequity.cli import quality_cmds as qc
+    from cnequity.services import readiness as qc
 
     monkeypatch.setattr(
         qc,
@@ -2660,11 +2697,26 @@ def test_unprovable_coverage_exits_two_not_one(cfg_path, monkeypatch):
     assert "UNVERIFIED" in result.output
     assert "证明不了" in result.output
 
+    # The verdict is kept for the console and MCP, which cannot judge in half a minute.
+    from cnequity.config import load_config
+
+    kept = qc.latest(load_config(cfg_path))
+    assert kept["code"] == 2 and kept["verdict"] == "unproven"
+    assert kept["cross_sections"][0] | {"gates": True} == kept["cross_sections"][0]
+    assert kept["judged_at"]
+
+    as_json = CliRunner().invoke(
+        cli, ["status", "--datasets", "--json", "--config", cfg_path], catch_exceptions=False
+    )
+    gate = json.loads(as_json.stdout)["gate"]
+    assert gate["verdict"] == "unproven"
+    assert gate["cross_sections"][0]["state"] == "unverified"
+
 
 def test_no_scope_skips_the_cross_section_read_entirely(cfg_path, monkeypatch):
     """The check reads the tip partition, instruments and trading_status. That
     is not free, and `cne status` used to be a metadata-only command."""
-    from cnequity.cli import quality_cmds as qc
+    from cnequity.services import readiness as qc
 
     calls: list[int] = []
 
@@ -2713,7 +2765,7 @@ def test_trading_status_is_proved_against_the_same_instrument_list(tmp_path):
     whose expected tip keys are "every instrument active that session" answers
     the same question, and freshness is equally one-dimensional for all of
     them."""
-    from cnequity.cli.quality_cmds import INSTRUMENT_SCOPED_DATASETS, _tip_scope
+    from cnequity.services.readiness import INSTRUMENT_SCOPED_DATASETS, _tip_scope
 
     assert "trading_status" in INSTRUMENT_SCOPED_DATASETS
     # index_bars is keyed by an index universe, not by instruments; holding it
@@ -2765,7 +2817,7 @@ def test_every_scope_report_names_its_dataset(tmp_path):
     """The caller prints and gates per dataset, so a report that cannot say
     which dataset it describes is unusable — and the early `unverified` exits
     are exactly the ones that used to omit it."""
-    from cnequity.cli.quality_cmds import _tip_scope
+    from cnequity.services.readiness import _tip_scope
 
     cfg = Config(data_root=tmp_path / "data")
     bars_root = cfg.curated_root / "daily_bars" / "trade_date=2024-06-28"
@@ -2829,7 +2881,7 @@ def test_comma_option_joins_repeats_and_stays_none_when_absent():
     assert runner.invoke(probe, ["--only", "a", "--only", "b,c"]).output.strip() == "'a,b,c'"
 
 
-@pytest.mark.parametrize("dataset", ["adj_factors", "valuation_metrics"])
+@pytest.mark.parametrize("dataset", ["index_constituents", "valuation_metrics"])
 def test_backfill_symbols_on_an_unscoped_dataset_is_a_clear_error(tmp_path, dataset):
     """`code, _, exchange = ...` shadowed gettext, so this path raised UnboundLocalError."""
     result = CliRunner().invoke(
@@ -2850,53 +2902,12 @@ def test_backfill_symbols_on_an_unscoped_dataset_is_a_clear_error(tmp_path, data
     assert not isinstance(result.exception, UnboundLocalError)
 
 
-def test_backfill_futures_minute_rejects_a_bad_contract_cleanly(tmp_path):
-    result = CliRunner().invoke(
-        cli,
-        [
-            "backfill",
-            "futures_minute_bars",
-            "--symbols",
-            "NOPE.SHF",
-            "--config",
-            _demo_config(tmp_path),
-        ],
-    )
+@pytest.mark.parametrize("dataset", ["futures_minute_bars", "northbound_flows"])
+def test_backfill_of_a_retired_dataset_fails_cleanly(tmp_path, dataset):
+    result = CliRunner().invoke(cli, ["backfill", dataset, "--config", _demo_config(tmp_path)])
 
-    assert result.exit_code == 1
-    assert not isinstance(result.exception, UnboundLocalError)
-
-
-def test_corporate_action_gaps_without_evidence_names_the_command_to_run(tmp_path):
-    from cnequity.config import load_config
-    from cnequity.storage.layout import init_data_layout
-
-    cfg_path = _demo_config(tmp_path)
-    init_data_layout(load_config(cfg_path))
-
-    result = CliRunner().invoke(cli, ["repair", "corporate-action-gaps", "--config", cfg_path])
-
-    assert result.exit_code == 1
-    assert "cne derive adj_factor_source" in result.output
-    assert isinstance(result.exception, SystemExit)
-
-
-@pytest.mark.parametrize(
-    ("target", "needle"),
-    [("sector_code_map", "sector_bars")],
-)
-def test_derive_with_missing_input_data_is_an_error_not_a_traceback(tmp_path, target, needle):
-    from cnequity.config import load_config
-    from cnequity.storage.layout import init_data_layout
-
-    cfg_path = _demo_config(tmp_path)
-    init_data_layout(load_config(cfg_path))
-
-    result = CliRunner().invoke(cli, ["derive", target, "--config", cfg_path])
-
-    assert result.exit_code == 1
-    assert needle in result.output
-    assert isinstance(result.exception, SystemExit)
+    assert result.exit_code != 0
+    assert result.exception is None or isinstance(result.exception, SystemExit)
 
 
 def test_retry_of_a_succeeded_run_says_there_is_nothing_to_retry(cfg_path, monkeypatch):
@@ -2962,3 +2973,77 @@ def test_backfill_does_not_replay_a_run_compacted_with_warnings(tmp_path):
             raise AssertionError("a compacted run must not be compacted again")
 
     assert _recover_compactable_backfill_staging(FakeEngine(), "trading_status") == []
+
+
+def test_mcp_describe_lake_carries_the_kept_gate_verdict(cfg_path):
+    from cnequity.config import load_config
+    from cnequity.mcp_server.tools import describe_lake
+    from cnequity.services.readiness import RECORD
+
+    cfg = load_config(cfg_path)
+    assert describe_lake(cfg)["readiness"] is None
+    path = cfg.meta_root / RECORD
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"code": 1, "verdict": "failing"}), encoding="utf-8")
+    assert describe_lake(cfg)["readiness"] == {"code": 1, "verdict": "failing"}
+
+
+@pytest.mark.parametrize(
+    "sql", ["COPY (SELECT 1) TO '{path}'", "EXPLAIN ANALYZE COPY (SELECT 1) TO '{path}'"]
+)
+def test_query_sql_cannot_write_a_file(cfg_path, tmp_path, sql):
+    target = tmp_path / "victim.csv"
+    target.write_text("keep")
+    result = CliRunner().invoke(
+        cli, ["query", "--config", cfg_path, "--sql", sql.format(path=target.as_posix())]
+    )
+    assert result.exit_code == 1, result.output
+    assert "only SELECT" in result.output
+    assert target.read_text() == "keep"
+
+
+def test_query_out_writes_the_whole_result(cfg_path, tmp_path):
+    sql = "SELECT range AS n FROM range(50)"
+    for name in ("rows.csv", "rows.parquet"):
+        target = tmp_path / name
+        target.write_text("old")
+        result = CliRunner().invoke(
+            cli, ["query", "--config", cfg_path, "--sql", sql, "--out", str(target)]
+        )
+        assert result.exit_code == 0, result.output
+        read = pl.read_csv if name.endswith("csv") else pl.read_parquet
+        assert read(target)["n"].to_list() == list(range(50))
+    assert not list(tmp_path.glob(".rows*"))
+
+
+def test_query_out_refuses_the_lake_and_other_formats(cfg_path, tmp_path):
+    from cnequity.config import load_config
+
+    root = load_config(cfg_path).data_root
+    root.mkdir(parents=True, exist_ok=True)
+    for target in (root / "rows.csv", tmp_path / "rows.xlsx", tmp_path / "missing" / "rows.csv"):
+        result = CliRunner().invoke(
+            cli, ["query", "--config", cfg_path, "--sql", "SELECT 1", "--out", str(target)]
+        )
+        assert result.exit_code == 2, result.output
+        assert not target.exists()
+
+
+def test_a_failed_query_leaves_the_out_file_alone(cfg_path, tmp_path):
+    target = tmp_path / "rows.csv"
+    target.write_text("keep")
+    sql = "SELECT error('boom')"
+    result = CliRunner().invoke(
+        cli, ["query", "--config", cfg_path, "--sql", sql, "--out", str(target)]
+    )
+    assert result.exit_code == 1, result.output
+    assert target.read_text() == "keep"
+    assert not list(tmp_path.glob(".rows*"))
+
+
+def test_symbols_option_reads_bare_codes_and_refuses_names():
+    from cnequity.cli.backfill_cmds import _symbol_tuple
+
+    assert _symbol_tuple("600519,sz000001") == ("600519.SH", "000001.SZ")
+    with pytest.raises(click.BadParameter):
+        _symbol_tuple("贵州茅台")

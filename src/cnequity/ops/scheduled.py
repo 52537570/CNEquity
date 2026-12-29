@@ -3,21 +3,38 @@
 from __future__ import annotations
 
 import argparse
-import os
+import logging
 import secrets
-import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from cnequity.config import load_config
-from cnequity.fd_limit import raise_open_file_limit
-from cnequity.file_lock import LockUnavailable, exclusive_lock
+from cnequity.config.logging import logging_settings
+from cnequity.domain.market_time import shanghai_today
 from cnequity.i18n import _, use_language
+from cnequity.meta_layout import SCHEDULER_EVENTS_LAST
+from cnequity.notify import available as notify_available
 from cnequity.ops.catalog import OpsError
-from cnequity.ops.records import atomic_write, read_record
+from cnequity.ops.records import active_jobs, atomic_write, read_record
 from cnequity.ops.runner import OpsService
 from cnequity.ops.scheduler import settings, state_dir
-from cnequity.orchestrator.run_window import CST, is_done, mark_done, parse_run_at, pending_session
+from cnequity.orchestrator.manifest import code_versions
+from cnequity.orchestrator.run_window import (
+    CST,
+    FULL_AUDIT_JOB,
+    full_audit_retry_due,
+    is_done,
+    job_attempts,
+    mark_done,
+    parse_run_at,
+    pending_full_audit,
+    pending_session,
+    record_attempt,
+    stale_retry_due,
+)
+from cnequity.terminal_log import diagnostic_formatter
+from equitylake_core.files import raise_open_file_limit
+from equitylake_core.lock import LockLevel, LockUnavailable, exclusive_lock
 
 
 def _daily_params(saved: dict, session) -> dict:
@@ -43,6 +60,27 @@ def _stale_params(saved: dict) -> dict | None:
     return params
 
 
+def _catch_up_params(config, saved: dict, session, now, report: dict) -> dict | None:
+    """What the snapshot catch-up asks for on this check; ``None`` when nothing.
+
+    The first start of a session takes the whole plan, missed weekly groups
+    included. Later ones ask only for the snapshots still missing, and the
+    session is marked done once there are none.
+    """
+    params = _stale_params(saved)
+    if params is None or not stale_retry_due(config, session, now):
+        return None
+    if not job_attempts(config.meta_root, "stale", session) or _offline(report):
+        return params
+    from cnequity.services.same_day import missing
+
+    left = missing(config, session, params.get("groups"))
+    if not left:
+        mark_done(config.meta_root, "stale", session)
+        return None
+    return {"snapshots_only": True, "datasets": left}
+
+
 def backup_session(config, saved: dict, now: datetime | None = None):
     local = (now or datetime.now(timezone.utc)).astimezone(CST)
     if local.time().replace(tzinfo=None) < parse_run_at(saved.get("backup_run_at", "23:00")):
@@ -51,7 +89,7 @@ def backup_session(config, saved: dict, now: datetime | None = None):
 
 
 def events_due(config, saved: dict, now: datetime | None = None) -> bool:
-    path = state_dir(config) / "events_last.json"
+    path = config.meta_root / SCHEDULER_EVENTS_LAST
     if not path.exists():
         return True
     last = read_record(path)
@@ -71,19 +109,32 @@ def events_due(config, saved: dict, now: datetime | None = None) -> bool:
     )
 
 
+#: Jobs that start by asking a source. Started offline they would use up the
+#: day's one attempt, or fail an event sweep each time a closed laptop wakes
+#: for a few seconds; left alone, they stay due until the machine is online.
+_NEEDS_NETWORK = frozenset({"daily", "maintain", "stale", "events"})
+
 #: A job switched on by another job's setting: maintenance follows the daily update.
-_SETTING = {"maintain": "daily"}
+_SETTING = {"maintain": "daily", FULL_AUDIT_JOB: "daily"}
 
 
 def claim_session(config, scheduled: dict) -> None:
     """Recheck under both the child's scheduler lock and the control lock."""
     job = scheduled.get("job")
-    if job not in {"daily", "maintain", "stale", "backup", "events"}:
+    if job not in {"daily", "maintain", "stale", "backup", "events", FULL_AUDIT_JOB}:
         raise OpsError(_("Invalid scheduled task type."))
-    with exclusive_lock(state_dir(config) / "control.lock", blocking=False):
+    with exclusive_lock(state_dir(config) / "control.lock", blocking=False, level=LockLevel.JOB):
         saved = settings(config)
         if not saved.get(_SETTING.get(job, job)):
             raise OpsError(_("The scheduled task is paused, so no fetch started."))
+        if job == FULL_AUDIT_JOB:
+            due = pending_full_audit(config)
+            if due is None or due.isoformat() != scheduled.get("session"):
+                raise OpsError(_("This full audit is no longer due."))
+            # The audit records completion after evaluating the lake; the
+            # attempt is recorded now, so a crash is not retried every check.
+            record_attempt(config.meta_root, FULL_AUDIT_JOB, due)
+            return
         if job == "events" and scheduled.get("schedule"):
             from cnequity.ops import event_schedules
 
@@ -108,7 +159,7 @@ def claim_session(config, scheduled: dict) -> None:
                     )
                 )
             atomic_write(
-                state_dir(config) / "events_last.json",
+                config.meta_root / SCHEDULER_EVENTS_LAST,
                 {
                     "at": datetime.now(timezone.utc).isoformat(),
                     "group": saved["events_group"],
@@ -125,20 +176,75 @@ def claim_session(config, scheduled: dict) -> None:
             session = backup_session(config, saved)
         else:
             session = pending_session(config, job)
+            if job == "stale" and session is not None and not stale_retry_due(config, session):
+                session = None
         if session is None or session.isoformat() != scheduled.get("session"):
             raise OpsError(
                 _(
                     "This trading day already ran or is outside the current run window, so nothing was fetched twice."
                 )
             )
+        if job == "stale":
+            # Done only once nothing is missing; see `_catch_up_params`.
+            record_attempt(config.meta_root, job, session)
+            return
         mark_done(config.meta_root, job, session)
 
 
-def _start_event_schedule(config, service, now, report) -> bool:
-    """Start the first due ``[[job.events.schedules]]`` entry; True when one started."""
+def _scheduled_active(config) -> set[tuple[str, str | None]]:
+    """``(job, schedule)`` of every timer job still queued or running."""
+    found = set()
+    for job in active_jobs(config):
+        scheduled = job.get("scheduled") or {}
+        if scheduled.get("job"):
+            found.add((str(scheduled["job"]), scheduled.get("schedule")))
+    return found
+
+
+def _submit(service, operation: str, params: dict, scheduled: dict, report: dict) -> bool:
+    """Queue one timer job; False when its preview is refused (the report says why).
+
+    A job that needs the network is left for a later check while offline.
+    """
+    if scheduled["job"] in _NEEDS_NETWORK and _offline(report):
+        return True
+    preview = service.preview(operation, params)
+    if not preview["launch_token"]:
+        report.update(status="waiting", message=" ".join(preview["blockers"]))
+        return False
+    record = service.start(
+        preview["preview_id"],
+        preview["launch_token"],
+        [item["id"] for item in preview["acknowledgements"]],
+        requested_by="system-scheduler",
+        scheduled=scheduled,
+        wait=0,
+    )
+    report["jobs"].append(
+        {"job": scheduled["job"], "session": scheduled["session"], "job_id": record["job_id"]}
+    )
+    report["status"] = "started"
+    return True
+
+
+def _offline(report: dict) -> bool:
+    """Whether the machine is offline, looked up once per check and only when a job is due."""
+    from cnequity.sources.network import offline
+
+    if "offline" not in report:
+        report["offline"] = offline()
+        if report["offline"] and report["status"] == "idle":
+            report["status"] = "offline"
+    return report["offline"]
+
+
+def _start_event_schedules(config, service, now, report, active) -> bool:
+    """Queue every due ``[[job.events.schedules]]`` entry; False when one was refused."""
     from cnequity.ops import event_schedules
 
     for spec in config.event_schedules:
+        if ("events", spec.id) in active:
+            continue
         if not event_schedules.is_due(spec, state_dir(config), now):
             continue
         params = {"group": spec.group} if spec.group else {}
@@ -147,48 +253,61 @@ def _start_event_schedule(config, service, now, report) -> bool:
             "schedule": spec.id,
             "session": (now or datetime.now(timezone.utc)).isoformat(),
         }
-        preview = service.preview("events.run", params)
-        if not preview["launch_token"]:
-            report.update(status="waiting", message=" ".join(preview["blockers"]))
-            return True
-        record = service.start(
-            preview["preview_id"],
-            preview["launch_token"],
-            [item["id"] for item in preview["acknowledgements"]],
-            requested_by="system-scheduler",
-            scheduled=scheduled,
-        )
-        report["jobs"].append(
-            {"job": "events", "session": scheduled["session"], "job_id": record["job_id"]}
-        )
-        report["status"] = "started"
-        return True
-    return False
+        if not _submit(service, "events.run", params, scheduled, report):
+            return False
+    return True
+
+
+def _start_recorder(config, now, report: dict) -> None:
+    """Start the quote recorder during the session, outside the job queue.
+
+    It runs for hours and must not hold the queue the daily jobs wait in; its
+    own lock keeps it single.
+    """
+    from cnequity.realtime import record as recorder
+
+    try:
+        if recorder.should_start(config, now):
+            report["recorder_pid"] = recorder.start_detached(config)
+    except OSError as exc:
+        report["recorder_error"] = str(exc)
 
 
 def tick(config, *, now: datetime | None = None) -> dict:
-    report = {"at": datetime.now(timezone.utc).isoformat(), "status": "idle", "jobs": []}
+    # The installed command can change before the new timer actually runs.
+    # Record both packages in the heartbeat even when no work is due.
+    report = {
+        "at": datetime.now(timezone.utc).isoformat(),
+        "status": "idle",
+        "jobs": [],
+        "code": code_versions(),
+    }
     directory = state_dir(config)
     try:
-        with exclusive_lock(directory / "tick.lock", blocking=False):
+        with exclusive_lock(directory / "tick.lock", blocking=False, level=LockLevel.JOB):
             try:
                 saved = settings(config)
                 service = OpsService(config, storage_busy=lambda: False)
+                # A job still waiting in the queue, or running, is not asked
+                # for again; jobs that collide wait for each other there.
+                active = _scheduled_active(config)
                 for job, operation in (
                     ("daily", "daily.full"),
-                    # After the day's run; waits on its lock while it is going.
+                    # Due once the day's run has started; queues behind it.
                     ("maintain", "daily.maintain"),
                     ("stale", "daily.stale"),
                     ("backup", "snapshot.create"),
+                    (FULL_AUDIT_JOB, "daily.maintain"),
                     ("events", "events.run"),
                 ):
                     if not saved.get(_SETTING.get(job, job)):
                         continue
                     if job == "events" and config.event_schedules:
                         # Config schedules replace the single dashboard one.
-                        started = _start_event_schedule(config, service, now, report)
-                        if started:
+                        if not _start_event_schedules(config, service, now, report, active):
                             break
+                        continue
+                    if (job, None) in active:
                         continue
                     if job == "events":
                         if not events_due(config, saved, now):
@@ -207,6 +326,14 @@ def tick(config, *, now: datetime | None = None) -> dict:
                             "group": group,
                             "interval_minutes": saved.get("events_interval_minutes", 60),
                         }
+                    elif job == FULL_AUDIT_JOB:
+                        due = pending_full_audit(config, shanghai_today(now))
+                        if due is None or not full_audit_retry_due(config, due, now):
+                            continue
+                        params = {"full_audit_only": True}
+                        if notify_available():
+                            params["notify"] = True
+                        scheduled = {"job": job, "session": due.isoformat()}
                     else:
                         session = (
                             backup_session(config, saved, now)
@@ -226,35 +353,21 @@ def tick(config, *, now: datetime | None = None) -> dict:
                                 datasets=params["datasets"], root=params["snapshot_root"]
                             )
                         elif job == "maintain":
-                            params = {"notify": True} if sys.platform == "darwin" else {}
+                            params = {"notify": True} if notify_available() else {}
                         else:
                             params = (
                                 _daily_params(saved, session)
                                 if job == "daily"
-                                else _stale_params(saved)
+                                else _catch_up_params(config, saved, session, now, report)
                             )
                             if params is None:
                                 continue
-                    preview = service.preview(operation, params)
-                    if not preview["launch_token"]:
-                        report.update(status="waiting", message=" ".join(preview["blockers"]))
+                    if not _submit(service, operation, params, scheduled, report):
+                        # A refused preview (the config moved, say) refuses the rest too.
                         break
-                    record = service.start(
-                        preview["preview_id"],
-                        preview["launch_token"],
-                        [item["id"] for item in preview["acknowledgements"]],
-                        requested_by="system-scheduler",
-                        scheduled=scheduled,
-                    )
-                    report["jobs"].append(
-                        {"job": job, "session": scheduled["session"], "job_id": record["job_id"]}
-                    )
-                    report["status"] = "started"
-                    # Wait until the next tick for the late catch-up; the daily
-                    # child may still be running, and owns the same lake slot.
-                    break
             except (OpsError, OSError, ValueError) as exc:
                 report.update(status="error", message=str(exc))
+            _start_recorder(config, now, report)
             atomic_write(directory / "last_tick.json", report)
     except LockUnavailable:
         return {**report, "status": "busy"}
@@ -264,15 +377,10 @@ def tick(config, *, now: datetime | None = None) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--scheduler-lock-dir", type=Path)
     args = parser.parse_args()
     # launchd starts this at a 256-descriptor soft limit; the jobs it spawns
     # inherit whatever this process holds.
     raise_open_file_limit()
-    if args.scheduler_lock_dir is not None:
-        if not args.scheduler_lock_dir.is_absolute():
-            parser.error("--scheduler-lock-dir must be absolute")
-        os.environ["CNE_SCHEDULER_LOCK_DIR"] = str(args.scheduler_lock_dir)
     try:
         config = load_config(args.config)
     except (OSError, ValueError) as exc:
@@ -286,6 +394,25 @@ def main() -> int:
         language = None
     with use_language(language):
         report = tick(config)
+    status = report["status"]
+    level = logging.ERROR if status == "error" else logging.INFO
+    if (
+        status in {"started", "waiting", "error"}
+        and level >= logging_settings(config).console_threshold()
+    ):
+        handler = logging.StreamHandler()
+        handler.setFormatter(diagnostic_formatter(config))
+        handler.handle(
+            logging.LogRecord(
+                __name__,
+                level,
+                __file__,
+                0,
+                "scheduler %s: %s",
+                (status, report.get("message") or report.get("jobs", [])),
+                None,
+            )
+        )
     return int(report["status"] == "error")
 
 

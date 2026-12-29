@@ -199,8 +199,9 @@ export async function renderRuns(ctx) {
   const attentionTotal = pageTotal(attentionMeta);
   const launcher = runLauncherModel(home);
   const hrefFor = (op, params) => runOpHref(state, op, params);
+  const writable = Boolean(home?.mode?.ops_enabled);
   const rows = runs.map((run) => {
-    const links = runActions(run, hrefFor, false);
+    const links = writable ? runActions(run, hrefFor, false) : [];
     return `<tr class="data-row${run.status === "running" ? " data-row-live" : ""}">
       <td>${jobCell(run, ctx)}</td>
       <td>${ctx.statusPill(run.status)}</td>
@@ -214,12 +215,15 @@ export async function renderRuns(ctx) {
   });
   const alerts = [];
   const slot = home?.occupancy?.slot;
-  if (slot && (slot.state === "running" || slot.state === "starting")) {
+  if (slot && (slot.state === "running" || slot.state === "queued")) {
     alerts.push(`<li class="attention-row tone-info"><div class="attention-copy"><strong>${tr("正在执行", "Running")}</strong><p class="attention-detail">${ctx.esc(pick(slot, "title") || slot.op || "")}</p></div><a class="button button-primary" href="#/ops/jobs/${encodeURIComponent(slot.job_id)}">${tr("查看任务", "Open job")}</a></li>`);
   }
   const pending = home?.occupancy?.incomplete_init;
-  if (pending && !pending.running) {
+  if (pending && !pending.running && writable) {
     alerts.push(`<li class="attention-row"><div class="attention-copy"><strong>${tr("初始化没跑完", "Initialization did not finish")}</strong><p class="attention-detail">${tr("已成功的批次会保留。", "Batches that succeeded are kept.")}</p></div><a class="button button-primary" href="${ctx.esc(hrefFor("init.resume", { run_id: pending.run_id }))}">${tr("继续初始化", "Resume initialization")}</a></li>`);
+  }
+  if (attentionTotal && state.view !== "attention") {
+    alerts.push(`<li class="attention-row tone-stale"><div class="attention-copy"><strong>${tr(`${attentionTotal} 条待处理`, `${attentionTotal} runs need attention`)}</strong><p class="attention-detail">${tr("失败、降级或中断、且还没被后续成功盖住的运行。", "Failed, degraded or interrupted runs that a later success has not covered.")}</p></div><a class="button button-primary" href="${ctx.esc(runsHref({ view: "attention", offset: 0 }, state))}">${tr("查看待处理", "Show open runs")}</a></li>`);
   }
   const attention = alerts.length
     ? `<section class="surface-panel attention-band" aria-label="${tr("需要先处理的事项", "Needs attention")}"><ul class="attention-list">${alerts.join("")}</ul></section>`
@@ -228,14 +232,17 @@ export async function renderRuns(ctx) {
   if (launcher.status) notes.push(`<p class="ops-hint">${ctx.esc(launcher.status)}</p>`);
   if (launcher.closedNote) notes.push(`<p class="ops-hint">${ctx.esc(launcher.closedNote)}</p>`);
   if (home?.occupancy?.lake_empty) {
-    notes.push(`<p class="ops-hint">${tr("湖里还没有 curated 数据。日更和补抓不会补历史。", "The lake has no curated data yet. A daily update or catch-up does not fill history.")} <a href="#/ops?op=init.start">${tr("去初始化", "Initialize")}</a></p>`);
+    const init = writable
+      ? ` <a href="#/ops?op=init.start">${tr("去初始化", "Initialize")}</a>`
+      : "";
+    notes.push(`<p class="ops-hint">${tr("湖里还没有已发布的数据。日更和补抓不会补历史。", "The lake has no published data yet. A daily update or catch-up does not fill history.")}${init}</p>`);
   }
   if (home?.mode?.setup) {
     notes.push(`<p class="ops-hint">${tr("首次配置还没完成。", "First-time setup is not finished.")} <a href="#/ops">${tr("去操作页", "Operations")}</a></p>`);
   } else if (home && !home.mode?.ops_enabled) {
     notes.push(`<p class="ops-hint">${ctx.esc(tr("当前模式不能从面板启动命令。", "This mode cannot start commands from the panel."))}</p>`);
   }
-  const retryGroups = attentionMeta?.failed_daily_groups
+  const retryGroups = writable && attentionMeta?.failed_daily_groups
     ? `<a class="button button-ghost${state.op === "run.retry_failed_groups" ? " on" : ""}" href="${ctx.esc(runsHref({ op: "run.retry_failed_groups", preset: new URLSearchParams() }, state))}">${tr("重试失败的日更组", "Retry failed daily groups")}</a>`
     : "";
   const successHref = ctx.esc(runsHref({ view: state.view === "success" ? "all" : "success", offset: 0 }, state));
@@ -257,12 +264,12 @@ export async function renderRuns(ctx) {
       <div class="heading-row"><div><h1>${tr("运行", "Runs")}</h1>
         <p class="meta-row"><span>${range}</span>${legacy ? `<span>${tr("当前服务是旧接口，重启后才能筛选和翻页。", "This serve process has the old API. Restart it to filter and page.")}</span>` : ""}</p></div></div></section>
     ${attention}
-    <section class="surface-panel report-panel run-launch">
-      <div class="panel-header"><h2>${tr("启动", "Start")}</h2></div>
+    ${writable ? `<details class="ops-fold run-launch"${state.op ? " open" : ""}>
+      <summary>${tr("启动命令", "Start a command")}</summary>
       ${notes.join("")}
       <div class="run-launch-grid">${launcher.items.map((item) => launcherButton(item, state, ctx.esc)).join("")}${retryGroups}</div>
       <div id="run-form" class="run-form-host"></div>
-    </section>
+    </details>` : notes.join("")}
     <section class="metric-grid run-metrics" aria-label="${tr("运行指标", "Run metrics")}">
       ${metricLink(countText(allTotal, ctx.num), tr("全部", "All"), "", ctx.esc(runsHref({ view: "all", offset: 0 }, state)), state.view === "all" ? " on" : "")}
       ${metricLink(countText(runningTotal, ctx.num), tr("运行中", "Running"), "", ctx.esc(runsHref({ view: "running", offset: 0 }, state)), `${state.view === "running" ? " on" : ""}${runningTotal ? " metric-card-live" : ""}`)}
@@ -352,7 +359,7 @@ export async function renderRunDetail(runId, ctx) {
     panelJob = await ctx.api(`/api/ops/jobs/${encodeURIComponent(detail.launch_id)}`).catch(() => null);
     if (!opsIsCurrent(current)) return;
   }
-  const jobLive = Boolean(panelJob && (panelJob.state === "running" || panelJob.state === "starting"));
+  const jobLive = Boolean(panelJob && (panelJob.state === "running" || panelJob.state === "queued"));
   let csrf = home?.csrf_token || "";
   if (jobLive && !csrf) {
     const opsHome = await ctx.api("/api/ops").catch(() => null);
@@ -360,13 +367,16 @@ export async function renderRunDetail(runId, ctx) {
     csrf = opsHome?.csrf_token || "";
   }
   const hrefFor = (op, params) => detailHref(runId, { op, ...params });
-  const links = runActions(detail, hrefFor, true);
+  if (!home) home = await ctx.api("/api/ops").catch(() => null);
+  if (!opsIsCurrent(current)) return;
+  const writable = Boolean(home?.mode?.ops_enabled);
+  const links = writable ? runActions(detail, hrefFor, true) : [];
   const actions = [`<a class="button button-ghost" href="#/runs">${tr("返回运行", "Runs")}</a>`];
   if (links.length) actions.push(actionHtml(links, ctx.esc, true));
   if (detail.launch_id) {
     actions.push(`<a class="button button-ghost" href="#/ops/jobs/${encodeURIComponent(detail.launch_id)}">${tr("面板任务", "Panel job")}</a>`);
   }
-  if (jobLive) actions.push(`<button class="button button-danger" id="run-cancel" type="button">${tr("取消", "Cancel")}</button>`);
+  if (jobLive && writable) actions.push(`<button class="button button-danger" id="run-cancel" type="button">${tr("取消", "Cancel")}</button>`);
   const title = jobTitle(detail.job_name);
   const raw = String(detail.job_name || "");
   ctx.setPage(`

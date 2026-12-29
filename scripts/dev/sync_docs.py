@@ -6,42 +6,15 @@ writing, which is what CI runs.
 
     python scripts/dev/sync_docs.py                 # rewrite every target
     python scripts/dev/sync_docs.py --check         # CI: fail on any drift
-    python scripts/dev/sync_docs.py cli-options     # one target
+    python scripts/dev/sync_docs.py catalog         # one target
 
-Targets:
+Dataset and derivatives catalogs follow the registries. Field tables keep
+their hand-written explanations while syncing column names and types.
+The side-effect inventory must cover every registered CLI command. Options
+and defaults are available through Click help.
 
-* ``schema`` — the column tables in ``docs/zh/datasets/schema.md`` (synced, not
-  generated: the hand-written 说明 cells survive, see below);
-* ``config`` — ``configs/cnequity.example.toml`` mirrors the packaged template;
-* ``derivatives`` — the capability table in ``docs/zh/datasets/sources.md``;
-* ``cli-options`` — ``docs/zh/reference/cli-options.md`` from Click's registry;
-* ``cli-surface`` — ``docs/zh/reference/cli-surface.md``, the reviewed side-effect
-  inventory; a new command fails until its row is written below;
-* ``counts:<file>`` — the dataset counts quoted in the README pair, the home
-  pages, the guides and the runbooks (patterns in ``doc_counts.py``);
-* ``pypi-readme`` — ``README.pypi.md`` is ``README.md`` with every relative link
-  made absolute, since PyPI resolves none of them.
-
-The English site (``docs/en``) has its own copy of each generated page:
-``schema-en``, ``derivatives-en``, ``cli-options-en`` and ``cli-surface-en``. Click
-help is English in the code and Chinese in the package catalog, so each page
-renders its own language from there (``scripts/dev/i18n_catalog.py`` fails on a
-help text with no Chinese). The side-effect inventory is written below in
-Chinese and translated through ``scripts/dev/i18n/cli_surface.en.yml``; a
-command without an entry there fails the check.
-
-Schema page notes:
-
-The page is not generated. Its prose carries rationale that no schema can hold
-— why ``trading_status`` splits ST from suspension, what the volume unit is —
-and regenerating it would throw that away. What it cannot maintain by hand is
-the mechanical half: 11 of 42 datasets had no section at all, and a column
-added in ``domain/schemas.py`` reached the docs only if someone remembered.
-
-So this syncs rather than generates. Column names, order and types come from
-``DATASET_SCHEMAS``; the ``说明`` cell is hand-written and is carried across by
-column name. A column that leaves the schema loses its row (and its
-description) — that is the point.
+The driver also mirrors the bundled config template and builds the PyPI
+description from the repository README.
 """
 
 from __future__ import annotations
@@ -59,10 +32,15 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import doc_counts  # noqa: E402
-
-from cnequity.adapters.futures_exchange.registry import capabilities  # noqa: E402
+from cnequity.cli._root import MOVED  # noqa: E402
 from cnequity.cli.main import cli  # noqa: E402
+from cnequity.datasets.derivatives.registry import capabilities  # noqa: E402
+from cnequity.domain.datasets import (  # noqa: E402
+    DATASETS,
+    TIER_LABELS,
+    datasets_by_tier,
+    history_mode_for,
+)
 from cnequity.i18n import translate_to  # noqa: E402
 
 DOC_PATH = REPO_ROOT / "docs" / "zh" / "datasets" / "schema.md"
@@ -88,8 +66,8 @@ _TYPE_NAMES = {
 _TABLE_DIVIDER = "|--------|------|-------|"
 # Per language: the column-table header, and the heading new sections go before.
 _SCHEMA_LABELS = {
-    "zh": {"header": "| 列 | 类型 | 说明 |", "anchor": "### Compact 去重"},
-    "en": {"header": "| Column | Type | Description |", "anchor": "### Compact deduplication"},
+    "zh": {"header": "| 列 | 类型 | 说明 |", "anchor": "### 导出 Parquet"},
+    "en": {"header": "| Column | Type | Description |", "anchor": "### Export Parquet"},
 }
 
 
@@ -156,6 +134,30 @@ def _render_table(
     return rows
 
 
+SCHEMA_INDEX_START = "<!-- schema-tier-index:start -->"
+SCHEMA_INDEX_END = "<!-- schema-tier-index:end -->"
+
+
+def _heading_anchor(heading: str) -> str:
+    if match := re.search(r"\{#([^}]+)\}", heading):
+        return match.group(1)
+    return "-".join(re.findall(r"[a-z0-9_]+", heading.lower()))
+
+
+def _render_schema_tier_index(anchors: dict[str, str], lang: str = "zh") -> str:
+    locale = "zh_CN" if lang == "zh" else "en"
+    header = "| 分层 | 数据集 |" if lang == "zh" else "| Tier | Datasets |"
+    rows = [SCHEMA_INDEX_START, "", header, "|---|---|"]
+    for tier, names in datasets_by_tier().items():
+        if not names:
+            continue
+        label = translate_to(locale, TIER_LABELS[tier])
+        links = " · ".join(f"[`{name}`](#{anchors.get(name, name)})" for name in names)
+        rows.append(f"| **{tier} {label}** | {links} |")
+    rows.extend(["", SCHEMA_INDEX_END])
+    return "\n".join(rows)
+
+
 def sync(text: str, lang: str = "zh") -> tuple[str, list[str]]:
     labels = _SCHEMA_LABELS[lang]
     schemas = _schemas()
@@ -163,6 +165,7 @@ def sync(text: str, lang: str = "zh") -> tuple[str, list[str]]:
     lines = text.split("\n")
     notes: list[str] = []
     documented: set[str] = set()
+    anchors: dict[str, str] = {}
 
     index = 0
     while index < len(lines):
@@ -175,6 +178,9 @@ def sync(text: str, lang: str = "zh") -> tuple[str, list[str]]:
             index += 1
             continue
         documented.update(names)
+        anchor = _heading_anchor(heading)
+        for name in names:
+            anchors[name] = anchor
         table_start, table_end, descriptions = _split_table(lines, index + 1, labels["header"])
         if table_start < 0:
             notes.append(f"{heading}: no column table found, left alone")
@@ -188,7 +194,7 @@ def sync(text: str, lang: str = "zh") -> tuple[str, list[str]]:
 
     missing = [name for name in datasets if name not in documented]
     if missing:
-        anchor = next(
+        anchor_idx = next(
             (i for i, line in enumerate(lines) if line.startswith(labels["anchor"])),
             len(lines),
         )
@@ -199,110 +205,19 @@ def sync(text: str, lang: str = "zh") -> tuple[str, list[str]]:
             block.extend(_render_table(schemas[name], {}, lang))
             block.append("")
             notes.append(f"{name}: section added")
-        lines[anchor:anchor] = block
+            anchors[name] = name
+        lines[anchor_idx:anchor_idx] = block
 
-    return "\n".join(lines), notes
-
-
-# --- cli-options -------------------------------------------------------------
-
-
-def _option_leaves(group: click.Group, prefix: str = ""):
-    for name, command in sorted(group.commands.items()):
-        path = f"{prefix} {name}".strip()
-        if isinstance(command, click.Group):
-            yield from _option_leaves(command, path)
-        else:
-            yield path, command
-
-
-def _cell(value: object) -> str:
-    return str(value).replace("|", "\\|").replace("\n", " ").strip()
-
-
-_OPTION_WORDS = {
-    "zh": {
-        "title": "# CLI 参数与默认值",
-        "intro": "由 `scripts/dev/sync_docs.py` 从 Click 注册表生成。命令用途、副作用与操作场景分别见 [CLI 参考](cli.md) 和 [副作用清单](cli-surface.md)。",
-        "header": "| 参数 | 默认值 | 说明 |",
-        "runtime": "运行时计算",
-        "empty_list": "空列表",
-        "positional": "位置参数",
-        "required": "必填",
-        "required_prefix": "必填；",
-        "no_params": "无参数",
-    },
-    "en": {
-        "title": "# CLI options and defaults",
-        "intro": "Generated by `scripts/dev/sync_docs.py` from the Click registry. For what each command is for, its side effects and when to use it, see the [CLI reference](cli.md) and the [side-effect inventory](cli-surface.md). `cne <command> --help` prints the same options in Chinese.",
-        "header": "| Option | Default | Description |",
-        "runtime": "computed at runtime",
-        "empty_list": "empty list",
-        "positional": "positional argument",
-        "required": "Required",
-        "required_prefix": "Required; ",
-        "no_params": "No options",
-    },
-}
-
-
-def _default(param: click.Parameter, ctx: click.Context, lang: str = "zh") -> str:
-    words = _OPTION_WORDS[lang]
-    # A string `show_default` is what `--help` prints in place of the value,
-    # e.g. a default that depends on another option.
-    shown = getattr(param, "show_default", None)
-    if isinstance(shown, str):
-        return shown
-    value = param.get_default(ctx, call=False)
-    if value.__class__.__name__ == "Sentinel":
-        return "—"
-    if callable(value):
-        return words["runtime"]
-    if value is None:
-        return "—"
-    if isinstance(value, (tuple, list)):
-        return ", ".join(map(str, value)) or words["empty_list"]
-    return str(value)
+    result = "\n".join(lines)
+    if SCHEMA_INDEX_START in result and SCHEMA_INDEX_END in result:
+        before, rest = result.split(SCHEMA_INDEX_START, 1)
+        _, after = rest.split(SCHEMA_INDEX_END, 1)
+        result = before + _render_schema_tier_index(anchors, lang) + after
+    return result, notes
 
 
 def _load_catalog(name: str) -> dict:
     return yaml.safe_load((I18N / name).read_text(encoding="utf-8")) or {}
-
-
-def _help_in(lang: str, param: click.Parameter) -> str:
-    """An option's help in a docs language, from the package catalog.
-
-    The written help is the English msgid; `docs/zh` renders its Chinese.
-    """
-    written = param.__dict__.get("help") or ""
-    return translate_to("zh_CN" if lang == "zh" else "en", written) if written else ""
-
-
-def render_cli_options(lang: str = "zh") -> str:
-    words = _OPTION_WORDS[lang]
-    lines = [words["title"], "", words["intro"], ""]
-    for path, command in _option_leaves(cli):
-        ctx = click.Context(command)
-        lines.extend([f"## `cne {path}`", "", words["header"], "|---|---|---|"])
-        for param in command.params:
-            if isinstance(param, click.Option):
-                label = ", ".join([*param.opts, *param.secondary_opts])
-                description = _help_in(lang, param)
-            else:
-                label = param.name or ""
-                description = words["positional"]
-            if param.required:
-                description = (
-                    f"{words['required_prefix']}{description}" if description else words["required"]
-                )
-            description = description or "—"
-            lines.append(
-                f"| `{_cell(label)}` | `{_cell(_default(param, ctx, lang))}` | {_cell(description)} |"
-            )
-        if not command.params:
-            lines.append(f"| — | — | {words['no_params']} |")
-        lines.append("")
-    return "\n".join(lines)
 
 
 # --- cli-surface -------------------------------------------------------------
@@ -312,6 +227,10 @@ def render_cli_options(lang: str = "zh") -> str:
 EFFECTS: dict[str, tuple[str, str]] = {
     "audit": ("条件", "读取湖、输出审计；启用外部对照时访问源"),
     "backfill": ("执行时", "补历史并写暂存与发布数据；--plan 仅读配置和状态"),
+    "sync": (
+        "执行时",
+        "日更（先续跑没完成的 init）、按数据集补到最新或回补窗口，写暂存与发布数据；--plan 仅读配置和状态",
+    ),
     "check": ("无", "读取状态、新鲜度、审计结果与统计；统计过期时重算，--full 重跑全湖审计"),
     "config create": ("无", "写一个继承内置默认值的个人配置；已存在时需 --force"),
     "config diff": ("无", "只读：报告配置相对内置默认值缺少的步骤和设置"),
@@ -329,29 +248,41 @@ EFFECTS: dict[str, tuple[str, str]] = {
     "decision-data payment-gaps": ("无", "读取湖并输出决策资料"),
     "decision-data stock-terms": ("无", "读取湖并输出决策资料"),
     "delisted status": ("无", "读取退市状态"),
-    "derive": ("条件", "写派生数据；adj_factors 等模式可访问源"),
-    "doctor": ("无", "离线检查配置与环境"),
+    "derive": ("条件", "不带名字只列出目标；带名字才写派生数据。adj_factors 等模式可访问源"),
+    "doctor": (
+        "条件",
+        "离线检查配置与环境；--online 向 PyPI 查询新版本，并探测通达信、上交所、深交所和东方财富",
+    ),
     "init": ("条件", "sample 离线；demo/quick/full 取数；layout-only 创建目录"),
+    "locks": ("无", "只读：逐个尝试锁、不等待，列出持有者"),
     "mcp": ("条件", "默认读湖；--live 可取源数据；--http 监听本地端口"),
     "profile list": ("无", "列出内置范围"),
     "profile show": ("无", "显示内置范围"),
     "query": ("条件", "SQL 读湖；按需数据缓存未命中或刷新时取数"),
-    "repair corporate-action-gaps": (
-        "--apply 时",
-        "默认离线预览；--apply 按缺口查询 Baostock 与巨潮资讯，核验后发布新版本并保留旧版本",
-    ),
-    "repair layout": ("无", "默认只预览；--apply 发布新版本，保留旧版本和重复观察证据"),
-    "repair status-traded": (
+    "import minute-bars": (
         "无",
-        "默认只读预览；--apply 用已提交成交日线补缺失状态键，ST 保持未知，发布新版本并保留旧版本",
+        "默认只读预览；--apply 写入早于源端历史范围的本地分钟线，每个股票-交易日都与日线核对，不覆盖湖里已有的日期；记录文件哈希",
+    ),
+    "quote": (
+        "执行时",
+        "向腾讯/新浪/通达信请求实时行情、板块排行、涨跌停池、异动或期权链并输出；"
+        "有湖时只读补名称、涨跌停、市值、连板数、利率和期权到期日；不写入",
+    ),
+    "realtime record": (
+        "执行时",
+        "交易时段内按间隔向腾讯/新浪/通达信请求 [quote_snapshots] 范围的行情，变化的行写到数据目录下的暂存区，收盘后退出；下一次日更发布",
     ),
     "import shfe-archive": (
         "无",
         "默认只读预览；--apply 校验本地上期所年度包后写入缺字段的日线行，不覆盖已有主键，保存原包证据",
     ),
+    "upgrade": (
+        "条件",
+        "预览检查扩展和磁盘，可能下载缺少的扩展；--apply 默认先备份湖的记录，再运行所欠迁移并清理已被取代的旧文件。迁移可能取数",
+    ),
     "migrate": (
         "条件",
-        "默认只读预览；--apply 按顺序运行还欠的迁移，经修复门禁发布并保留旧版本，结果写入 meta/state/lake.json；fund-listing-dates 读交易所基金列表，misdated-valuation 有待替换行时读东财数据中心",
+        "默认预览待执行的迁移；--only 指定迁移；--apply 执行并记录结果。所选迁移可访问来源或清理被取代的数据文件",
     ),
     "repair payment-dates": (
         "仅 --apply 时",
@@ -373,6 +304,10 @@ EFFECTS: dict[str, tuple[str, str]] = {
         "仅 --apply 时",
         "默认只读预览；--apply 请求 Baostock（--peer-review 另请求交易所历史、通达信与东财）整行替换成交额异常的沪深股票日线",
     ),
+    "repair ths-bars": (
+        "仅 --apply 时",
+        "默认只读预览；--apply 对与当天新浪行情对不上的同花顺日线重新请求同花顺，新取的与新浪一致才整行替换",
+    ),
     "repair bse-tip-turnover": (
         "仅 --apply 时",
         "默认只读预览；--apply 请求北交所行情板，只补最近一个交易日的成交额",
@@ -384,10 +319,6 @@ EFFECTS: dict[str, tuple[str, str]] = {
     "repair adj-factors": (
         "仅 --refresh-sources 联网",
         "默认离线预览并保存计划；--apply 发布有证据支持的修正、保留旧版本和未解决提示，分批保存历史进度",
-    ),
-    "repair stock-listing-dates": (
-        "仅 --refresh-sources 联网",
-        "默认离线回放 IPO 日历；--apply 补官方上市事件证实的股票上市日期，经修复门禁发布并保留旧版本",
     ),
     "repair index-snapshots": (
         "仅 --refresh-sources 联网",
@@ -405,13 +336,17 @@ EFFECTS: dict[str, tuple[str, str]] = {
         "仅 --refresh-sources 联网",
         "默认离线预览；联网采证会归档报表并更新缓存；--apply 保存基金竞价日线覆盖证明、结清对应欠账并刷新水位，不生成日线或停牌行",
     ),
-    "repair fund-volume": (
-        "仅 --refresh-sources 联网",
-        "默认离线预览；联网归档上交所行情服务的历史 K 线，金额冲突时复用或采集东财证据；--apply 核验后修复沪深场内基金成交量，经修复门禁发布并保留旧版",
+    "repair fund-no-trade": (
+        "是",
+        '对欠着的基金交易日，同时问 TDX 日 K 与交易所自己的基金日 K；两者都不列的交易日即当天无成交，--apply 记为"已答复、无数据"，不生成日线；任一来源列出的交易日仍欠着，留给回补',
     ),
-    "repair repartition": (
+    "repair mark-lost": (
         "无",
-        "默认只读列出或预览；--apply 在湖锁下按登记粒度改写分区并整体换上",
+        "默认只预览窗口里仍欠着的格；--apply 在湖的答复账里把它们记为「已确认丢失」并附上 --reason，规划器不再问，审计和数据集列表会列出；期货、期权日线按交易所回执算欠，窗口里仍欠着的回执同样记为丢失；--withdraw --apply 撤回，重新算欠；之后真有数据写入照常算已覆盖",
+    ),
+    "repair session-rows": (
+        "无",
+        "默认只预览：期货、期权日线里某个交易日最近一次完整读取（回执）不再列出、却仍在湖里的行；--apply 删掉这些行、发布新版本并结清回执，删掉的行归档在 meta/repairs/removed；只有删掉后该交易日与回执完全一致才动",
     ),
     "run clean": (
         "无",
@@ -422,7 +357,7 @@ EFFECTS: dict[str, tuple[str, str]] = {
     "run events": ("执行时", "事件取数并写湖"),
     "run maintain": (
         "执行时",
-        "日更后的维护：审计、新鲜度门禁、源探针与 SLO、运行证据核验（只读），写元数据备份并按保留期轮换旧备份，过期文件仅预览",
+        "日更后的维护：重试旧欠账、执行湖内证据足以支持的修复（包括按规则判定没有日线的交易日）、检查审计与新鲜度、探测源、应用湖目录保留策略、轮换元数据备份、备份已结束的原文采集日、删除超过 7 天且无人持有的锁文件，并预览常规清理",
     ),
     "run retry": ("执行时", "重试失败范围并写湖"),
     "serve": (
@@ -437,9 +372,6 @@ EFFECTS: dict[str, tuple[str, str]] = {
     "schedule status": ("无", "只读：系统定时任务状态与最近一次检查"),
     "snapshot create": ("无", "创建本地快照"),
     "snapshot delete": ("无", "删除本地快照，并解除它带来的失效保留引用"),
-    "snapshot delta apply": ("无", "应用本地增量包；--dry-run 仅校验"),
-    "snapshot delta create": ("无", "创建本地增量包"),
-    "snapshot delta verify": ("无", "校验本地增量包"),
     "snapshot export": ("无", "导出本地快照"),
     "snapshot import": ("无", "导入本地快照"),
     "snapshot restore": ("无", "恢复本地快照到目标目录"),
@@ -453,21 +385,36 @@ EFFECTS: dict[str, tuple[str, str]] = {
     "stats rebuild": ("无", "重建本地统计"),
     "stats show": ("无", "读取本地统计；过期或明细视图需要时自动重算"),
     "status": ("无", "读取运行状态与数据集覆盖"),
-    "storage apply": ("无", "已移除（随标记观察期一起）；只报错并说明替代做法"),
     "storage explain": ("无", "读取版本保留依据"),
-    "storage hold": ("无", "增加对象保护；自动清理不再删除它"),
-    "storage release": ("无", "解除指定版本的手动保留与失效引用；案例依赖和仍有效的引用保留"),
-    "storage refresh": ("无", "重新扫描引用目录，为其中提到的版本增加保留；不会解除保留"),
-    "storage import": ("无", "校验并登记引用清单；只增加保护"),
+    "storage hold": ("无", "增加对象保护，可用 --until 指定最后一天；保护期间自动清理不删除它"),
+    "storage release": (
+        "无",
+        "解除指定版本的手动保留（案例依赖保留不变）；`case/<编号>` 解除整个案例及其全部保留",
+    ),
+    "storage import": ("无", "校验并登记已审核的保留与案例；只增加保护"),
     "storage inspect": ("无", "读取版本与保留原因"),
-    "storage merge-files": ("无", "预演只读；--apply 合并多文件分区并发布新版本，行内容不变"),
+    "storage usage": (
+        "无",
+        "读取磁盘占用：各部分的文件数、占用和删除至少能释放的空间（识别 APFS 克隆），以及湖数据文件的目录状态",
+    ),
     "storage plan": ("无", "预览自动清理现在会删除哪些代；不删除数据"),
+    "storage raw-pack": (
+        "无",
+        "把早于 [raw_archive].pack_after_days 的原始归档日期打包成 Parquet，核对后删除散文件；不加 --apply 只预览",
+    ),
     "storage raw-external": ("无", "登记外置原文目录；本地保留来源记录，不移动或删除文件"),
     "storage catalog-retention": (
         "无",
         "预演只读；--apply 让湖目录过期旧快照，并删除超过宽限期的文件",
     ),
-    "storage sync-catalog": ("无", "把湖目录同步到已发布版本；只读版本库，只写 lake/ 目录"),
+    "storage compact": (
+        "无",
+        "预演只读；--apply 把已稳定分区的小文件合并成约 64 MB 的文件并发布为新版本，行不变",
+    ),
+    "storage export": (
+        "无",
+        "只读湖；把湖目录里已发布的数据集导出成普通 Parquet，只写 --out 指定的目录",
+    ),
     "storage verify-catalog": (
         "无",
         "只读；核对发布进湖目录的每个修订，其快照里的行与发布时记录的摘要是否一致",
@@ -494,7 +441,7 @@ _SURFACE_HEAD = {
     "zh": [
         "# 联网与写入清单",
         "",
-        "由 `scripts/dev/sync_docs.py` 从 Click 命令注册表核对。‘执行时’指运行命令主体；`--help` 不执行。详细源选择与限制见[取数策略](../operations/fetch-policy.md)。",
+        "由 `scripts/dev/sync_docs.py` 从 Click 命令注册表核对。‘执行时’指运行命令主体；`--help` 不执行。参数以 `cne <命令> --help` 为准，常见操作见[更新与排障](../operations/runbook.md)。",
         "",
         "| 命令 | 第三方取数 | 本地效果 |",
         "|---|---|---|",
@@ -502,7 +449,7 @@ _SURFACE_HEAD = {
     "en": [
         "# Network and write inventory",
         "",
-        "Checked against the Click command registry by `scripts/dev/sync_docs.py`. \u201cWhen run\u201d means when the command body executes; `--help` executes nothing. For source selection and limits, see [Fetching and source protection](../operations/fetch-policy.md).",
+        "Checked against the Click command registry by `scripts/dev/sync_docs.py`. \u201cWhen run\u201d means when the command body executes; `--help` executes nothing. Run `cne <command> --help` for options. See [Update and troubleshoot](../operations/runbook.md) for common tasks.",
         "",
         "| Command | Third-party fetching | Local effects |",
         "|---|---|---|",
@@ -530,7 +477,52 @@ def render_cli_surface(lang: str = "zh") -> str:
     for path in sorted(actual):
         network, local = effects[path]
         rows.append(f"| `cne {path}` | {network} | {local} |")
+    rename_header = {
+        "zh": ["## 改名对照", "", "| 旧命令 | 当前命令 |"],
+        "en": ["## Renamed commands", "", "| Previous command | Current command |"],
+    }
+    rows.extend(["", *rename_header[lang], "|---|---|"])
+    rows.extend(f"| `cne {old}` | `{new}` |" for old, new in sorted(MOVED.items()))
     return "\n".join([*rows, ""])
+
+
+# --- dataset catalog ---------------------------------------------------------
+
+CATALOG_START = "<!-- dataset-catalog:start -->"
+CATALOG_END = "<!-- dataset-catalog:end -->"
+
+_CATALOG_HEADER = {
+    "zh": "| 数据集 | 支持 | 主来源 | 历史类型 | 回填来源 | 目录请求边界 |",
+    "en": "| Dataset | Support | Primary source | History mode | Backfill source | Registry request limit |",
+}
+_SESSION_UNIT = {"zh": "个交易日", "en": "trading sessions"}
+_RETIRED = {"zh": "{start} 至 {end}（来源已停更）", "en": "{start} to {end} (source retired)"}
+
+
+def render_dataset_catalog(lang: str = "zh") -> str:
+    locale = "zh_CN" if lang == "zh" else "en"
+    lines = [CATALOG_START, ""]
+    for tier, names in datasets_by_tier().items():
+        if not names:
+            continue
+        label = translate_to(locale, TIER_LABELS[tier])
+        lines.extend([f"## {tier} {label}", "", _CATALOG_HEADER[lang], "|---|---|---|---|---|---|"])
+        for name in names:
+            spec = DATASETS[name]
+            source = spec.sources.backfill_source
+            if spec.sources.keyed_backfill_source:
+                source = f"{spec.sources.keyed_backfill_source} (API key)"
+            limit = str(spec.history_floor_date or spec.sources.keyed_backfill_floor or "—")
+            if spec.history_horizon_days is not None:
+                limit = f"{spec.history_horizon_days} {_SESSION_UNIT[lang]}"
+            if spec.source_retired_date is not None:
+                limit = _RETIRED[lang].format(start=limit, end=spec.source_retired_date)
+            lines.append(
+                f"| {name} | {spec.support} | {spec.sources.primary_source} | "
+                f"{history_mode_for(spec)} | {source or '—'} | {limit} |"
+            )
+        lines.append("")
+    return "\n".join([*lines, CATALOG_END])
 
 
 # --- derivatives -------------------------------------------------------------
@@ -577,6 +569,8 @@ SITE_URL = "https://rootsunc.github.io/CNEquity/"
 REPO_URL = "https://github.com/rootSunc/CNEquity"
 RAW_URL = "https://raw.githubusercontent.com/rootSunc/CNEquity/main/"
 _RELATIVE = re.compile(r'(\]\(|src=")(?!https?:|#|mailto:)([^)"\s]+)')
+# PyPI drops <picture>; keep its light <img> fallback.
+_PICTURE = re.compile(r"<picture>\s*(?:<source[^>]*>\s*)*(<img[^>]*>)\s*</picture>")
 
 
 def _absolute(target: str) -> str:
@@ -595,11 +589,102 @@ def _absolute(target: str) -> str:
 
 
 def render_pypi_readme() -> str:
-    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    readme = _PICTURE.sub(r"\1", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
     body = _RELATIVE.sub(lambda m: m.group(1) + _absolute(m.group(2)), readme)
     return (
         "<!-- Generated from README.md by scripts/dev/sync_docs.py; edit README.md. -->\n\n" + body
     )
+
+
+# --- financial items -----------------------------------------------------------
+
+_ITEMS_TEXT = {
+    "zh": {
+        "title": "# 财务报表科目",
+        "generated": "<!-- 由 scripts/dev/sync_docs.py 从 src/cnequity/domain/financial_items.py 生成，请勿手改。 -->",
+        "intro": (
+            "`financial_statement_items` 的每个 `(statement_type, item_code)` 都在这里。"
+            "报表科目取自东方财富 F10 的一般企业（G）、银行（B）、保险（I）、证券（S）四类报表，"
+            "表中各类一列给出东方财富的字段名，空着的类型不报这个科目。"
+            "原有的 30 个科目口径不变，金融企业上对应的字段按湖里已有的值实测确定，"
+            "例如银行的 `revenue` 是营业收入。`indicator` 是业绩报表 `RPT_LICO_FN_CPD` 的每股和比率指标。"
+        ),
+        "legacy": (
+            "带 \\* 的是原有科目。其余科目由 F10 每日采集写入；"
+            '`[financial_statement_items] statements = "dmsk"`（默认）时，原有科目仍由业绩报表和 DMSK 报表写入。'
+        ),
+        "units": {"yuan": "元", "yuan_per_share": "元/股", "percent": "%"},
+        "headers": ("item_code", "名称", "单位"),
+        "sections": {
+            "balance": "## 资产负债表（balance）",
+            "income": "## 利润表（income）",
+            "cashflow": "## 现金流量表（cashflow）",
+            "indicator": "## 指标（indicator）",
+        },
+        "lico": "业绩报表字段",
+    },
+    "en": {
+        "title": "# Financial statement items",
+        "generated": "<!-- Generated by scripts/dev/sync_docs.py from src/cnequity/domain/financial_items.py; do not edit. -->",
+        "intro": (
+            "Every `(statement_type, item_code)` of `financial_statement_items` is listed here. "
+            "Statement items come from EastMoney's F10 statements for general companies (G), "
+            "banks (B), insurers (I) and brokers (S); each family's column gives EastMoney's field, "
+            "and a blank means that family does not report the item. The 30 original items keep "
+            "their meaning; on financial companies their fields were measured against the values "
+            "the lake already held, so a bank's `revenue` is `营业收入` (operating income). "
+            "`indicator` items are the per-share and ratio figures of the results report "
+            "`RPT_LICO_FN_CPD`. Names are EastMoney's Chinese labels."
+        ),
+        "legacy": (
+            "Original items are marked \\*. The others are written by the daily F10 collection; "
+            'with `[financial_statement_items] statements = "dmsk"` (the default) the original '
+            "items are still written from the results and DMSK reports."
+        ),
+        "units": {"yuan": "CNY", "yuan_per_share": "CNY/share", "percent": "%"},
+        "headers": ("item_code", "Name", "Unit"),
+        "sections": {
+            "balance": "## Balance sheet (balance)",
+            "income": "## Income statement (income)",
+            "cashflow": "## Cash flow statement (cashflow)",
+            "indicator": "## Indicators (indicator)",
+        },
+        "lico": "Results-report field",
+    },
+}
+
+
+def render_financial_items(lang: str = "zh") -> str:
+    from cnequity.domain import financial_items as fi
+
+    text = _ITEMS_TEXT[lang]
+    families = list(fi.FAMILIES)
+    lines = [text["title"], "", text["generated"], "", text["intro"], "", text["legacy"], ""]
+    for statement_type, heading in text["sections"].items():
+        items = [item for item in fi.ITEMS if item.statement_type == statement_type]
+        lines += [heading, ""]
+        if statement_type == "indicator":
+            head = [*text["headers"], text["lico"]]
+        else:
+            head = [*text["headers"], *families]
+        lines.append("| " + " | ".join(head) + " |")
+        lines.append("|" + "|".join("---" for _ in head) + "|")
+        for item in items:
+            mark = "\\*" if item.key in fi.LEGACY_KEYS else ""
+            # On the English page a name is EastMoney's label, quoted as data.
+            name = item.name_zh if lang == "zh" else f"`{item.name_zh}`"
+            cells = [f"`{item.item_code}`{mark}", name, text["units"][item.unit]]
+            if statement_type == "indicator":
+                cells.append(f"`{item.lico}`")
+            else:
+                cells += [f"`{item.f10[f]}`" if f in item.f10 else "" for f in families]
+            lines.append("| " + " | ".join(cells) + " |")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _financial_items(lang: str = "zh") -> tuple[Path, str, list[str]]:
+    return REPO_ROOT / f"docs/{lang}/datasets/financial-items.md", render_financial_items(lang), []
 
 
 # --- driver ------------------------------------------------------------------
@@ -620,41 +705,21 @@ def _config() -> tuple[Path, str, list[str]]:
     return REPO_ROOT / "configs/cnequity.example.toml", source.read_text(encoding="utf-8"), []
 
 
-def _derivatives(lang: str = "zh") -> tuple[Path, str, list[str]]:
-    page = REPO_ROOT / f"docs/{lang}/datasets/sources.md"
+def _catalog(lang: str = "zh") -> tuple[Path, str, list[str]]:
+    page = REPO_ROOT / f"docs/{lang}/datasets/catalog.md"
     text = page.read_text(encoding="utf-8")
-    if DERIVATIVE_START not in text or DERIVATIVE_END not in text:
-        raise SystemExit(f"{page.relative_to(REPO_ROOT)} is missing capability markers")
-    before, rest = text.split(DERIVATIVE_START, 1)
-    _, after = rest.split(DERIVATIVE_END, 1)
-    return page, before + render_derivative_table(lang) + after, []
-
-
-def _cli_options(lang: str = "zh") -> tuple[Path, str, list[str]]:
-    return REPO_ROOT / f"docs/{lang}/reference/cli-options.md", render_cli_options(lang), []
+    for start, end, render in (
+        (CATALOG_START, CATALOG_END, render_dataset_catalog),
+        (DERIVATIVE_START, DERIVATIVE_END, render_derivative_table),
+    ):
+        before, rest = text.split(start, 1)
+        _, after = rest.split(end, 1)
+        text = before + render(lang) + after
+    return page, text, []
 
 
 def _cli_surface(lang: str = "zh") -> tuple[Path, str, list[str]]:
-    return REPO_ROOT / f"docs/{lang}/reference/cli-surface.md", render_cli_surface(lang), []
-
-
-def dataset_counts() -> dict[str, int]:
-    from cnequity.domain.datasets import DATASETS, datasets_by_support
-
-    return {
-        "total": len(DATASETS),
-        "curated": sum(spec.layer == "curated" for spec in DATASETS.values()),
-        "derived": sum(spec.layer == "derived" for spec in DATASETS.values()),
-        "core": len(datasets_by_support()["core"]),
-    }
-
-
-def _counts(name: str) -> tuple[Path, str, list[str]]:
-    path = REPO_ROOT / name
-    text, found = doc_counts.render(path.read_text(encoding="utf-8"), dataset_counts())
-    if not found:
-        raise SystemExit(f"{name} quotes no dataset count any more; update doc_counts.FILES")
-    return path, text, []
+    return REPO_ROOT / f"docs/{lang}/operations/cli-surface.md", render_cli_surface(lang), []
 
 
 def _pypi_readme() -> tuple[Path, str, list[str]]:
@@ -665,15 +730,13 @@ TARGETS: dict[str, Callable[[], tuple[Path, str, list[str]]]] = {
     "schema": _schema,
     "schema-en": _schema_en,
     "config": _config,
-    "derivatives": _derivatives,
-    "derivatives-en": lambda: _derivatives("en"),
-    "cli-options": _cli_options,
-    "cli-options-en": lambda: _cli_options("en"),
+    "catalog": _catalog,
+    "catalog-en": lambda: _catalog("en"),
     "cli-surface": _cli_surface,
     "cli-surface-en": lambda: _cli_surface("en"),
-    # Before pypi-readme, which renders from README.md as written.
-    **{f"counts:{name}": (lambda name=name: _counts(name)) for name in doc_counts.FILES},
     "pypi-readme": _pypi_readme,
+    "financial-items": _financial_items,
+    "financial-items-en": lambda: _financial_items("en"),
 }
 
 

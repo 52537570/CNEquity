@@ -4,13 +4,16 @@ from datetime import date, datetime, timezone
 
 import polars as pl
 import pytest
+from tests.catalog_seed import commit_tree, compact_into_lake, publish_rows
 
 import cnequity.steps  # noqa: F401
 from cnequity.config import Config
+from cnequity.query.parquet_scan import dataset_files
 from cnequity.steps.common import instrument_metadata, load_symbols
 from cnequity.steps.finalize import step_compact
 from cnequity.storage import StagingWriter
 from cnequity.storage.instruments import compact_instruments
+from cnequity.storage.revisions import RevisionStore
 
 
 def _prov(source: str = "tdx_protocol") -> dict:
@@ -37,14 +40,46 @@ def _instrument(
     }
 
 
+def _compact(cfg, run_id: str, trade_date: date, **kwargs):
+    """Compact *run_id*'s instruments into the lake and publish; returns ``(rows, findings)``."""
+    import cnequity.storage.instruments as module
+
+    original = module.compact_instruments
+    results: list = []
+
+    def capture(*args, **kw):
+        results.append(original(*args, **kw))
+        return results[-1]
+
+    module.compact_instruments = capture
+    try:
+        compact_into_lake(cfg, "instruments", run_id, trade_date=trade_date, **kwargs)
+    finally:
+        module.compact_instruments = original
+    (result,) = results
+    return result
+
+
+def _seed(cfg, rows: list[dict]) -> None:
+    """Publish *rows* as the lake's instruments, typed as the dataset stores them."""
+    frame = pl.DataFrame(rows).with_columns(
+        pl.col("list_date", "delist_date").cast(pl.Date), pl.col("prev_symbol").cast(pl.Utf8)
+    )
+    publish_rows(cfg, "instruments", frame)
+
+
+def _published(cfg) -> pl.DataFrame:
+    """The instruments the lake publishes."""
+    files = dataset_files(cfg, "instruments")
+    return pl.concat([pl.read_parquet(path) for path in files], how="diagonal_relaxed")
+
+
 def test_compact_instruments_preserves_missing_symbols_and_marks_delist(tmp_path):
     root = tmp_path / "data"
     cfg = Config(data_root=root)
     run_id = "run-inst"
     trade_date = date(2024, 6, 28)
 
-    curated_path = cfg.curated_root / "instruments" / "part-merged.parquet"
-    curated_path.parent.mkdir(parents=True)
     existing_rows = [
         _instrument("600519.SH", list_date=date(2001, 8, 27)),
         _instrument("000001.SZ", list_date=date(1991, 4, 3)),
@@ -54,7 +89,7 @@ def test_compact_instruments_preserves_missing_symbols_and_marks_delist(tmp_path
             _instrument(f"600{i:03d}.SH", list_date=date(2000, 1, 1)),
         )
     existing_rows.append(_instrument("600000.SH", list_date=date(1999, 11, 10)))
-    pl.DataFrame(existing_rows).write_parquet(curated_path)
+    _seed(cfg, existing_rows)
 
     writer = StagingWriter(cfg.staging_root)
     incoming_rows = [r for r in existing_rows if r["symbol"] != "600000.SH"]
@@ -65,11 +100,11 @@ def test_compact_instruments_preserves_missing_symbols_and_marks_delist(tmp_path
         pl.DataFrame(incoming_rows),
     )
 
-    rows, findings = compact_instruments(cfg.staging_root, cfg.curated_root, run_id, trade_date)
+    rows, findings = _compact(cfg, run_id, trade_date)
     assert rows == 100
     assert findings and findings[0]["check"] == "instruments_delist_pending"
 
-    merged = pl.read_parquet(curated_path)
+    merged = _published(cfg)
     delisted = merged.filter(pl.col("symbol") == "600000.SH")
     assert delisted.height == 1
     assert delisted["delist_date"][0] is None
@@ -80,12 +115,10 @@ def test_compact_instruments_preserves_missing_symbols_and_marks_delist(tmp_path
         "batch-0",
         pl.DataFrame(incoming_rows),
     )
-    rows, findings = compact_instruments(
-        cfg.staging_root, cfg.curated_root, "run-inst-2", date(2024, 7, 1)
-    )
+    rows, findings = _compact(cfg, "run-inst-2", date(2024, 7, 1))
     assert rows == 100
     assert findings == []
-    merged = pl.read_parquet(curated_path)
+    merged = _published(cfg)
     delisted = merged.filter(pl.col("symbol") == "600000.SH")
     assert delisted["delist_date"][0] == date(2024, 7, 1)
 
@@ -95,43 +128,61 @@ def test_compact_instruments_preserves_missing_symbols_and_marks_delist(tmp_path
 
 def test_recompacting_one_snapshot_counts_its_absence_once(tmp_path):
     cfg = Config(data_root=tmp_path / "data")
-    path = cfg.curated_root / "instruments" / "part-merged.parquet"
-    path.parent.mkdir(parents=True)
     rows = [_instrument(f"600{i:03d}.SH", list_date=date(2000, 1, 1)) for i in range(100)]
-    pl.DataFrame(rows).write_parquet(path)
+    _seed(cfg, rows)
     writer = StagingWriter(cfg.staging_root)
     writer.write_batch("instruments", "run-a", "batch-0", pl.DataFrame(rows[1:]))
     writer.write_batch("instruments", "run-b", "batch-0", pl.DataFrame(rows[1:]))
 
     # A retry of run-a and a second run on the same day are the same evidence.
     for run_id in ("run-a", "run-a", "run-b"):
-        _, findings = compact_instruments(
-            cfg.staging_root, cfg.curated_root, run_id, date(2024, 6, 28)
-        )
+        _, findings = _compact(cfg, run_id, date(2024, 6, 28))
         assert findings and findings[0]["check"] == "instruments_delist_pending"
-    missing = pl.read_parquet(path).filter(pl.col("symbol") == "600000.SH")
+    missing = _published(cfg).filter(pl.col("symbol") == "600000.SH")
     assert missing["delist_date"][0] is None
 
     writer.write_batch("instruments", "run-c", "batch-0", pl.DataFrame(rows[1:]))
-    compact_instruments(cfg.staging_root, cfg.curated_root, "run-c", date(2024, 7, 1))
-    missing = pl.read_parquet(path).filter(pl.col("symbol") == "600000.SH")
+    _compact(cfg, "run-c", date(2024, 7, 1))
+    missing = _published(cfg).filter(pl.col("symbol") == "600000.SH")
     assert missing["delist_date"][0] is not None
+
+
+def test_a_leftover_older_snapshot_does_not_undo_newer_names_or_delist_anything(tmp_path):
+    """`cne run compact` published the staging of old daily runs on 2026-12-19,
+    and the 10-30 names replaced the 12-18 ones: 17 ST changes undone."""
+    cfg = Config(data_root=tmp_path / "data")
+    held = datetime(2024, 6, 28, tzinfo=timezone.utc)
+    rows = [_instrument(f"600{i:03d}.SH", list_date=date(2000, 1, 1)) for i in range(100)]
+    rows[0] = {**rows[0], "name": "ST样本"}
+    _seed(cfg, rows)
+    old = [
+        {**row, "name": "样本", "fetched_at": datetime(2024, 5, 1, tzinfo=timezone.utc)}
+        for row in rows[:60]
+    ]
+    StagingWriter(cfg.staging_root).write_batch(
+        "instruments", "run-old", "batch-0", pl.DataFrame(old)
+    )
+
+    _, findings = _compact(cfg, "run-old", date(2024, 5, 1))
+
+    published = _published(cfg)
+    first = published.filter(pl.col("symbol") == "600000.SH").row(0, named=True)
+    assert (first["name"], first["fetched_at"]) == ("ST样本", held)
+    # The forty the old list lacks are not counted absent, let alone delisted.
+    assert published["delist_date"].null_count() == 100
+    assert not any(f["check"] == "instruments_delist_pending" for f in findings)
 
 
 def test_partial_instrument_snapshots_do_not_accumulate_delist_evidence(tmp_path):
     cfg = Config(data_root=tmp_path / "data")
-    path = cfg.curated_root / "instruments" / "part-merged.parquet"
-    path.parent.mkdir(parents=True)
     rows = [_instrument(f"600{i:03d}.SH", list_date=date(2000, 1, 1)) for i in range(100)]
-    pl.DataFrame(rows).write_parquet(path)
+    _seed(cfg, rows)
     writer = StagingWriter(cfg.staging_root)
     for day in (date(2024, 6, 27), date(2024, 6, 28)):
         run_id = day.isoformat()
         writer.write_batch("instruments", run_id, "partial", pl.DataFrame(rows[1:]))
-        compact_instruments(
-            cfg.staging_root, cfg.curated_root, run_id, day, allow_delist_inference=False
-        )
-    missing = pl.read_parquet(path).filter(pl.col("symbol") == "600000.SH")
+        _compact(cfg, run_id, day, allow_delist_inference=False)
+    missing = _published(cfg).filter(pl.col("symbol") == "600000.SH")
     assert missing.height == 1
     assert missing["delist_date"][0] is None
 
@@ -142,15 +193,13 @@ def test_compact_instruments_suppresses_delist_when_absent_ratio_exceeds_thresho
     run_id = "run-circuit"
     trade_date = date(2024, 6, 28)
 
-    curated_path = cfg.curated_root / "instruments" / "part-merged.parquet"
-    curated_path.parent.mkdir(parents=True)
     existing_rows = [
         _instrument("600519.SH", list_date=date(2001, 8, 27)),
         _instrument("000001.SZ", list_date=date(1991, 4, 3)),
     ]
     for i in range(8):
         existing_rows.append(_instrument(f"600{i:03d}.SH", list_date=date(2000, 1, 1)))
-    pl.DataFrame(existing_rows).write_parquet(curated_path)
+    _seed(cfg, existing_rows)
 
     writer = StagingWriter(cfg.staging_root)
     writer.write_batch(
@@ -160,13 +209,13 @@ def test_compact_instruments_suppresses_delist_when_absent_ratio_exceeds_thresho
         pl.DataFrame([_instrument("600519.SH", list_date=date(2001, 8, 27))]),
     )
 
-    rows, findings = compact_instruments(cfg.staging_root, cfg.curated_root, run_id, trade_date)
+    rows, findings = _compact(cfg, run_id, trade_date)
     assert rows == 10
     assert len(findings) == 1
     assert findings[0]["check"] == "instruments_delist_suppressed"
     assert findings[0]["severity"] == "error"
 
-    merged = pl.read_parquet(curated_path)
+    merged = _published(cfg)
     absent = merged.filter(pl.col("symbol") == "000001.SZ")
     assert absent.height == 1
     assert absent["delist_date"][0] is None
@@ -174,8 +223,6 @@ def test_compact_instruments_suppresses_delist_when_absent_ratio_exceeds_thresho
 
 def test_compact_instruments_ignores_known_delisted_symbols_for_absence_circuit(tmp_path):
     cfg = Config(data_root=tmp_path / "data")
-    curated_path = cfg.curated_root / "instruments" / "part-merged.parquet"
-    curated_path.parent.mkdir(parents=True)
     existing_rows = [
         _instrument("600519.SH", list_date=date(2001, 8, 27)),
         _instrument("000001.SZ", list_date=date(1991, 4, 3)),
@@ -190,7 +237,7 @@ def test_compact_instruments_ignores_known_delisted_symbols_for_absence_circuit(
             delist_date=date(2002, 6, 14),
         ),
     ]
-    pl.DataFrame(existing_rows).write_parquet(curated_path)
+    _seed(cfg, existing_rows)
 
     writer = StagingWriter(cfg.staging_root)
     writer.write_batch(
@@ -200,16 +247,15 @@ def test_compact_instruments_ignores_known_delisted_symbols_for_absence_circuit(
         pl.DataFrame(existing_rows[:2]),
     )
 
-    rows, findings = compact_instruments(
-        cfg.staging_root,
-        cfg.curated_root,
+    rows, findings = _compact(
+        cfg,
         "run-known-delisted",
         date(2024, 6, 28),
     )
 
     assert rows == 4
     assert findings == []
-    merged = pl.read_parquet(curated_path)
+    merged = _published(cfg)
     assert merged.filter(pl.col("symbol") == "600001.SH")["delist_date"].item() == date(
         2009, 12, 25
     )
@@ -219,9 +265,8 @@ def test_compact_instruments_ignores_known_delisted_symbols_for_absence_circuit(
 
 def test_compact_instruments_removes_padded_subscription_placeholders(tmp_path):
     cfg = Config(data_root=tmp_path / "data")
-    curated_path = cfg.curated_root / "instruments" / "part-merged.parquet"
-    curated_path.parent.mkdir(parents=True)
-    pl.DataFrame(
+    _seed(
+        cfg,
         [
             _instrument("600519.SH"),
             {
@@ -229,8 +274,8 @@ def test_compact_instruments_removes_padded_subscription_placeholders(tmp_path):
                 "name": "认购款\x00\x00",
                 "asset_type": "etf",
             },
-        ]
-    ).write_parquet(curated_path)
+        ],
+    )
 
     writer = StagingWriter(cfg.staging_root)
     writer.write_batch(
@@ -240,16 +285,15 @@ def test_compact_instruments_removes_padded_subscription_placeholders(tmp_path):
         pl.DataFrame([_instrument("600519.SH")]),
     )
 
-    rows, findings = compact_instruments(
-        cfg.staging_root,
-        cfg.curated_root,
+    rows, findings = _compact(
+        cfg,
         "run-padded-placeholder",
         date(2026, 8, 21),
     )
 
     assert rows == 1
     assert findings == []
-    assert pl.read_parquet(curated_path)["symbol"].to_list() == ["600519.SH"]
+    assert _published(cfg)["symbol"].to_list() == ["600519.SH"]
 
 
 def test_compact_instruments_via_step_respects_manifest_gate(tmp_path):
@@ -267,7 +311,7 @@ def test_compact_instruments_via_step_respects_manifest_gate(tmp_path):
     )
 
     step_compact(cfg, trade_date, run_id, {})
-    assert (cfg.curated_root / "instruments" / "part-merged.parquet").exists()
+    assert dataset_files(cfg, "instruments")
 
 
 def test_compact_instruments_removes_stale_siblings(tmp_path):
@@ -281,8 +325,9 @@ def test_compact_instruments_removes_stale_siblings(tmp_path):
         pl.DataFrame([_instrument("600519.SH", list_date=date(2001, 8, 27))]),
     )
 
-    compact_instruments(cfg.staging_root, cfg.curated_root, run_id, date(2024, 6, 28))
-    canonical = cfg.curated_root / "instruments" / "part-merged.parquet"
+    layer = tmp_path / "out" / "curated"
+    compact_instruments(cfg, run_id, date(2024, 6, 28), out_root=layer)
+    canonical = layer / "instruments" / "part-merged.parquet"
     canonical.with_name("part-old.parquet").write_bytes(canonical.read_bytes())
     nested = canonical.parent / ".old-fragments"
     nested.mkdir()
@@ -295,10 +340,10 @@ def test_compact_instruments_removes_stale_siblings(tmp_path):
         pl.DataFrame([_instrument("600519.SH", list_date=date(2001, 8, 27))]),
     )
     compact_instruments(
-        cfg.staging_root,
-        cfg.curated_root,
+        cfg,
         "run-inst-fragments-2",
         date(2024, 6, 29),
+        out_root=layer,
     )
 
     assert [p.name for p in canonical.parent.rglob("*.parquet")] == ["part-merged.parquet"]
@@ -311,15 +356,16 @@ def test_compact_instruments_does_not_rewrite_mutable_file_for_immutable_base_re
     writer = StagingWriter(cfg.staging_root)
     first = _instrument("600519.SH", list_date=date(2001, 8, 27))
     writer.write_batch("instruments", "run-instruments-v1", "batch-0", pl.DataFrame([first]))
+    layer = tmp_path / "out" / "curated"
     changed: list = []
     compact_instruments(
-        cfg.staging_root,
-        cfg.curated_root,
+        cfg,
         "run-instruments-v1",
         date(2024, 6, 28),
         changed_files=changed,
+        out_root=layer,
     )
-    mutable = cfg.curated_root / "instruments" / "part-merged.parquet"
+    mutable = layer / "instruments" / "part-merged.parquet"
     immutable = tmp_path / "immutable"
     immutable.mkdir(parents=True)
     shutil.copy2(mutable, immutable / mutable.name)
@@ -331,12 +377,12 @@ def test_compact_instruments_does_not_rewrite_mutable_file_for_immutable_base_re
     before_mtime = mutable.stat().st_mtime_ns
     second_changed: list = []
     compact_instruments(
-        cfg.staging_root,
-        cfg.curated_root,
+        cfg,
         "run-instruments-v2",
         date(2024, 6, 29),
         changed_files=second_changed,
         base_root=immutable,
+        out_root=layer,
     )
 
     assert second_changed == []
@@ -346,7 +392,8 @@ def test_compact_instruments_does_not_rewrite_mutable_file_for_immutable_base_re
 
 def test_compact_instruments_preserves_rows_from_nested_legacy_fragments(tmp_path):
     cfg = Config(data_root=tmp_path / "data")
-    root = cfg.curated_root / "instruments"
+    layer = tmp_path / "out" / "curated"
+    root = layer / "instruments"
     root.mkdir(parents=True)
     pl.DataFrame([_instrument("600519.SH")]).write_parquet(root / "part-merged.parquet")
     nested = root / ".old-fragments"
@@ -362,10 +409,10 @@ def test_compact_instruments_preserves_rows_from_nested_legacy_fragments(tmp_pat
     )
 
     compact_instruments(
-        cfg.staging_root,
-        cfg.curated_root,
+        cfg,
         "run-legacy-fragments",
         date(2024, 6, 28),
+        out_root=layer,
     )
 
     merged = pl.read_parquet(root / "part-merged.parquet")
@@ -386,6 +433,14 @@ def test_audit_emits_instruments_delist_suppressed_error(tmp_path):
     for i in range(9):
         existing_rows.append(_instrument(f"600{i:03d}.SH", list_date=date(2000, 1, 1)))
     pl.DataFrame(existing_rows).write_parquet(curated_path)
+    commit_tree(
+        RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root),
+        "instruments",
+        run_id="seed",
+        changed_files=[curated_path],
+        schema_version=1,
+        contract_fingerprint="seed",
+    )
 
     writer = StagingWriter(cfg.staging_root)
     writer.write_batch(
@@ -455,7 +510,7 @@ def test_symbol_universe_ignores_padded_subscription_placeholders(tmp_path):
 
 
 def test_tdx_instrument_frame_marks_cdr_asset_type():
-    from cnequity.adapters.tdx_protocol.client import _filter_instrument_frame
+    from cnequity.datasets.instruments.tdx import _filter_instrument_frame
 
     pdf = pl.DataFrame({"code": ["600519", "689009"], "name": ["Moutai", "Ninebot"]})
     out = _filter_instrument_frame(pdf, "SH")
@@ -464,7 +519,7 @@ def test_tdx_instrument_frame_marks_cdr_asset_type():
 
 
 def test_tdx_instrument_frame_rejects_malformed_codes():
-    from cnequity.adapters.tdx_protocol.client import _filter_instrument_frame
+    from cnequity.datasets.instruments.tdx import _filter_instrument_frame
 
     out = _filter_instrument_frame(
         pl.DataFrame(
@@ -482,7 +537,7 @@ def test_tdx_instrument_frame_rejects_non_numeric_code_with_valid_prefix():
     # "60abcd" starts with the SH "60" prefix but is not a clean 6-digit code —
     # regression test for a mask that ANDed the digit-validity check with a
     # literal False, silently disabling it while still passing prefix-only cases.
-    from cnequity.adapters.tdx_protocol.client import _filter_instrument_frame
+    from cnequity.datasets.instruments.tdx import _filter_instrument_frame
 
     out = _filter_instrument_frame(
         pl.DataFrame({"code": ["60abcd", "600519"], "name": ["bad", "Moutai"]}),
@@ -492,11 +547,14 @@ def test_tdx_instrument_frame_rejects_non_numeric_code_with_valid_prefix():
 
 
 def test_tdx_instrument_frame_marks_etf_asset_type():
-    from cnequity.adapters.tdx_protocol.client import _filter_instrument_frame
+    from cnequity.datasets.instruments.tdx import _filter_instrument_frame
 
     sh_out = _filter_instrument_frame(
         pl.DataFrame(
-            {"code": ["600519", "510300", "588000"], "name": ["Moutai", "HS300", "STAR50"]}
+            {
+                "code": ["600519", "510300", "588000", "551000", "551001", "506001", "508001"],
+                "name": ["Moutai", "HS300", "STAR50", "BondETF", "BondETF", "StarLOF", "REIT"],
+            }
         ),
         "SH",
     )
@@ -510,12 +568,15 @@ def test_tdx_instrument_frame_marks_etf_asset_type():
         "600519.SH": "stock",
         "510300.SH": "etf",
         "588000.SH": "etf",
+        "551000.SH": "etf",
+        "506001.SH": "etf",
+        "508001.SH": "etf",
     }
     assert sz_types == {"000001.SZ": "stock", "159915.SZ": "etf"}
 
 
 def test_tdx_instrument_frame_rejects_unlisted_pre_close_sentinel():
-    from cnequity.adapters.tdx_protocol.client import _filter_instrument_frame
+    from cnequity.datasets.instruments.tdx import _filter_instrument_frame
 
     sentinel = 5.877471754111438e-39
     out = _filter_instrument_frame(
@@ -533,155 +594,24 @@ def test_tdx_instrument_frame_rejects_unlisted_pre_close_sentinel():
 
 
 def test_enrich_instrument_list_dates_fills_nulls(tmp_path, monkeypatch):
-    from cnequity.adapters.eastmoney import instruments as em_inst
+    from cnequity.datasets.instruments import list_dates as em_inst
 
     cfg = Config(data_root=tmp_path / "data", sources={"eastmoney": True})
     df = pl.DataFrame([_instrument("600519.SH")])
 
     monkeypatch.setattr(
-        em_inst,
-        "fetch_list_date_map",
-        lambda **kwargs: {"600519.SH": date(2001, 8, 27)},
+        em_inst, "_baostock_list_dates", lambda *a, **k: {"600519.SH": date(2001, 8, 27)}
     )
 
     enriched = em_inst.enrich_instrument_list_dates(cfg, df)
     assert enriched["list_date"][0] == date(2001, 8, 27)
 
 
-def test_fetch_list_date_map_closes_owned_client_on_success(monkeypatch):
-    from cnequity.adapters.eastmoney import instruments as em_inst
-
-    class _Client:
-        closed = False
-
-        def close(self):
-            self.closed = True
-
-    created: list[_Client] = []
-
-    def _factory(**kwargs):
-        client = _Client()
-        created.append(client)
-        return client
-
-    monkeypatch.setattr(em_inst, "EastMoneyClient", _factory)
-    monkeypatch.setattr(
-        em_inst,
-        "fetch_clist_pages",
-        lambda client, fields, fs=None: [{"f12": "600519", "f13": 1, "f26": "20010827"}],
-    )
-    assert em_inst.fetch_list_date_map() == {"600519.SH": date(2001, 8, 27)}
-    assert created[0].closed is True
-
-
-def test_fetch_list_date_map_infers_exchange_when_clist_market_is_missing(monkeypatch):
-    from cnequity.adapters.eastmoney import instruments as em_inst
-
-    monkeypatch.setattr(
-        em_inst,
-        "fetch_clist_pages",
-        lambda client, fields, fs=None: [
-            {"f12": "600519", "f13": 0, "f26": "20010827"},
-            {"f12": "000001", "f13": "0", "f26": "19910403"},
-            {"f12": "920001", "f13": "bad", "f26": "20240701"},
-        ],
-    )
-    assert em_inst.fetch_list_date_map(client=object()) == {
-        "600519.SH": date(2001, 8, 27),
-        "000001.SZ": date(1991, 4, 3),
-        "920001.BJ": date(2024, 7, 1),
-    }
-
-
-def test_fetch_list_date_map_skips_nonfinite_list_date(monkeypatch):
-    from cnequity.adapters.eastmoney import instruments as em_inst
-
-    monkeypatch.setattr(
-        em_inst,
-        "fetch_clist_pages",
-        lambda client, fields, fs=None: [
-            {"f12": "600519", "f13": 1, "f26": "inf"},
-            {"f12": "000001", "f13": 0, "f26": "19910403"},
-        ],
-    )
-
-    assert em_inst.fetch_list_date_map(client=object()) == {
-        "000001.SZ": date(1991, 4, 3),
-    }
-
-
-def test_fetch_list_date_map_skips_invalid_eight_digit_date(monkeypatch):
-    from cnequity.adapters.eastmoney import instruments as em_inst
-
-    monkeypatch.setattr(
-        em_inst,
-        "fetch_clist_pages",
-        lambda client, fields, fs=None: [
-            {"f12": "600519", "f13": 1, "f26": "20241340"},
-            {"f12": "000001", "f13": 0, "f26": "19910403"},
-        ],
-    )
-
-    assert em_inst.fetch_list_date_map(client=object()) == {
-        "000001.SZ": date(1991, 4, 3),
-    }
-
-
-def test_fetch_list_date_map_includes_etf_board(monkeypatch):
-    from cnequity.adapters.eastmoney import instruments as em_inst
-
-    def _pages(client, fields, fs=None):
-        if "MK" in (fs or ""):
-            return [{"f12": "588200", "f13": 1, "f26": "20221026"}]
-        return [{"f12": "600519", "f13": 1, "f26": "20010827"}]
-
-    monkeypatch.setattr(em_inst, "fetch_clist_pages", _pages)
-    assert em_inst.fetch_list_date_map(client=object()) == {
-        "600519.SH": date(2001, 8, 27),
-        "588200.SH": date(2022, 10, 26),
-    }
-
-
-def test_symbol_from_clist_etf_infers_exchange_from_prefix():
-    from cnequity.adapters.eastmoney import common as em_common
-
-    assert em_common.symbol_from_clist_etf("588200", 0) == "588200.SH"
-    assert em_common.symbol_from_clist_etf("159915", 0) == "159915.SZ"
-    assert em_common.symbol_from_clist_etf("600519", 1) is None
-
-
-def test_fetch_list_date_map_closes_owned_client_on_error(monkeypatch):
-    from cnequity.adapters.eastmoney import instruments as em_inst
-
-    class _Client:
-        closed = False
-
-        def close(self):
-            self.closed = True
-
-    created: list[_Client] = []
-
-    def _factory(**kwargs):
-        client = _Client()
-        created.append(client)
-        return client
-
-    monkeypatch.setattr(em_inst, "EastMoneyClient", _factory)
-
-    def _boom(client, fields, fs=None):
-        raise RuntimeError("clist failed")
-
-    monkeypatch.setattr(em_inst, "fetch_clist_pages", _boom)
-    with pytest.raises(RuntimeError, match="clist failed"):
-        em_inst.fetch_list_date_map()
-    assert created[0].closed is True
-
-
 def test_tdx_instrument_frame_strips_fixed_width_name_padding():
     # TDX serves names in a fixed-width field padded with NULs. Left in, they
     # reach curated ("C格林\x00\x00\x00") and silently break every equality,
     # join and display on the column — 1,718 stored rows carried them.
-    from cnequity.adapters.tdx_protocol.client import _filter_instrument_frame
+    from cnequity.datasets.instruments.tdx import _filter_instrument_frame
 
     out = _filter_instrument_frame(
         pl.DataFrame(
@@ -748,7 +678,8 @@ def test_absence_does_not_delist_a_security_that_never_traded(tmp_path, pending_
     writer = StagingWriter(staging)
     for run, day in (("run-nt-1", date(2026, 9, 10)), ("run-nt-2", date(2026, 9, 11))):
         writer.write_batch("instruments", run, "batch-0", pl.DataFrame(filler))
-        compact_instruments(staging, curated, run, day)
+        # A scratch layer, not a lake: each run merges into what the last one wrote.
+        compact_instruments(Config(data_root=tmp_path), run, day, out_root=curated)
 
     out = pl.read_parquet(curated / "instruments" / "part-merged.parquet")
     marks = dict(zip(out["symbol"].to_list(), out["delist_date"].to_list(), strict=True))
@@ -769,9 +700,8 @@ def test_a_relisted_symbol_drops_the_inferred_delist_date_that_predates_it(tmp_p
     happened.
     """
     cfg = Config(data_root=tmp_path / "data")
-    curated_path = cfg.curated_root / "instruments" / "part-merged.parquet"
-    curated_path.parent.mkdir(parents=True)
-    pl.DataFrame(
+    _seed(
+        cfg,
         [
             # Buried by a prior run while it had no listing date of its own.
             _instrument("159025.SZ", list_date=None, delist_date=date(2026, 9, 1)),
@@ -782,8 +712,8 @@ def test_a_relisted_symbol_drops_the_inferred_delist_date_that_predates_it(tmp_p
             # A genuine retirement: listed first, delisted after.
             _instrument("600001.SH", list_date=date(2000, 1, 1), delist_date=date(2026, 9, 1)),
             _instrument("600519.SH", list_date=date(2001, 8, 27)),
-        ]
-    ).write_parquet(curated_path)
+        ],
+    )
 
     StagingWriter(cfg.staging_root).write_batch(
         "instruments",
@@ -798,9 +728,9 @@ def test_a_relisted_symbol_drops_the_inferred_delist_date_that_predates_it(tmp_p
         ),
     )
 
-    compact_instruments(cfg.staging_root, cfg.curated_root, "run-relist", date(2026, 9, 15))
+    _compact(cfg, "run-relist", date(2026, 9, 15))
 
-    merged = pl.read_parquet(curated_path)
+    merged = _published(cfg)
     relisted = merged.filter(pl.col("symbol") == "159025.SZ").to_dicts()[0]
     assert relisted["list_date"] == date(2026, 9, 14)
     assert relisted["delist_date"] is None, "a live listing refutes the earlier inference"
@@ -821,7 +751,7 @@ def test_a_relisted_symbol_drops_the_inferred_delist_date_that_predates_it(tmp_p
 
 
 def test_tdx_fund_codes_distinguish_trade_codes_from_normal_named_subscription_codes():
-    from cnequity.adapters.tdx_protocol.client import _filter_instrument_frame
+    from cnequity.datasets.instruments.tdx import _filter_instrument_frame
 
     frame = pl.DataFrame(
         {
@@ -845,11 +775,11 @@ def test_existing_normal_named_etf_auxiliary_codes_do_not_enter_capture_scope(tm
     frame = pl.DataFrame(rows)
     frame.write_parquet(root / "part-merged.parquet")
     assert set(load_symbols(cfg)) == {"530060.SH", "159915.SZ"}
-    from cnequity.storage.instruments import _strip_subscription_placeholders
+    from cnequity.storage.instruments import without_subscription_placeholders
 
     # Remove existing stubs before lifecycle comparison, so absence from the
     # next vendor roster cannot manufacture a delisting event for them.
-    assert set(_strip_subscription_placeholders(frame)["symbol"]) == {"530060.SH", "159915.SZ"}
+    assert set(without_subscription_placeholders(frame)["symbol"]) == {"530060.SH", "159915.SZ"}
 
 
 def test_inferred_delist_date_is_the_last_bar_before_the_first_absence(tmp_path):
@@ -891,8 +821,133 @@ def test_inferred_delist_date_is_the_last_bar_before_the_first_absence(tmp_path)
     writer = StagingWriter(staging)
     for run, day in (("run-1", date(2026, 10, 19)), ("run-2", date(2026, 10, 20))):
         writer.write_batch("instruments", run, "batch-0", pl.DataFrame(filler))
-        compact_instruments(staging, curated, run, day)
+        # A scratch layer, not a lake: each run merges into what the last one wrote.
+        compact_instruments(Config(data_root=tmp_path), run, day, out_root=curated)
 
     out = pl.read_parquet(curated / "instruments" / "part-merged.parquet")
     marks = dict(zip(out["symbol"].to_list(), out["delist_date"].to_list(), strict=True))
     assert marks["601059.SH"] == date(2026, 10, 16)
+
+
+def test_only_trades_after_an_inferred_beijing_exit_reopen_the_stock(tmp_path):
+    from cnequity.quality.planned_coverage import BarUniverse
+    from cnequity.steps.reference import _delisted_instruments
+    from cnequity.storage.instruments import reconcile_beijing_delistings
+
+    cfg = Config(data_root=tmp_path / "data")
+    retired, later = date(2024, 6, 26), date(2024, 6, 27)
+    symbols = ["920001.BJ", "920002.BJ", "920003.BJ", "920004.BJ", "600000.SH"]
+    rows = [
+        {
+            **_instrument(s, list_date=date(2024, 1, 1), delist_date=retired),
+            "source": "baostock" if s == symbols[2] else "bse",
+        }
+        for s in symbols
+    ]
+    _seed(cfg, rows)
+    publish_rows(
+        cfg,
+        "daily_bars",
+        pl.DataFrame(
+            [
+                {
+                    "symbol": s,
+                    "trade_date": retired if s == symbols[3] else later,
+                    "volume": 0 if s == symbols[1] else 20,
+                    "close": 10.0,
+                    **_prov("sina"),
+                }
+                for s in symbols
+            ]
+        ),
+    )
+    held = _published(cfg)
+    assert reconcile_beijing_delistings(cfg, held, through=retired).equals(held)
+    assert instrument_metadata(cfg).filter(pl.col("delist_date").is_null())["symbol"].to_list() == [
+        symbols[0]
+    ]
+    assert set(_delisted_instruments(cfg)["symbol"]) == set(symbols[1:])
+    universe = BarUniverse(cfg)
+    members = universe.members("daily_bars", retired, later)
+    assert members.filter(pl.col("entity") == symbols[0])["last"].item() is None
+    prior = universe.members("daily_bars", retired, retired)
+    assert prior.filter(pl.col("entity") == symbols[0])["last"].item() < retired
+
+    # An outage can leave the corrected row absent from staging altogether.
+    StagingWriter(cfg.staging_root).write_batch(
+        "instruments", "carry", "batch", pl.DataFrame(rows[1:])
+    )
+    _, findings = _compact(cfg, "carry", later, allow_delist_inference=False)
+    assert findings[0]["evidence"] == [
+        {"symbol": symbols[0], "delist_date": str(retired), "trade_date": str(later)}
+    ]
+    assert _published(cfg).filter(pl.col("delist_date").is_null())["symbol"].to_list() == [
+        symbols[0]
+    ]
+
+
+def test_bar_plan_does_not_reuse_a_different_fund_scope(tmp_path):
+    from cnequity.quality.planned_coverage import gap_keys
+
+    day = date(2024, 6, 27)
+    cfg = Config(data_root=tmp_path / "data")
+    funds = Config(data_root=cfg.data_root, ingest_listed_funds=True)
+    _seed(
+        cfg,
+        [
+            _instrument("600000.SH", list_date=day),
+            {**_instrument("510300.SH", list_date=day), "asset_type": "etf"},
+        ],
+    )
+    assert gap_keys(cfg, "daily_bars", day) == [("600000.SH", day)]
+    assert gap_keys(funds, "daily_bars", day) == [("510300.SH", day), ("600000.SH", day)]
+
+
+def test_thin_fund_last_bar_does_not_end_its_listing(tmp_path):
+    """The first absent snapshot bounds a fund's listing, after confirmation."""
+    cfg = Config(data_root=tmp_path)
+    root = cfg.curated_root / "instruments"
+    root.mkdir(parents=True)
+    filler = [_instrument(f"6011{i:02d}.SH") for i in range(60)]
+    fund = {**_instrument("159915.SZ", list_date=date(2023, 1, 1)), "asset_type": "etf"}
+    pl.DataFrame([*filler, fund]).write_parquet(root / "part-merged.parquet")
+    last = date(2024, 6, 3)
+    part = cfg.curated_root / "daily_bars" / f"trade_date={last}"
+    part.mkdir(parents=True)
+    pl.DataFrame(
+        {"symbol": [fund["symbol"]], "trade_date": [last], "close": [1.01], "volume": [20]}
+    ).write_parquet(part / "part-merged.parquet")
+    writer = StagingWriter(cfg.staging_root)
+    first = date(2024, 6, 13)
+    for i, day in enumerate([first, first, date(2024, 6, 14)]):
+        run = f"fund-{i}"
+        writer.write_batch("instruments", run, "batch-0", pl.DataFrame(filler))
+        compact_instruments(cfg, run, day, out_root=cfg.curated_root)
+        names = pl.read_parquet(root / "part-merged.parquet")
+        retired = names.filter(pl.col("symbol") == fund["symbol"])["delist_date"].item()
+        assert retired == (first if i == 2 else None)
+
+
+def test_daily_plan_honours_a_verified_zero_without_accepting_ordinary_empties(
+    tmp_path, monkeypatch
+):
+    from datetime import UTC, datetime
+
+    from cnequity.quality import planned_coverage as planner
+    from cnequity.storage.fund_no_print import DUAL_ZERO_RUN
+
+    day = date(2024, 6, 27)
+    cfg = Config(data_root=tmp_path / "data", ingest_listed_funds=True)
+    symbols = ["510300.SH", "510500.SH"]
+    _seed(cfg, [{**_instrument(s, list_date=day), "asset_type": "etf"} for s in symbols])
+    assert planner.gap_keys(cfg, "daily_bars", day) == [(s, day) for s in symbols]
+
+    class ClosingTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2024, 6, 27, 9, tzinfo=UTC).astimezone(tz)
+
+    monkeypatch.setattr(planner, "datetime", ClosingTime)
+    for symbol, tag in zip(symbols, [DUAL_ZERO_RUN, "step:no_trade"], strict=True):
+        planner.record_cell_answers(cfg, "daily_bars", [(str(day), symbol)], run=tag)
+    assert planner.gap_keys(cfg, "daily_bars", day) == [(symbols[1], day)]

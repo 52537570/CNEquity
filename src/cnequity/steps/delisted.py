@@ -27,6 +27,7 @@ import logging
 import os
 import shutil
 import tempfile
+import time
 from collections import Counter
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -37,16 +38,10 @@ import httpx
 import polars as pl
 
 from cnequity.config import Config
-from cnequity.domain.canonical import dedupe_lazy_by_primary_key
-from cnequity.domain.rate_limit import (
-    sina_retry,
-)
 from cnequity.domain.symbols import is_cdr_symbol, issued_code_space, parse_symbol
+from cnequity.meta_layout import SOURCE_CACHE  # noqa: E402
 from cnequity.quality.delisted_coverage import (
     _bar_spans as _bar_spans,
-)
-from cnequity.quality.delisted_coverage import (
-    _identity_evidence_path as _identity_evidence_path,
 )
 from cnequity.quality.delisted_coverage import (
     _in_historical_universe as _in_historical_universe,
@@ -55,16 +50,10 @@ from cnequity.quality.delisted_coverage import (
     _known_listing_dates as _known_listing_dates,
 )
 from cnequity.quality.delisted_coverage import (
-    _read_catalog as _read_catalog,
-)
-from cnequity.quality.delisted_coverage import (
     _reference_date as _reference_date,
 )
 from cnequity.quality.delisted_coverage import (
     _verified_suspended_windows as _verified_suspended_windows,
-)
-from cnequity.quality.delisted_coverage import (
-    catalog_path as catalog_path,
 )
 from cnequity.quality.delisted_coverage import (
     classify_catalog as classify_catalog,
@@ -84,15 +73,34 @@ from cnequity.quality.delisted_coverage import (
 from cnequity.quality.delisted_coverage import (
     renamed_symbols as renamed_symbols,
 )
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 from cnequity.query.universe import coverage_end_date
+from cnequity.sources.sina import sina_retry
 from cnequity.steps.common import (
     instrument_metadata,
     is_trading_day,
     load_curated_instruments,
     load_symbols,
 )
-from cnequity.storage.atomic import replace_with_retry
+from cnequity.storage.delisting_evidence import (
+    _evidence_frame as _evidence_frame,
+)
+from cnequity.storage.delisting_evidence import (
+    _identity_evidence_path as _identity_evidence_path,
+)
+from cnequity.storage.delisting_evidence import (
+    catalog_path as catalog_path,
+)
+from cnequity.storage.delisting_evidence import (
+    publish_delisting_evidence as publish_delisting_evidence,
+)
+from cnequity.storage.delisting_evidence import (
+    read_catalog as _read_catalog,
+)
+from cnequity.storage.instruments import without_subscription_placeholders
 from cnequity.storage.read_context import ReadContext
+from cnequity.storage.revisions import sha256_file
+from equitylake_core.files import replace_with_retry
 
 logger = logging.getLogger(__name__)
 
@@ -168,14 +176,6 @@ def _run_sina_with_retry(
     )
 
 
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 # A code the vendor still quotes close to the market's latest session is
 # trading, not delisted — it is simply absent from `instruments`. The sweep
 # cannot tell the two apart from "has data", and the whole BJ board turned out
@@ -236,7 +236,7 @@ def discover_delisted(
     left pending, so a transient outage never gets misfiled as "never issued" —
     that misfiling would silently and permanently shrink the universe.
     """
-    from cnequity.adapters.sina.bars import symbol_exists
+    from cnequity.datasets.daily_bars.sina import symbol_exists
 
     default_probe = probe is None
     probe = probe or (lambda sym, client: symbol_exists(sym, client=client, config=config))
@@ -287,6 +287,7 @@ def discover_delisted(
                 )
 
     _write_catalog(config, catalog)
+    publish_delisting_evidence(config)
     result.remaining = len(pending_codes(config))
     logger.info(
         "delisted discovery: probed=%d delisted=%d never_issued=%d failed=%d remaining=%d",
@@ -301,41 +302,26 @@ def discover_delisted(
 
 # --- ingest -----------------------------------------------------------------
 
-_INGESTED_STATE = "delisted_ingested"
 _RECOVERY_EVIDENCE_VERSION = 2
 _RECOVERY_CLAIM = "delisted_daily_bars_recovery"
 _IDENTITY_EVIDENCE_VERSION = 1
 _IDENTITY_CLAIM = "delisted_security_identity"
 # Stage every N symbols so a long sweep that dies keeps what it already fetched.
 _INGEST_CHUNK = 50
+# The recovery sweep asks once per symbol, then once more, after a pause, for
+# whatever got no answer. Either round ends early when this many symbols in a
+# row get none: the source is down, and each further one costs a full timeout.
+_SWEEP_ROUNDS = 2
+_SWEEP_ROUND_PAUSE_SECONDS = 10.0
+_SWEEP_NO_ANSWER_LIMIT = 5
+_SWEEP_TIMEOUT_SECONDS = 10.0
+_NO_ANSWER_REASONS = frozenset({"source_transient", "source_unavailable"})
 
 
 def _recovery_symbol_hash(symbols: list[str] | set[str]) -> str:
     return hashlib.sha256(
         json.dumps(sorted(set(symbols)), separators=(",", ":")).encode("utf-8")
     ).hexdigest()
-
-
-def _ingested_symbols(config: Config) -> set[str]:
-    path = config.meta_root / "state" / f"{_INGESTED_STATE}.json"
-    if not path.exists():
-        return set()
-    return set(json.loads(path.read_text(encoding="utf-8")).get("completed", []))
-
-
-def _mark_ingested(config: Config, symbols: list[str]) -> None:
-    path = config.meta_root / "state" / f"{_INGESTED_STATE}.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    completed = sorted(_ingested_symbols(config) | set(symbols))
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"completed": completed}, handle, indent=2)
-        replace_with_retry(tmp, path)
-    except Exception:
-        with suppress(OSError):
-            os.unlink(tmp)
-        raise
 
 
 def _asset_type(symbol: str) -> str:
@@ -356,8 +342,8 @@ def delisted_symbols_in_window(config: Config, start: date) -> list[str]:
     backtest over it, so fetching its history would be pure cost.
     """
     catalog = load_delisted_catalog(config)
-    already = _ingested_symbols(config)
-    return sorted(s for s, last in catalog.items() if last >= start and s not in already)
+    in_window = {s for s, last in catalog.items() if last >= start}
+    return sorted(in_window - _history_already_in_the_lake(config, in_window, start))
 
 
 def write_delisted_identity_evidence(config: Config, delisted: pl.DataFrame) -> Path:
@@ -398,6 +384,7 @@ def write_delisted_identity_evidence(config: Config, delisted: pl.DataFrame) -> 
         if not history.exists():
             history.write_bytes(previous)
     _write_json_atomic(path, payload)
+    publish_delisting_evidence(config)
     return path
 
 
@@ -467,7 +454,7 @@ def _recovery_scope(start: date, end: date, targets: dict[str, dict[str, str]]) 
 def _recovery_checkpoint_path(config: Config, scope_id: str) -> Path:
     return (
         config.meta_root
-        / "state"
+        / SOURCE_CACHE
         / _RECOVERY_CLAIM
         / f"v{_RECOVERY_EVIDENCE_VERSION}"
         / f"{scope_id}.json"
@@ -523,7 +510,7 @@ def _publish_recovery_receipt(config: Config, checkpoint: dict) -> Path:
             missing.append(symbol)
     if missing:
         raise ValueError(
-            f"cannot publish delisted recovery before {len(missing)} symbol(s) reach curated storage"
+            f"cannot publish delisted recovery before {len(missing)} symbol(s) are published"
         )
     payload = {
         "schema_version": 2,
@@ -542,7 +529,7 @@ def _publish_recovery_receipt(config: Config, checkpoint: dict) -> Path:
 
 def publish_delisted_receipts_for_compacted_run(config: Config, run_id: str) -> list[Path]:
     """Publish recovery authority only after the completing run was compacted."""
-    root = config.meta_root / "state" / _RECOVERY_CLAIM / f"v{_RECOVERY_EVIDENCE_VERSION}"
+    root = config.meta_root / SOURCE_CACHE / _RECOVERY_CLAIM / f"v{_RECOVERY_EVIDENCE_VERSION}"
     if not root.exists():
         return []
     published: list[Path] = []
@@ -610,9 +597,7 @@ def _zero_volume_prefixes(
     explicit zero-volume row for every exchange session in the prefix. A
     zero-only pre-IPO quote or a missing session cannot satisfy this proof.
     """
-    from cnequity.query.parquet_scan import scan_parquet_root
     from cnequity.steps.common import list_trading_dates
-    from cnequity.storage.read_context import read_root
 
     listings = _known_listing_dates(config)
     candidates = {
@@ -625,14 +610,13 @@ def _zero_volume_prefixes(
     }
     if not candidates:
         return set()
-    rows = scan_parquet_root(
-        read_root(config, "daily_bars"),
+    rows = scan_dataset(
+        config,
+        "daily_bars",
         partition_col="trade_date",
         start=min(lo for lo, _ in candidates.values()),
         end=max(spans[symbol][0] for symbol in candidates),
         symbols=sorted(candidates),
-        dataset="daily_bars",
-        committed=False,
     )
     if "volume" not in rows.collect_schema():
         return set()
@@ -666,12 +650,19 @@ def _delisted_history_starts(config: Config, symbols: set[str], start: date) -> 
     """A closed-day window or later IPO owes bars from its first session."""
     from datetime import timedelta
 
+    from cnequity.domain.market_time import shanghai_today
     from cnequity.steps.common import list_trading_dates
 
     listings = _known_listing_dates(config)
     starts = {symbol: max(start, listings.get(symbol, start)) for symbol in symbols}
+    today = shanghai_today()
     for floor in set(starts.values()):
-        sessions = list_trading_dates(config, floor, floor + timedelta(days=31))
+        # No bar is owed after today, and asking past it ran off the holiday
+        # table every December of its last year (#75's twin).
+        horizon = min(floor + timedelta(days=31), today)
+        if horizon < floor:
+            continue
+        sessions = list_trading_dates(config, floor, horizon)
         if sessions:
             first = min(sessions)
             starts = {
@@ -768,6 +759,22 @@ def delisted_recovery_covers(
     return False
 
 
+def unrecovered_delisted_symbols(
+    config: Config, start: date, end: date, targets: dict[str, dict[str, str]]
+) -> list[str]:
+    """Of a recovery's *targets*, the names whose bars are still missing.
+
+    The checkpoint names what the sweep left unresolved; the lake has the last
+    word, because another command may have filled a name since.
+    """
+    checkpoint = _load_recovery_checkpoint(config, _recovery_scope(start, end, targets))
+    owed = set(checkpoint.get("unresolved_symbols", []))
+    owed -= _history_already_in_the_lake(config, owed, start)
+    if not owed or delisted_recovery_covers(config, start, end, sorted(owed)):
+        return []
+    return sorted(owed)
+
+
 def _instruments_rows(config: Config, spans: dict[str, tuple[date | None, date]]) -> pl.DataFrame:
     """instruments rows for the recovered names, unioned with the live snapshot.
 
@@ -802,7 +809,7 @@ def _instruments_rows(config: Config, spans: dict[str, tuple[date | None, date]]
     if live is None:
         return recovered
     live = live.drop(["source", "data_version", "fetched_at"], strict=False)
-    live = _strip_subscription_placeholders(live)
+    live = without_subscription_placeholders(live)
     # Fill null list/delist dates on live rows from the recovery spans before
     # the unique — otherwise a prior repair that wrote delist_date with a null
     # list_date (no bars yet) permanently shadows the bar-derived list_date
@@ -950,7 +957,7 @@ def delisted_catalog_reconciliation_report(config: Config, *, sample: int = 15, 
 def reconcile_delisted_catalog(config: Config, *, sample: int = 15, probe=None) -> dict:
     """Apply only high-confidence terminal corrections with backup and receipt."""
     from cnequity.orchestrator.manifest import Manifest
-    from cnequity.orchestrator.run_lock import run_lock
+    from equitylake_core.runs import run_lock
 
     with run_lock(config.meta_root, "delisted_catalog_reconciliation"):
         running = [
@@ -973,17 +980,23 @@ def reconcile_delisted_catalog(config: Config, *, sample: int = 15, probe=None) 
         if not source.exists():
             raise RuntimeError("delisted catalogue does not exist")
 
-        backup = config.meta_root / "state" / "history" / f"delisted_catalog-{stamp}.json"
+        backup = (
+            config.meta_root
+            / SOURCE_CACHE
+            / "delisted_catalog_history"
+            / f"delisted_catalog-{stamp}.json"
+        )
         backup.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, backup)
-        before_sha256 = _file_sha256(backup)
+        before_sha256 = sha256_file(backup)
 
         payload = _read_catalog(config)
         for correction in corrections:
             payload["delisted"][correction["symbol"]] = correction["proposed_last_traded"]
         payload["last_reconciled_at"] = now.isoformat()
         _write_catalog(config, payload)
-        after_sha256 = _file_sha256(source)
+        publish_delisting_evidence(config)
+        after_sha256 = sha256_file(source)
 
         receipt = {
             **report,
@@ -999,15 +1012,6 @@ def reconcile_delisted_catalog(config: Config, *, sample: int = 15, probe=None) 
         )
         _write_json_atomic(receipt_path, receipt)
         return {**receipt, "receipt": str(receipt_path)}
-
-
-def _strip_subscription_placeholders(df: pl.DataFrame) -> pl.DataFrame:
-    from cnequity.domain.symbols import is_subscription_placeholder
-
-    if df.is_empty() or "name" not in df.columns:
-        return df
-    keep = [not is_subscription_placeholder(n) for n in df["name"].to_list()]
-    return df.filter(pl.Series(keep))
 
 
 def repair_delisted_instruments(
@@ -1037,14 +1041,15 @@ def repair_delisted_instruments(
     # carry no delist_date (or no instruments row at all). Same structural
     # tell the survivorship audit uses.
     retired_orphans: list[str] = []
-    bars_root = config.curated_root / "daily_bars"
-    lake_last = coverage_end_date(config, "daily_bars") if bars_root.exists() else None
+
+    lake_last = (
+        coverage_end_date(config, "daily_bars") if has_dataset(config, "daily_bars") else None
+    )
     if lake_last is not None:
         cutoff = lake_last - timedelta(days=RETIRED_GAP_DAYS)
-        from cnequity.query.parquet_scan import scan_parquet_root
 
-        bars = scan_parquet_root(
-            bars_root, partition_col="trade_date", hive=False, traded_only=True
+        bars = scan_dataset(
+            config, "daily_bars", partition_col="trade_date", hive=False, traded_only=True
         )
         last_bars = (
             bars.group_by("symbol")
@@ -1073,9 +1078,12 @@ def repair_delisted_instruments(
                 "symbol", "last_bar"
             )
             tail_counts = (
-                dedupe_lazy_by_primary_key(
-                    scan_parquet_root(bars_root, partition_col="trade_date", hive=False),
+                scan_dataset(
+                    config,
                     "daily_bars",
+                    partition_col="trade_date",
+                    hive=False,
+                    canonical="daily_bars",
                 )
                 .filter(pl.col("symbol").is_in(candidates))
                 .join(last_bar_by_symbol.lazy(), on="symbol", how="inner")
@@ -1107,16 +1115,11 @@ def repair_delisted_instruments(
             instrument_spans[symbol] = (None, catalog[symbol])
 
     instruments = _instruments_rows(config, instrument_spans)
-    instruments = _strip_subscription_placeholders(instruments)
+    instruments = without_subscription_placeholders(instruments)
     rows_written = 0
     if not instruments.is_empty():
         out = write_fetched(config, run_id, "instruments", instruments, source="sina")
         rows_written = int(out.get("rows_written", 0))
-
-    # Symbols whose bars are already in the lake need no sina re-fetch.
-    already_haved = sorted(s for s in catalog if s in spans)
-    if already_haved:
-        _mark_ingested(config, already_haved)
 
     still_need_bars = sorted(s for s in catalog if s not in spans)
     result = {
@@ -1127,7 +1130,6 @@ def repair_delisted_instruments(
         "from_orphan_bars": len(retired_orphans),
         "with_bars": len(spans),
         "instruments_spans": len(instrument_spans),
-        "marked_ingested": len(already_haved),
         "still_need_bars": still_need_bars,
     }
     if still_need_bars:
@@ -1154,7 +1156,7 @@ def backfill_delisted_bars(
     ``delisted_ingested`` marker is not completion authority because it was not
     window-scoped and marked empty fetches done.
     """
-    from cnequity.adapters.sina.bars import fetch_daily_bars_sina, symbol_exists
+    from cnequity.datasets.daily_bars.sina import fetch_daily_bars_sina, symbol_exists
     from cnequity.steps.http_common import write_fetched
 
     end = end or _reference_date(config)
@@ -1227,6 +1229,7 @@ def backfill_delisted_bars(
     # A pre-window terminal probe is terminal evidence too: retrying it on
     # every run defeats the scoped checkpoint and wastes a provider request.
     todo = sorted(dedicated - set(recovered_spans) - expected_no_data)
+    catalog_changed = False
     if not targets:
         checkpoint["status"] = "complete"
         checkpoint["completion_run_id"] = run_id
@@ -1242,14 +1245,15 @@ def backfill_delisted_bars(
 
     logger.info("delisted bars: %d symbol(s) to fetch from %s", len(todo), start.isoformat())
     rows_written = 0
-    failed: list[str] = []
-    empty_unresolved: list[str] = []
+    failed: set[str] = set()
+    empty_unresolved: set[str] = set()
     events: list[dict] = []
     pending_frames: list[pl.DataFrame] = []
     pending_spans: dict[str, tuple[date, date]] = {}
+    flushes = 0
 
-    def flush(chunk_index: int) -> None:
-        nonlocal rows_written
+    def flush() -> None:
+        nonlocal rows_written, flushes
         if pending_frames:
             merged = pl.concat(pending_frames, how="diagonal_relaxed")
             out = write_fetched(
@@ -1258,8 +1262,9 @@ def backfill_delisted_bars(
                 "daily_bars",
                 merged,
                 source="sina",
-                batch_id=f"delisted-{chunk_index:04d}",
+                batch_id=f"delisted-{flushes:04d}",
             )
+            flushes += 1
             rows_written += int(out.get("rows_written", 0))
         for symbol, (first, last) in pending_spans.items():
             recovered_spans[symbol] = {
@@ -1279,107 +1284,124 @@ def backfill_delisted_bars(
         pending_frames.clear()
         pending_spans.clear()
 
-    with httpx.Client(timeout=30.0) as client:
-        for index, symbol in enumerate(todo, start=1):
-            try:
-                bars = _run_sina_with_retry(
-                    lambda symbol=symbol: fetch(symbol, client),
+    def leave_unresolved(symbol: str, group: set[str]) -> None:
+        group.add(symbol)
+        unresolved.add(symbol)
+        checkpoint["unresolved_symbols"] = sorted(unresolved)
+        _write_recovery_checkpoint(config, checkpoint)
+
+    def ask(operation, symbol: str, name: str, managed: bool):
+        """``(value, None)``, or ``(None, reason)`` when the source is at fault."""
+        from cnequity.orchestrator.outcomes import SOURCE_LIMIT_REASONS, error_kind
+
+        try:
+            return (
+                _run_sina_with_retry(
+                    lambda: operation(symbol, client),
                     symbol=symbol,
-                    operation_name="bars",
+                    operation_name=name,
                     config=config,
-                    request_managed=default_fetch,
-                )
-            except Exception as exc:  # noqa: BLE001 — one dead symbol must not stop the sweep
-                from cnequity.orchestrator.outcomes import error_kind
-
-                if error_kind(exc) not in {
-                    "source_transient",
-                    "source_unavailable",
-                    "source_payload_invalid",
-                    "capability_limit",
-                }:
-                    if error_kind(exc) != "storage_failure":
-                        flush(index)
-                    raise
-                logger.warning("delisted bars: fetch failed for %s: %s", symbol, exc)
-                failed.append(symbol)
-                unresolved.add(symbol)
-                checkpoint["unresolved_symbols"] = sorted(unresolved)
-                _write_recovery_checkpoint(config, checkpoint)
-                continue
-            if bars.is_empty():
-                try:
-                    terminal = _run_sina_with_retry(
-                        lambda symbol=symbol: probe_last(symbol, client),
-                        symbol=symbol,
-                        operation_name="terminal probe",
-                        config=config,
-                        request_managed=default_probe,
-                    )
-                except Exception as exc:  # noqa: BLE001 — unresolved stays retryable
-                    from cnequity.orchestrator.outcomes import error_kind
-
-                    if error_kind(exc) not in {
-                        "source_transient",
-                        "source_unavailable",
-                        "source_payload_invalid",
-                        "capability_limit",
-                    }:
-                        if error_kind(exc) != "storage_failure":
-                            flush(index)
-                        raise
-                    logger.warning("delisted bars: terminal probe failed for %s: %s", symbol, exc)
-                    empty_unresolved.append(symbol)
-                    unresolved.add(symbol)
-                    checkpoint["unresolved_symbols"] = sorted(unresolved)
-                    _write_recovery_checkpoint(config, checkpoint)
-                    continue
-                if terminal is None or terminal >= start:
-                    empty_unresolved.append(symbol)
-                    unresolved.add(symbol)
-                    checkpoint["unresolved_symbols"] = sorted(unresolved)
-                    _write_recovery_checkpoint(config, checkpoint)
-                    continue
-                catalog = _read_catalog(config)
-                catalog["delisted"][symbol] = terminal.isoformat()
-                _write_catalog(config, catalog)
-                expected_no_data.add(symbol)
-                unresolved.discard(symbol)
-                checkpoint["expected_no_data_symbols"] = sorted(expected_no_data)
-                checkpoint["unresolved_symbols"] = sorted(unresolved)
-                _write_recovery_checkpoint(config, checkpoint)
-                continue
-
-            # A provider can return a final quote-day placeholder with zero
-            # volume. Keep that raw row in curated storage, but make the
-            # recovery span agree with the positive-volume coverage contract;
-            # otherwise receipt publication fails after compact even though
-            # the terminal is a known last-quote/last-print difference.
-            evidence = bars.filter(pl.col("volume") > 0) if "volume" in bars.columns else bars
-            if evidence.is_empty():
-                empty_unresolved.append(symbol)
-                unresolved.add(symbol)
-                checkpoint["unresolved_symbols"] = sorted(unresolved)
-                _write_recovery_checkpoint(config, checkpoint)
-                continue
-            first = evidence["trade_date"].min()
-            last = evidence["trade_date"].max()
-            pending_frames.append(bars)
-            pending_spans[symbol] = (first, last)
-            events.append(
-                {
-                    "symbol": symbol,
-                    "first_trade_date": first,
-                    "last_trade_date": last,
-                    **classify_ending(bars),
-                }
+                    request_managed=managed,
+                ),
+                None,
             )
+        except Exception as exc:  # noqa: BLE001 — one dead symbol must not stop the sweep
+            reason = error_kind(exc)
+            if reason not in SOURCE_LIMIT_REASONS:
+                if reason != "storage_failure":
+                    flush()
+                raise
+            logger.warning("delisted bars: %s failed for %s: %s", name, symbol, exc)
+            return None, reason
+
+    def recover(symbol: str) -> bool:
+        """Settle *symbol* or leave it unresolved; False when Sina gave no answer."""
+        nonlocal catalog_changed
+        failed.discard(symbol)
+        empty_unresolved.discard(symbol)
+        bars, reason = ask(fetch, symbol, "bars", default_fetch)
+        if reason is not None:
+            leave_unresolved(symbol, failed)
+            return reason not in _NO_ANSWER_REASONS
+        if bars.is_empty():
+            terminal, reason = ask(probe_last, symbol, "terminal probe", default_probe)
+            if reason is not None:
+                leave_unresolved(symbol, empty_unresolved)
+                return reason not in _NO_ANSWER_REASONS
+            if terminal is None or terminal >= start:
+                leave_unresolved(symbol, empty_unresolved)
+                return True
+            catalog = _read_catalog(config)
+            catalog["delisted"][symbol] = terminal.isoformat()
+            _write_catalog(config, catalog)
+            catalog_changed = True
+            expected_no_data.add(symbol)
+            unresolved.discard(symbol)
+            checkpoint["expected_no_data_symbols"] = sorted(expected_no_data)
+            checkpoint["unresolved_symbols"] = sorted(unresolved)
+            _write_recovery_checkpoint(config, checkpoint)
+            return True
+
+        # A provider can return a final quote-day placeholder with zero
+        # volume. Keep that raw row in curated storage, but make the
+        # recovery span agree with the positive-volume coverage contract;
+        # otherwise receipt publication fails after compact even though
+        # the terminal is a known last-quote/last-print difference.
+        evidence = bars.filter(pl.col("volume") > 0) if "volume" in bars.columns else bars
+        if evidence.is_empty():
+            leave_unresolved(symbol, empty_unresolved)
+            return True
+        first = evidence["trade_date"].min()
+        last = evidence["trade_date"].max()
+        pending_frames.append(bars)
+        pending_spans[symbol] = (first, last)
+        events.append(
+            {
+                "symbol": symbol,
+                "first_trade_date": first,
+                "last_trade_date": last,
+                **classify_ending(bars),
+            }
+        )
+        return True
+
+    def sweep(symbols: list[str]) -> list[str]:
+        """Ask for each of *symbols*; those still without an answer."""
+        unanswered: list[str] = []
+        streak = 0
+        for index, symbol in enumerate(symbols, start=1):
+            if recover(symbol):
+                streak = 0
+            else:
+                unanswered.append(symbol)
+                streak += 1
+                if streak >= _SWEEP_NO_ANSWER_LIMIT and index < len(symbols):
+                    rest = symbols[index:]
+                    logger.warning(
+                        "delisted bars: no answer for %d symbols in a row; %d not asked",
+                        streak,
+                        len(rest),
+                    )
+                    # Unasked names first, so a few that never answer cannot
+                    # end the next round before the others get their turn.
+                    return rest + unanswered
             if index % _INGEST_CHUNK == 0:
-                flush(index // _INGEST_CHUNK)
+                flush()
                 logger.info(
-                    "delisted bars: %d/%d fetched (%d rows)", index, len(todo), rows_written
+                    "delisted bars: %d/%d fetched (%d rows)", index, len(symbols), rows_written
                 )
-        flush(0)
+        return unanswered
+
+    with httpx.Client(timeout=_SWEEP_TIMEOUT_SECONDS) as client:
+        owed = sweep(todo)
+        for _round in range(1, _SWEEP_ROUNDS):
+            if not owed:
+                break
+            flush()
+            logger.info("delisted bars: asking again for %d symbol(s)", len(owed))
+            time.sleep(_SWEEP_ROUND_PAUSE_SECONDS)
+            owed = sweep(owed)
+        flush()
 
     spans = {
         symbol: (
@@ -1391,7 +1413,7 @@ def backfill_delisted_bars(
     instruments = _instruments_rows(config, spans)
     if not instruments.is_empty():
         write_fetched(config, run_id, "instruments", instruments, source="sina")
-    write_delisting_events(config, events)
+    write_delisting_events(config, run_id, events)
 
     resolved = set(recovered_spans) | expected_no_data
     all_targets = set(targets)
@@ -1410,9 +1432,6 @@ def backfill_delisted_bars(
     else:
         checkpoint.pop("completion_run_id", None)
     checkpoint_path = _write_recovery_checkpoint(config, checkpoint)
-    if recovered_spans:
-        # Compatibility only; v2 checkpoint/receipt above is the authority.
-        _mark_ingested(config, sorted(recovered_spans))
 
     result: dict = {
         "rows_read": rows_written,
@@ -1437,6 +1456,7 @@ def backfill_delisted_bars(
         result["failed_symbols"] = len(failed)
         result["empty_symbols"] = len(empty_unresolved)
         result["unresolved_symbols"] = len(unresolved)
+        not_asked = len(set(owed) - failed - empty_unresolved)
         result.setdefault("context_updates", {})["audit_findings"] = [
             {
                 "dataset": "daily_bars",
@@ -1444,10 +1464,13 @@ def backfill_delisted_bars(
                 "check": "delisted_backfill_incomplete",
                 "message": (
                     f"{len(unresolved)}/{len(targets)} delisted targets remain unresolved "
-                    f"({len(failed)} failed, {len(empty_unresolved)} empty); re-run to resume"
+                    f"({len(failed)} failed, {len(empty_unresolved)} empty, "
+                    f"{not_asked} not asked); re-run to resume"
                 ),
             }
         ]
+    if catalog_changed:
+        publish_delisting_evidence(config)
     return result
 
 
@@ -1514,11 +1537,16 @@ def classify_ending(bars: pl.DataFrame) -> dict:
     return out
 
 
-def write_delisting_events(config: Config, events: list[dict]) -> int:
-    """Merge *events* into ``derived/delisting_events`` (one row per symbol)."""
+def write_delisting_events(config: Config, run_id: str, events: list[dict]) -> int:
+    """Merge *events* into ``delisting_events`` and publish it (one row per symbol).
+
+    A later classification of a symbol replaces the earlier one; symbols this
+    run did not classify keep theirs. Returns the rows the dataset holds.
+    """
     from cnequity.domain.canonical import dedupe_by_primary_key
+    from cnequity.domain.contracts import data_contract_fingerprint, dataset_contract
     from cnequity.domain.schemas import DELISTING_EVENTS_SCHEMA, with_provenance
-    from cnequity.storage.atomic import write_parquet_atomic
+    from cnequity.storage.lake_write import DatasetPublish, LakeWrite
 
     if not events:
         return 0
@@ -1534,19 +1562,21 @@ def write_delisting_events(config: Config, events: list[dict]) -> int:
         source="sina",
         data_version="v1",
     )
-    out_dir = config.derived_root / "delisting_events"
-    out_path = out_dir / "part-merged.parquet"
-    frames = [incoming]
-    if out_dir.exists():
-        frames.extend(pl.read_parquet(path) for path in sorted(out_dir.rglob("*.parquet")))
-    merged = (
-        pl.concat(frames, how="diagonal_relaxed")
-        .pipe(dedupe_by_primary_key, "delisting_events")
-        .sort("last_trade_date", descending=True)
-    )
-    out_dir.mkdir(parents=True, exist_ok=True)
-    write_parquet_atomic(out_path, merged, compression="zstd")
-    for stale in out_dir.rglob("*.parquet"):
-        if stale != out_path:
-            stale.unlink()
+    contract = dataset_contract("delisting_events")
+    with LakeWrite(config, run_id) as write:
+        checkout = write.checkout("delisting_events")
+        merged = (
+            pl.concat([incoming, checkout.rows("")], how="diagonal_relaxed")
+            .pipe(dedupe_by_primary_key, "delisting_events")
+            .sort("last_trade_date", descending=True)
+        )
+        checkout.rewrite("", merged)
+        write.publish(
+            {
+                "delisting_events": DatasetPublish(
+                    int(contract["schema_version"]), data_contract_fingerprint("delisting_events")
+                )
+            },
+            message=f"delisting_events from run {run_id}",
+        )
     return merged.height

@@ -8,19 +8,15 @@ import polars as pl
 import pytest
 
 from cnequity.config.loader import Config
-from cnequity.storage.catalog_bridge import (
-    REVISIONS_TABLE,
-    catalog_is_current,
-    lake_root,
-    retained_snapshots,
-    revision_snapshot,
-    sync_dataset,
-)
+from cnequity.meta_layout import lake_dir
+from cnequity.storage.catalog_bridge import catalog_is_current, lake_root
 from cnequity.storage.lake_write import DatasetPublish, LakeWrite
 from cnequity.storage.revisions import RevisionStore
-from equitylake_core.catalog import Catalog
+from equitylake_core.catalog import REVISIONS_TABLE, Catalog
 from equitylake_core.extensions import ExtensionUnavailableError
-from equitylake_core.write import WriteRejected
+from equitylake_core.records import revision_snapshot
+from equitylake_core.retention import plan_retention
+from equitylake_core.write import Write, WriteRejected
 
 FETCHED = datetime(2024, 3, 1, tzinfo=timezone.utc)
 PUBLISH = DatasetPublish(schema_version=1, contract_fingerprint="contract")
@@ -51,34 +47,27 @@ def _bars(day: date, closes: dict[str, float]) -> pl.DataFrame:
 def cfg(tmp_path, monkeypatch):
     from cnequity.query import catalog_read
 
-    monkeypatch.setenv(catalog_read.ENV_SWITCH, "1")
-    monkeypatch.setattr(
-        "cnequity.storage.catalog_bridge.sync_published", lambda store, dataset: None
-    )
     config = Config(data_root=tmp_path / "data")
-    files = []
-    for month, frame in {
-        "2024-01": _bars(date(2024, 1, 2), {"600000.SH": 10.0, "000001.SZ": 9.0}),
-        "2024-02": _bars(date(2024, 2, 1), {"600000.SH": 11.0}),
-    }.items():
-        path = config.curated_root / f"daily_bars/trade_date={month}/part-merged.parquet"
-        path.parent.mkdir(parents=True)
-        frame.write_parquet(path)
-        files.append(path)
-    RevisionStore(config.meta_root, config.curated_root).commit(
-        "daily_bars",
-        run_id="seed",
-        changed_files=files,
-        schema_version=1,
-        contract_fingerprint="contract",
-    )
+    from cnequity.storage.lake_record import start_on_catalog
+
+    config.meta_root.mkdir(parents=True, exist_ok=True)
+    start_on_catalog(config)
     try:
-        with Catalog(lake_root(config), create=True) as lake:
-            sync_dataset(config, lake, "daily_bars")
+        with LakeWrite(config, "seed") as write:
+            checkout = write.checkout("daily_bars")
+            checkout.rewrite(
+                "trade_date=2024-01",
+                _bars(date(2024, 1, 2), {"600000.SH": 10.0, "000001.SZ": 9.0}),
+            )
+            checkout.rewrite("trade_date=2024-02", _bars(date(2024, 2, 1), {"600000.SH": 11.0}))
+            write.publish({"daily_bars": PUBLISH})
     except ExtensionUnavailableError as exc:
         pytest.skip(str(exc))
     yield config
     catalog_read.close_all()
+    from cnequity.storage import revision_records
+
+    revision_records.forget()
 
 
 def _pointer(cfg, dataset="daily_bars"):
@@ -96,6 +85,29 @@ def _replace(directory, frame):
     for old in directory.glob("*.parquet"):
         old.unlink()
     frame.write_parquet(directory / "part-merged.parquet")
+
+
+def test_a_failure_reading_the_commit_result_keeps_published_files(cfg, monkeypatch):
+    original = Write.commit
+
+    def result_unavailable(write, **kwargs):
+        def fail():
+            raise OSError("cannot read committed snapshot")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(write.catalog, "snapshot", fail)
+            return original(write, **kwargs)
+
+    monkeypatch.setattr(Write, "commit", result_unavailable)
+    with LakeWrite(cfg, "commit-result") as write:
+        checkout = write.checkout("daily_bars")
+        _replace(
+            checkout.partition("trade_date=2024-01"), _bars(date(2024, 1, 2), {"600000.SH": 20})
+        )
+        with pytest.raises(OSError, match="cannot read committed snapshot"):
+            write.publish({"daily_bars": PUBLISH})
+    rows = _load(cfg)
+    assert rows.filter(pl.col("trade_date") == date(2024, 1, 2))["close"].to_list() == [20]
 
 
 def test_a_checkout_holds_the_published_rows_and_an_untouched_one_publishes_nothing(cfg):
@@ -119,7 +131,6 @@ def test_a_changed_partition_publishes_into_the_catalog_and_nothing_else_moves(c
 
     pointer = _pointer(cfg)
     assert pointer["storage"] == "catalog" and pointer["revision"] == before["revision"] + 1
-    assert not (cfg.meta_root / pointer["generation_path"]).exists()
     assert set(receipt.changed_partitions) == {
         "daily_bars/trade_date=2024-01",
         "daily_bars/trade_date=2024-03",
@@ -133,19 +144,21 @@ def test_a_changed_partition_publishes_into_the_catalog_and_nothing_else_moves(c
     ]
     with Catalog(lake_root(cfg), read_only=True) as lake:
         assert catalog_is_current(cfg, lake, "daily_bars")
-        assert lake.execute(f"SELECT revision_id FROM {REVISIONS_TABLE}").fetchall() == [
-            (receipt.revision_id,)
-        ]
+        assert lake.execute(
+            f"SELECT revision_id FROM {REVISIONS_TABLE} ORDER BY revision"
+        ).fetchall() == [(before["revision_id"],), (receipt.revision_id,)]
         # The publish is one snapshot: it holds the rows and names the revision,
         # it can be read from its files, and retention keeps it.
         snapshot = lake.snapshot()
         assert revision_snapshot(lake, "daily_bars", receipt.revision_id) == (snapshot, True)
         assert lake.data_files("daily_bars", snapshot) is not None
-        assert snapshot in retained_snapshots(lake, keep=1, held=set())
+        assert snapshot in plan_retention(lake, keep=1, held=set()).keep
 
 
 def test_a_refused_check_publishes_nothing_and_keeps_the_checkout(cfg):
     before = _pointer(cfg)
+    with Catalog(lake_root(cfg), read_only=True) as lake:
+        published = lake.execute(f"SELECT count(*) FROM {REVISIONS_TABLE}").fetchone()[0]
     write = LakeWrite(cfg, "r3")
     january = write.checkout("daily_bars").partition("trade_date=2024-01")
     _replace(january, _bars(date(2024, 1, 2), {"600000.SH": -1.0}))
@@ -164,7 +177,7 @@ def test_a_refused_check_publishes_nothing_and_keeps_the_checkout(cfg):
     assert _pointer(cfg) == before
     assert _load(cfg).height == 3
     with Catalog(lake_root(cfg), read_only=True) as lake:
-        assert not lake.has_table(REVISIONS_TABLE)
+        assert lake.execute(f"SELECT count(*) FROM {REVISIONS_TABLE}").fetchone()[0] == published
 
 
 def test_two_datasets_publish_in_one_snapshot(cfg):
@@ -222,116 +235,95 @@ def test_a_dataset_published_since_the_checkout_is_refused(cfg):
     assert _load(cfg).filter(pl.col("trade_date") == date(2024, 1, 2)).height == 2
 
 
-def test_sweep_moves_the_pointer_to_what_the_catalog_published(cfg, monkeypatch):
+def _publish_elsewhere(cfg, run_id: str, close: float) -> None:
+    """Another writer, outside any scope this test opened, publishes February."""
+    import contextvars
+
+    def publish():
+        with LakeWrite(cfg, run_id) as write:
+            february = write.checkout("daily_bars").partition("trade_date=2024-02")
+            _replace(february, _bars(date(2024, 2, 1), {"600000.SH": close}))
+            write.publish({"daily_bars": PUBLISH})
+
+    contextvars.Context().run(publish)
+
+
+def test_a_write_planned_before_another_publish_is_refused_though_its_checkout_is_later(cfg):
+    from cnequity.storage.lake_write import InputChanged, planned_on
+
+    with planned_on(cfg):
+        planned = _load(cfg)  # what a repair decides from
+        _publish_elsewhere(cfg, "meanwhile", 11.5)
+        with LakeWrite(cfg, "repair") as write:
+            january = write.checkout("daily_bars").partition("trade_date=2024-01")
+            _replace(january, planned.filter(pl.col("trade_date") == date(2024, 1, 2)).head(1))
+            with pytest.raises(InputChanged, match="daily_bars was published by another write"):
+                write.publish({"daily_bars": PUBLISH})
+    assert _load(cfg).filter(pl.col("trade_date") == date(2024, 1, 2)).height == 2
+
+
+def test_a_scope_may_publish_a_dataset_twice_and_takes_no_lock_while_it_reads(cfg):
+    from cnequity.storage.lake_write import planned_on
+    from equitylake_core.lock import lake_mutation_lock
+
+    with planned_on(cfg):
+        # Nothing holds the lake lock while the writer reads and computes.
+        with lake_mutation_lock(lake_dir(cfg.meta_root), blocking=False):
+            pass
+        for run_id, close in (("one", 1.0), ("two", 2.0)):
+            with LakeWrite(cfg, run_id) as write:
+                january = write.checkout("daily_bars").partition("trade_date=2024-01")
+                _replace(january, _bars(date(2024, 1, 2), {"600000.SH": close}))
+                write.publish({"daily_bars": PUBLISH})
+    assert _load(cfg).filter(pl.col("trade_date") == date(2024, 1, 2))["close"].to_list() == [2.0]
+
+
+def test_an_input_published_since_it_was_read_refuses_the_commit(cfg):
+    from cnequity.storage.lake_write import InputChanged
+
+    read = _pointer(cfg)["revision_id"]
+    _publish_elsewhere(cfg, "meanwhile", 11.5)
+    with LakeWrite(cfg, "derive") as write:
+        write.expect("daily_bars", read)
+        january = write.checkout("daily_bars").partition("trade_date=2024-01")
+        _replace(january, _bars(date(2024, 1, 2), {"600000.SH": 3.0}))
+        with pytest.raises(InputChanged) as refused:
+            write.publish({"daily_bars": PUBLISH})
+    assert refused.value.dataset == "daily_bars"
+
+
+def test_a_publish_writes_no_pointer_or_receipt_file(cfg):
+
+    directory = cfg.meta_root / "revisions" / "daily_bars"
+    files = {path.name: path.read_bytes() for path in directory.glob("*.json")}
     before = _pointer(cfg)
-    monkeypatch.setattr(
-        RevisionStore,
-        "finish_catalog_revision",
-        lambda self, receipt: (_ for _ in ()).throw(SystemExit("crash")),
-    )
-    write = LakeWrite(cfg, "r6")
-    january = write.checkout("daily_bars").partition("trade_date=2024-01")
-    _replace(january, _bars(date(2024, 1, 2), {"600000.SH": 10.5}))
-    with pytest.raises(SystemExit):
-        write.publish({"daily_bars": PUBLISH})
-    write.close()
-    monkeypatch.undo()
-    assert _pointer(cfg) == before
+    with LakeWrite(cfg, "r6") as write:
+        january = write.checkout("daily_bars").partition("trade_date=2024-01")
+        _replace(january, _bars(date(2024, 1, 2), {"600000.SH": 10.5}))
+        (receipt,) = write.publish({"daily_bars": PUBLISH}).values()
 
-    store = RevisionStore(cfg.meta_root, cfg.curated_root)
-    report = store.sweep(apply=True)
-    assert report["pointer_restored"] == ["daily_bars"]
+    # The catalog is the record: the revision store's files are as they were.
+    assert {path.name: path.read_bytes() for path in directory.glob("*.json")} == files
     after = _pointer(cfg)
-    assert after["revision"] == before["revision"] + 1 and after["storage"] == "catalog"
+    assert after["revision"] == before["revision"] + 1 == receipt.revision
+    assert after["revision_id"] == receipt.revision_id and after["storage"] == "catalog"
+    store = RevisionStore(cfg.meta_root, cfg.curated_root)
+    assert store.latest("daily_bars").metadata["base_revision_id"] == before["revision_id"]
+    # No state file keeps a copy of the revision the catalog records.
+    assert not (cfg.meta_root / "state" / "daily_bars.json").exists()
 
 
-def test_a_generation_writer_publishes_into_the_catalog_only_from_a_verified_tree(cfg):
-    from cnequity.storage.revisions import CatalogOnlyDatasetError
+def test_a_publish_does_not_recreate_a_removed_state_directory(cfg):
+    import shutil
 
-    with LakeWrite(cfg, "r7") as write:
+    state = cfg.meta_root / "state"
+    shutil.rmtree(state, ignore_errors=True)
+    with LakeWrite(cfg, "r-nostate") as write:
         january = write.checkout("daily_bars").partition("trade_date=2024-01")
         _replace(january, _bars(date(2024, 1, 2), {"600000.SH": 10.5}))
         write.publish({"daily_bars": PUBLISH})
-    store = RevisionStore(cfg.meta_root, cfg.curated_root)
-    april = cfg.curated_root / "daily_bars/trade_date=2024-04"
 
-    def commit():
-        april.mkdir(parents=True, exist_ok=True)
-        _bars(date(2024, 4, 1), {"600000.SH": 13.0}).write_parquet(april / "part-merged.parquet")
-        return store.commit(
-            "daily_bars",
-            run_id="old-writer",
-            changed_files=[april / "part-merged.parquet"],
-            schema_version=1,
-            contract_fingerprint="contract",
-        )
-
-    # The publish carried January into the working tree and kept it verified.
-    tree_january = pl.read_parquet(
-        list((cfg.curated_root / "daily_bars/trade_date=2024-01").glob("*.parquet"))
-    )
-    assert tree_january["close"].to_list() == [10.5]
-    # A tree the store can no longer vouch for is never committed from.
-    (cfg.meta_root / "working_trees" / "daily_bars.json").unlink()
-    with pytest.raises(CatalogOnlyDatasetError, match="not verified"):
-        commit()
-    assert _load(cfg)["trade_date"].max() == date(2024, 2, 1)
-
-    store.materialize_current("daily_bars")
-    receipt = commit()
-    assert receipt.changed_partitions == ("daily_bars/trade_date=2024-04",)
-    assert _pointer(cfg)["storage"] == "catalog"
-    rows = _load(cfg).sort("trade_date", "symbol").select("trade_date", "close").rows()
-    assert rows == [
-        (date(2024, 1, 2), 10.5),
-        (date(2024, 2, 1), 11.0),
-        (date(2024, 4, 1), 13.0),
-    ]
-
-
-def test_the_working_tree_of_a_catalog_revision_is_rebuilt_unless_verified(cfg):
-    with LakeWrite(cfg, "r8") as write:
-        january = write.checkout("daily_bars").partition("trade_date=2024-01")
-        _replace(january, _bars(date(2024, 1, 2), {"600000.SH": 10.5}))
-        write.publish({"daily_bars": PUBLISH})
-    store = RevisionStore(cfg.meta_root, cfg.curated_root)
-    tree = cfg.curated_root / "daily_bars"
-    # The tree still holds the old January: it must be rebuilt from the catalog.
-    store.materialize_current("daily_bars")
-    rows = pl.read_parquet(list(tree.rglob("*.parquet"))).sort("trade_date", "symbol")
-    assert rows.select("symbol", "close").rows() == [("600000.SH", 10.5), ("600000.SH", 11.0)]
-    # Now recorded as current: a second call keeps it as it is.
-    before = {path: path.stat().st_mtime_ns for path in tree.rglob("*.parquet")}
-    store.materialize_current("daily_bars")
-    assert {path: path.stat().st_mtime_ns for path in tree.rglob("*.parquet")} == before
-    # A file changed behind the store's back is never trusted.
-    stray = tree / "trade_date=2024-02" / "part-stray.parquet"
-    _bars(date(2024, 2, 1), {"000001.SZ": 1.0}).write_parquet(stray)
-    store.materialize_current("daily_bars")
-    assert not stray.exists()
-
-
-def test_a_lake_switched_to_the_catalog_publishes_every_writer_there(cfg):
-    import json
-
-    (cfg.meta_root / "storage.json").write_text(json.dumps({"publish": "catalog"}))
-    store = RevisionStore(cfg.meta_root, cfg.curated_root)
-    assert _pointer(cfg).get("storage") is None  # still a generation revision
-    store.materialize_current("daily_bars")
-    february = cfg.curated_root / "daily_bars/trade_date=2024-02"
-    _replace(february, _bars(date(2024, 2, 1), {"600000.SH": 11.5}))
-    receipt = store.commit(
-        "daily_bars",
-        run_id="derive",
-        changed_files=[february / "part-merged.parquet"],
-        schema_version=1,
-        contract_fingerprint="contract",
-    )
-    pointer = _pointer(cfg)
-    assert pointer["storage"] == "catalog" and pointer["revision_id"] == receipt.revision_id
-    assert not (cfg.meta_root / pointer["generation_path"]).exists()
-    closes = _load(cfg).sort("trade_date", "symbol")["close"].to_list()
-    assert closes == [9.0, 10.0, 11.5]
+    assert not state.exists()
 
 
 def test_a_published_revision_records_a_digest_of_the_rows_the_catalog_holds(cfg):
@@ -343,12 +335,115 @@ def test_a_published_revision_records_a_digest_of_the_rows_the_catalog_holds(cfg
         (receipt,) = write.publish({"daily_bars": PUBLISH}).values()
 
     with Catalog(lake_root(cfg)) as lake:
-        (check,) = verify_revisions(lake)
-        assert (check.revision_id, check.status, check.rows) == (receipt.revision_id, "match", 2)
-        # A later publish does not disturb the earlier revision's proof: it is
+        (check,) = [c for c in verify_revisions(lake) if c.revision_id == receipt.revision_id]
+        assert (check.status, check.rows) == ("match", 2)
+        # A later publish does not disturb the earlier revisions' proof: each is
         # checked at its own snapshot.
         lake.execute("UPDATE daily_bars SET close = 99 WHERE symbol = '000001.SZ'")
-        assert [c.status for c in verify_revisions(lake)] == ["match"]
+        assert {c.status for c in verify_revisions(lake)} == {"match"}
         # Rows that differ from what was published are reported.
-        lake.execute(f"UPDATE {REVISIONS_TABLE} SET rows_digest = '2:0:0'")
-        assert [c.status for c in verify_revisions(lake, "daily_bars")] == ["mismatch"]
+        lake.execute(
+            f"UPDATE {REVISIONS_TABLE} SET rows_digest = '2:0:0' WHERE revision_id = ?",
+            [receipt.revision_id],
+        )
+        statuses = {c.revision_id: c.status for c in verify_revisions(lake, "daily_bars")}
+        assert statuses[receipt.revision_id] == "mismatch"
+
+
+def test_export_writes_plain_parquet_a_hive_reader_cannot_misread(cfg, tmp_path):
+    import duckdb
+
+    from cnequity.storage.catalog_bridge import ExportRefused, export_dataset
+
+    out = tmp_path / "export"
+    result = export_dataset(cfg, "daily_bars", out)
+    assert (result["rows"], result["path"]) == (3, str(out / "daily_bars"))
+    files = (out / "daily_bars" / "**" / "*.parquet").as_posix()
+    # With or without directory names read as columns, the dates are the rows' own.
+    for hive in ("true", "false"):
+        rows = duckdb.sql(
+            f"SELECT symbol, trade_date, close FROM read_parquet('{files}', "
+            f"hive_partitioning = {hive}) ORDER BY trade_date, symbol"
+        ).fetchall()
+        assert rows == [
+            ("000001.SZ", date(2024, 1, 2), 9.0),
+            ("600000.SH", date(2024, 1, 2), 10.0),
+            ("600000.SH", date(2024, 2, 1), 11.0),
+        ]
+    # A second export never overwrites the first.
+    with pytest.raises(ExportRefused, match="not empty"):
+        export_dataset(cfg, "daily_bars", out)
+    ranged = export_dataset(cfg, "daily_bars", tmp_path / "feb", start=date(2024, 2, 1))
+    assert ranged["rows"] == 1
+
+
+def test_export_tells_a_lagging_catalog_from_an_absent_dataset(cfg, tmp_path, monkeypatch):
+    from cnequity.storage import catalog_bridge
+
+    with pytest.raises(catalog_bridge.NothingPublished):
+        catalog_bridge.export_dataset(cfg, "fund_flow", tmp_path / "absent")
+    monkeypatch.setattr(catalog_bridge, "current_revision_id", lambda *args: "older")
+    with pytest.raises(catalog_bridge.ExportRefused, match="cne upgrade --apply") as lagging:
+        catalog_bridge.export_dataset(cfg, "daily_bars", tmp_path / "lagging")
+    assert not isinstance(lagging.value, catalog_bridge.NothingPublished)
+
+
+def test_the_first_publish_of_a_dataset_keyed_by_a_period_label_checks_its_rows(tmp_path):
+    """A table not created yet takes the partition column's type from the schema."""
+    from tests.catalog_seed import publish_rows
+
+    from cnequity.domain.schemas import DATASET_SCHEMAS
+
+    cfg = Config(data_root=tmp_path / "fresh")
+    schema = DATASET_SCHEMAS["financial_statement_items"]
+    row = {name: None for name in schema}
+    row.update(
+        symbol="600519.SH",
+        report_period="2024Q1",
+        statement_type="income",
+        item_code="net_profit",
+        item_value=1.0,
+        source="test",
+        data_version="v1",
+        fetched_at=FETCHED,
+    )
+    revision = publish_rows(cfg, "financial_statement_items", pl.DataFrame([row], schema=schema))
+    assert revision is not None and revision.changed_partitions
+
+
+def test_verify_revisions_follows_coalesced_read_snapshots(tmp_path):
+    """After retention moves an unchanged dataset's read snapshot, verify-catalog still matches."""
+    from tests.catalog_seed import publish_rows
+
+    from cnequity.domain.schemas import DATASET_SCHEMAS
+    from cnequity.storage.catalog_bridge import catalog_retention, lake_root
+    from cnequity.storage.lake_write import verify_revisions
+    from equitylake_core.catalog import Catalog
+
+    cfg = Config(data_root=tmp_path / "coalesced")
+    # Publish instruments once, then daily_bars twice so retention coalesces instruments'
+    # read snapshot onto the latest snapshot and expires its original publish snapshot.
+    inst_schema = DATASET_SCHEMAS["instruments"]
+    inst_row = {name: None for name in inst_schema}
+    inst_row.update(
+        symbol="600519.SH",
+        name="贵州茅台",
+        exchange="SH",
+        asset_type="stock",
+        list_date=date(2001, 8, 27),
+        status="listed",
+        source="test",
+        data_version="v1",
+        fetched_at=FETCHED,
+    )
+    publish_rows(cfg, "instruments", pl.DataFrame([inst_row], schema=inst_schema))
+    publish_rows(cfg, "daily_bars", _bars(date(2024, 1, 2), {"600519.SH": 10.0}))
+    publish_rows(cfg, "daily_bars", _bars(date(2024, 1, 3), {"600519.SH": 11.0}))
+
+    catalog_retention(cfg, apply=True, keep=1)
+
+    with Catalog(lake_root(cfg), read_only=True) as catalog:
+        checks = verify_revisions(catalog)
+    by_dataset = {c.dataset: c.status for c in checks if c.status != "expired"}
+    assert by_dataset.get("instruments") == "match"
+    assert by_dataset.get("daily_bars") == "match"

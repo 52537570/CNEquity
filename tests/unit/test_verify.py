@@ -271,11 +271,8 @@ def test_sparse_by_date_feed_is_not_treated_as_session_dense(tmp_path):
     cfg = Config(data_root=tmp_path / "lake")
     sessions = [date(2026, 8, 3), date(2026, 8, 4), date(2026, 8, 5), date(2026, 8, 6)]
     _calendar(cfg, sessions)
-    sparse = replace(
-        DATASETS["daily_bars"],
-        name="sparse_events",
-        coverage_mode="sparse",
-    )
+    # A registered name, so the lake can locate it; only the coverage mode differs.
+    sparse = replace(DATASETS["daily_bars"], coverage_mode="sparse")
     _write_days(cfg, sparse.name, [sessions[0], sessions[-1]])
 
     gaps = verify_dataset(cfg, sparse, anchor=sessions[-1], watermark=sessions[-1])
@@ -324,7 +321,7 @@ def test_snapshot_only_dataset_is_never_told_to_backfill(tmp_path):
     """fund_flow is snapshot with no backfill_source — a missing day cannot be
     filled, and proposing it would be proposing forged rows."""
     spec = DATASETS["fund_flow"]
-    assert spec.fetch_semantics == "snapshot" and spec.backfill_source is None
+    assert spec.fetch_semantics == "snapshot" and spec.sources.backfill_source is None
 
     cfg = Config(data_root=tmp_path / "lake")
     cfg.curated_root.mkdir(parents=True, exist_ok=True)

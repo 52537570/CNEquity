@@ -2,21 +2,24 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import date, timedelta
 
 import polars as pl
 
-from cnequity.adapters.calendar.exchange_calendar import (
-    CALENDAR_FORWARD_COVERAGE_WARN_DAYS,
-    calendar_forward_coverage_days,
-    calendar_seed_end,
-)
 from cnequity.config import Config
-from cnequity.domain.canonical import dedupe_lazy_by_primary_key
+from cnequity.config.resources import resources_for
+from cnequity.datasets.trading_calendar.exchange_calendar import (
+    CALENDAR_FORWARD_COVERAGE_WARN_DAYS,
+    calendar_coverage_end,
+    calendar_forward_coverage_days,
+)
 from cnequity.domain.datasets import PARTITION_COLS, curated_dataset_names, is_dataset_enabled
-from cnequity.domain.findings import checked_findings
 from cnequity.domain.holidays_cn import session_expr
+from cnequity.i18n import N_
+from cnequity.progress import step_scope
+from cnequity.quality.adjustment_parity import adjustment_parity_findings
 from cnequity.quality.authority_checks import run_authority_checks
 from cnequity.quality.bar_finality import daily_bar_finality_findings
 from cnequity.quality.cross_checks import (
@@ -35,6 +38,7 @@ from cnequity.quality.cross_checks import (
     share_structure_vendor_findings,
     st_label_crosscheck_findings,
     trading_calendar_horizon_findings,
+    trading_calendar_official_findings,
     trading_status_bars_findings,
     undeclared_source_findings,
     universe_survivorship_findings,
@@ -44,6 +48,7 @@ from cnequity.quality.cross_checks import (
     valuation_bars_coverage_findings,
 )
 from cnequity.quality.dataset_checks import (
+    FooterLedger,
     audit_curated_dataset,
     check_mixed_partition_granularity,
     check_partition_fragmentation,
@@ -52,27 +57,31 @@ from cnequity.quality.derived_checks import industry_index_findings, market_brea
 from cnequity.quality.intraday_checks import minute_bars_findings
 from cnequity.quality.macro_checks import macro_staleness_findings
 from cnequity.quality.pit_checks import pit_announce_date_findings
+from cnequity.quality.raw_replay import raw_replay_findings
 from cnequity.quality.run_health import degraded_job_findings
 from cnequity.quality.source_diff import run_source_diffs
 from cnequity.quality.st_coverage import st_evidence_coverage_report
 from cnequity.quality.tick_checks import trade_ticks_findings
 from cnequity.quality.trading_status_coverage import trading_state_coverage_findings
 from cnequity.quality.unit_checks import (
-    daily_bars_amount_completeness_findings,
-    daily_bars_implied_price_findings,
     daily_bars_turnover_defect_findings,
-    daily_bars_volume_unit_findings,
+    daily_bars_unit_findings,
     valuation_ratio_unit_findings,
 )
 from cnequity.query.calendar import last_trading_day
-from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+from cnequity.query.parquet_scan import (
+    has_dataset,
+    scan_dataset,
+)
 from cnequity.query.universe import (
     coverage_end_date,
     coverage_start_date,
     st_coverage_start,
     trading_status_coverage_start,
 )
-from cnequity.storage.atomic import write_json_atomic
+from cnequity.storage.locator import logical_root
+from equitylake_core.files import write_json_atomic
+from equitylake_core.findings import checked_findings
 
 logger = logging.getLogger(__name__)
 
@@ -113,15 +122,16 @@ _KNOWN_INDEX_SOURCE_GAPS: dict[str, frozenset[date]] = {
 def _index_bars_coverage_findings(config: Config, trade_date: date) -> list[dict]:
     """index_bars vs trading_calendar within each symbol's covered span."""
     findings: list[dict] = []
-    cal_root = config.curated_root / "trading_calendar"
-    ib_root = config.curated_root / "index_bars"
-    if not dataset_has_parquet(cal_root) or not dataset_has_parquet(ib_root):
+    if not has_dataset(config, "trading_calendar") or not has_dataset(config, "index_bars"):
         return findings
 
     cal = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(cal_root, partition_col="trade_date", end=trade_date),
+        scan_dataset(
+            config,
             "trading_calendar",
+            partition_col="trade_date",
+            end=trade_date,
+            canonical="trading_calendar",
         )
         .filter(session_expr())
         .select("trade_date")
@@ -133,7 +143,7 @@ def _index_bars_coverage_findings(config: Config, trade_date: date) -> list[dict
         return findings
 
     ib = (
-        scan_parquet_root(ib_root, partition_col="trade_date", end=trade_date)
+        scan_dataset(config, "index_bars", partition_col="trade_date", end=trade_date)
         .select("symbol", "trade_date")
         .unique()
         .collect(engine="streaming")
@@ -210,8 +220,8 @@ def _unregistered_curated_dirs(config: Config) -> list[dict]:
                 f"{len(stray)} directory(ies) under curated/ belong to no registered "
                 f"dataset ({', '.join(stray[:5])}"
                 + (f", +{len(stray) - 5} more" if len(stray) > 5 else "")
-                + ") — leftover backups or renamed datasets; move them out of the "
-                "curated layer so whole-layer scans cannot pick them up"
+                + ") — leftover backups or renamed datasets; move them out of "
+                "curated/ so whole-layer scans cannot pick them up"
             ),
             "stray_count": len(stray),
             "stray_dirs": stray[:20],
@@ -226,32 +236,42 @@ def _stale_dataset_names(config: Config, trade_date: date) -> set[str]:
     partition stops part-way through a period for good, which is not a shrink
     (2026-10-31: sector_fund_flow, removed on 09-21, warned on its September).
 
-    Best effort: a lake too young or too damaged to answer must not stop the
-    audit, so an unreadable inventory means "nothing known to be stale" rather
-    than an exception.
+    Only the watermarked, enabled, owed datasets with published rows are
+    looked at, and only for the one date their freshness is judged by; the
+    full ``list_datasets`` inventory cost the audit 18 s for this.
+
+    Best effort: a dataset too young or too damaged to answer must not stop
+    the audit, so an unreadable one is "not known to be stale" rather than an
+    exception.
     """
     from cnequity.domain.datasets import DATASETS, is_dataset_enabled, removed_from_schedule
-    from cnequity.quality.freshness import is_stale
-    from cnequity.query.reader import list_datasets
+    from cnequity.quality.freshness import freshness_owed, is_stale
+    from cnequity.quality.planned_coverage import last_answered_days
+    from cnequity.query.reader import freshness_date
 
-    try:
-        rows = list_datasets(config=config).iter_rows(named=True)
-    except Exception:  # noqa: BLE001 — freshness is an input here, not the subject
-        return set()
     anchor = last_trading_day(config, trade_date)
+    try:
+        answered = last_answered_days(config)
+    except (OSError, ValueError):
+        answered = {}
     out: set[str] = set()
-    for row in rows:
-        name = row["dataset"]
-        if name not in DATASETS or not row.get("has_data") or not row.get("watermarked"):
+    for name, spec in DATASETS.items():
+        if not spec.watermark or not is_dataset_enabled(name, config):
             continue
-        if not is_dataset_enabled(name, config):
-            continue
-        if removed_from_schedule(config, name):
-            out.add(name)
-            continue
-        mark = row.get("watermark") or row.get("coverage_end")
-        if mark is not None and is_stale(name, mark, anchor, config):
-            out.add(name)
+        try:
+            if not has_dataset(config, name):
+                continue
+            if removed_from_schedule(config, name):
+                out.add(name)
+                continue
+            # Not owed a daily update: never stale, whatever its date says.
+            if not freshness_owed(config, name):
+                continue
+            mark = freshness_date(config, name)
+            if mark is not None and is_stale(name, mark, anchor, config, answered=answered):
+                out.add(name)
+        except Exception:  # noqa: BLE001 — freshness is an input here, not the subject
+            logger.debug("freshness of %s unavailable to the audit", name, exc_info=True)
     return out
 
 
@@ -276,6 +296,24 @@ def _collect_lake_findings(
     their structural findings could only cancel out. Cross-dataset checks
     always run.
     """
+    from equitylake_core.catalog import pinned_snapshots
+
+    # Every check asks the catalog for its latest snapshot, thousands of times
+    # per audit, only to confirm nothing moved (about 2.5 ms each). Pinned, the
+    # whole audit also judges one consistent snapshot.
+    with pinned_snapshots():
+        return _lake_findings(config, trade_date, context, full=full, offline=offline, scope=scope)
+
+
+def _lake_findings(
+    config: Config,
+    trade_date: date,
+    context: dict | None,
+    *,
+    full: bool,
+    offline: bool,
+    scope: Mapping[str, frozenset[str] | None] | None,
+) -> list[dict]:
     findings: list[dict] = []
     context = context or {}
 
@@ -312,26 +350,36 @@ def _collect_lake_findings(
     # for a lake that had done exactly what it promised, so a new user's first
     # health check read as a broken install. Judge what this lake holds.
     demo_lake = getattr(config, "lake_profile", None) in {"demo", "sample"}
+    # The full audit reads every footer anyway; a per-run audit reads only the
+    # footers that changed since one last read cleanly.
+    footers = (
+        None if full else FooterLedger(config.meta_root / "quality" / "readable-footers.parquet")
+    )
     for ds, pcol in PARTITION_COLS.items():
         if scope is not None and ds not in scope:
             continue
-        root = config.curated_root / ds
-        if demo_lake and not root.exists():
+        # A folder still on disk counts: its rows are what the audit reports on.
+        present = logical_root(config, ds).exists() or has_dataset(config, ds)
+        if demo_lake and not present:
             continue
         # An opt-in capture that was never switched on has nothing to audit;
         # "no curated data" is its configured state, not a finding. One that
         # was switched off later still has history on disk, and that is audited.
-        if not root.exists() and not is_dataset_enabled(ds, config):
+        if not present and not is_dataset_enabled(ds, config):
             continue
-        dataset_findings = audit_curated_dataset(
-            ds,
-            pcol,
-            root,
-            trade_date,
-            full=full,
-            stale=ds in stale_datasets,
-            partitions=None if scope is None else scope[ds],
-        )
+        with step_scope(f"audit {ds}"):
+            logger.debug("auditing dataset %s", ds)
+            dataset_findings = audit_curated_dataset(
+                config,
+                ds,
+                pcol,
+                trade_date,
+                full=full,
+                stale=ds in stale_datasets,
+                partitions=None if scope is None else scope[ds],
+                resources=resources_for(config, "audit"),
+                footers=footers,
+            )
         findings.extend(dataset_findings)
         if any(
             f.get("check") == "schema_contract" and f.get("unreadable_files", 0) > 0
@@ -347,15 +395,21 @@ def _collect_lake_findings(
             # re-confirm a layout nobody touched. They belong to the weekly
             # whole-lake sweep, which is also when a repartition would be
             # reviewed.
-            mixed = check_mixed_partition_granularity(ds, pcol, root)
+            mixed = check_mixed_partition_granularity(config, ds, pcol)
             if mixed is not None:
                 findings.append(mixed)
             # A demo or sample lake holds a handful of symbols, so near-empty
             # day partitions are by construction, not a layout problem.
-            fragmented = None if demo_lake else check_partition_fragmentation(ds, pcol, root)
+            fragmented = None if demo_lake else check_partition_fragmentation(config, ds, pcol)
             if fragmented is not None:
                 findings.append(fragmented)
 
+    if footers is not None:
+        try:
+            footers.save()
+        except OSError:
+            # Losing the ledger costs the next audit its footer reads, nothing else.
+            logger.warning("could not save the footer ledger", exc_info=True)
     findings.extend(_unregistered_curated_dirs(config))
     # Derived checks are independent of the curated cross-dataset scans. Keep
     # them visible even when a corrupt curated file forces those broader scans
@@ -372,7 +426,7 @@ def _collect_lake_findings(
                 "severity": "warning",
                 "check": "quality_checks_skipped",
                 "message": (
-                    "Cross-dataset quality scans were skipped because these curated "
+                    "Cross-dataset quality scans were skipped because these published "
                     f"datasets contain unreadable Parquet: {names}. "
                     "Repair or remove the reported files, then rerun the audit."
                 ),
@@ -381,133 +435,205 @@ def _collect_lake_findings(
         )
         return findings
 
-    seed_end = calendar_seed_end()
-    forward_days = calendar_forward_coverage_days(trade_date)
-    if forward_days < CALENDAR_FORWARD_COVERAGE_WARN_DAYS:
-        findings.append(
-            {
-                "dataset": "trading_calendar",
-                "severity": "warning",
-                "check": "calendar_forward_coverage",
-                "message": (
-                    f"holiday seed hardcoded through {seed_end.isoformat()}; "
-                    f"only {forward_days} day(s) forward from {trade_date.isoformat()}; "
-                    "extend holidays_cn.py before calendar goes stale"
-                ),
-                "seed_end": seed_end.isoformat(),
-                "forward_days": forward_days,
-                "warn_threshold_days": CALENDAR_FORWARD_COVERAGE_WARN_DAYS,
-            }
-        )
+    audit = _Audit(config, trade_date, context, full, scope, findings)
+    for check in _CHECKS:
+        if check.online and offline:
+            continue
+        if check.whole_lake and not (full and scope is None):
+            continue
+        if scope is not None and check.reads and check.reads.isdisjoint(scope):
+            continue
+        findings.extend(check.run(audit))
+    return findings
 
+
+def _calendar_forward_findings(config: Config, trade_date: date) -> list[dict]:
+    """The trading calendar must be confirmed well past the audited day."""
+    seed_end = calendar_coverage_end(config.meta_root)
+    forward_days = calendar_forward_coverage_days(trade_date, seed_end)
+    if forward_days >= CALENDAR_FORWARD_COVERAGE_WARN_DAYS:
+        return []
+    return [
+        {
+            "dataset": "trading_calendar",
+            "severity": "warning",
+            "check": "calendar_forward_coverage",
+            "message": (
+                f"trading calendar is confirmed through {seed_end.isoformat()}; "
+                f"only {forward_days} day(s) forward from {trade_date.isoformat()}; "
+                "SZSE has not published the next year yet, so extend holidays_cn.py "
+                "with its official schedule before calendar goes stale"
+            ),
+            "seed_end": seed_end.isoformat(),
+            "forward_days": forward_days,
+            "warn_threshold_days": CALENDAR_FORWARD_COVERAGE_WARN_DAYS,
+        },
+    ]
+
+
+def _st_coverage_findings(config: Config, trade_date: date, context: dict) -> list[dict]:
+    """How far back ST and suspension evidence reaches, against the bars it must cover."""
     ts_start = trading_status_coverage_start(config)
-    if ts_start is not None:
-        bars_start = coverage_start_date(config, "daily_bars")
-        bars_end = coverage_end_date(config, "daily_bars") or last_trading_day(config, trade_date)
-        observed_st_start = st_coverage_start(config)
-        # The audit may run on a weekend or holiday. Evidence must cover the
-        # actual bar window, not the wall-clock date when the audit runs;
-        # otherwise a receipt through Friday remains falsely incomplete on
-        # Saturday even though no Saturday bar can exist.
-        evidence = st_evidence_coverage_report(config, bars_start, bars_end)
-        if evidence["verified"]:
-            message = (
-                "trading_status has complete versioned ST/normal evidence for "
-                f"{evidence['coverage_start']}..{evidence['coverage_end']}"
-            )
-        else:
-            message = (
-                "trading_status rows exist, but no complete current-scope ST evidence "
-                f"receipt covers the bar window ({evidence['reason']})"
-            )
-            checkpoint_completed = evidence.get("checkpoint_completed_symbols")
-            checkpoint_expected = evidence.get("checkpoint_expected_symbols")
-            if checkpoint_completed is not None and checkpoint_expected is not None:
-                message += (
-                    f"; ST evidence backfill checkpoint is in progress "
-                    f"({checkpoint_completed}/{checkpoint_expected} symbols)"
-                )
-            unsupported_symbols = int(evidence.get("unsupported_symbols", 0))
-            if unsupported_symbols:
-                exchange_counts = evidence.get("unsupported_exchange_counts") or {}
-                exchange_detail = ", ".join(
-                    f"{exchange}={count}" for exchange, count in sorted(exchange_counts.items())
-                )
-                message += (
-                    f"; historical ST source does not cover {unsupported_symbols} "
-                    f"current symbol(s) ({exchange_detail or 'exchange unknown'})"
-                )
-        optional_for_init = bool(context.get("_init")) and not evidence["verified"]
-        if optional_for_init:
-            message = (
-                "Historical ST evidence is an optional backfill outside init; "
-                "use cne backfill trading_status for historical ST research. " + message
-            )
-        # Every supported symbol is covered and the rest sit on an exchange no
-        # free historical ST source serves (359 BSE codes): nothing a run can
-        # do, so it is a stated limit rather than a daily warning.
-        source_limited_only = evidence.get("reason") == "unsupported_exchange_symbols"
-        if source_limited_only and not evidence["verified"]:
-            message += "; a Tushare Pro token can fill BSE history (`cne backfill trading_status`)"
-        findings.append(
-            {
-                "dataset": "trading_status",
-                "severity": (
-                    "info"
-                    if evidence["verified"] or optional_for_init or source_limited_only
-                    else "warning"
-                ),
-                "check": "trading_status_coverage_start",
-                "message": message,
-                "coverage_start": ts_start.isoformat(),
-                "st_coverage_start": observed_st_start.isoformat() if observed_st_start else None,
-                "st_evidence_coverage_start": evidence.get("coverage_start"),
-                "st_evidence_coverage_end": evidence.get("coverage_end"),
-                "st_evidence_verified": evidence["verified"],
-                "st_evidence_receipt_reason": evidence.get("reason"),
-                "st_evidence_checkpoint_status": evidence.get("checkpoint_status"),
-                "st_evidence_checkpoint_scope_start": evidence.get("checkpoint_scope_start"),
-                "st_evidence_checkpoint_scope_end": evidence.get("checkpoint_scope_end"),
-                "st_evidence_checkpoint_completed_symbols": evidence.get(
-                    "checkpoint_completed_symbols"
-                ),
-                "st_evidence_checkpoint_expected_symbols": evidence.get(
-                    "checkpoint_expected_symbols"
-                ),
-                "st_evidence_checkpoint_unresolved_symbols": evidence.get(
-                    "checkpoint_unresolved_symbols"
-                ),
-                "st_evidence_supported_symbols": evidence.get("supported_symbols"),
-                "st_evidence_unsupported_symbols": evidence.get("unsupported_symbols", 0),
-                "st_evidence_unsupported_exchange_counts": evidence.get(
-                    "unsupported_exchange_counts", {}
-                ),
-                "source_limited": bool(evidence.get("unsupported_symbols")),
-                "daily_bars_start": bars_start.isoformat() if bars_start else None,
-                "daily_bars_end": bars_end.isoformat() if bars_end else None,
-            }
+    if ts_start is None:
+        return []
+    bars_start = coverage_start_date(config, "daily_bars")
+    bars_end = coverage_end_date(config, "daily_bars") or last_trading_day(config, trade_date)
+    observed_st_start = st_coverage_start(config)
+    # The audit may run on a weekend or holiday. Evidence must cover the
+    # actual bar window, not the wall-clock date when the audit runs;
+    # otherwise a receipt through Friday remains falsely incomplete on
+    # Saturday even though no Saturday bar can exist.
+    evidence = st_evidence_coverage_report(config, bars_start, bars_end)
+    if evidence["verified"]:
+        message = (
+            "trading_status has complete versioned ST/normal evidence for "
+            f"{evidence['coverage_start']}..{evidence['coverage_end']}"
         )
+    else:
+        message = (
+            "trading_status rows exist, but no complete current-scope ST evidence "
+            f"receipt covers the bar window ({evidence['reason']})"
+        )
+        checkpoint_completed = evidence.get("checkpoint_completed_symbols")
+        checkpoint_expected = evidence.get("checkpoint_expected_symbols")
+        if checkpoint_completed is not None and checkpoint_expected is not None:
+            message += (
+                f"; ST evidence backfill checkpoint is in progress "
+                f"({checkpoint_completed}/{checkpoint_expected} symbols)"
+            )
+        unsupported_symbols = int(evidence.get("unsupported_symbols", 0))
+        if unsupported_symbols:
+            exchange_counts = evidence.get("unsupported_exchange_counts") or {}
+            exchange_detail = ", ".join(
+                f"{exchange}={count}" for exchange, count in sorted(exchange_counts.items())
+            )
+            message += (
+                f"; historical ST source does not cover {unsupported_symbols} "
+                f"current symbol(s) ({exchange_detail or 'exchange unknown'})"
+            )
+    optional_for_init = bool(context.get("_init")) and not evidence["verified"]
+    if optional_for_init:
+        message = (
+            "Historical ST evidence is an optional backfill outside init; "
+            "use cne backfill trading_status for historical ST research. " + message
+        )
+    # Every supported symbol is covered and the rest sit on an exchange no
+    # free historical ST source serves (359 BSE codes): nothing a run can
+    # do, so it is a stated limit rather than a daily warning.
+    source_limited_only = evidence.get("reason") == "unsupported_exchange_symbols"
+    if source_limited_only and not evidence["verified"]:
+        message += "; a Tushare Pro token can fill BSE history (`cne backfill trading_status`)"
+    return [
+        {
+            "dataset": "trading_status",
+            "severity": (
+                "info"
+                if evidence["verified"] or optional_for_init or source_limited_only
+                else "warning"
+            ),
+            "check": "trading_status_coverage_start",
+            "message": message,
+            "coverage_start": ts_start.isoformat(),
+            "st_coverage_start": observed_st_start.isoformat() if observed_st_start else None,
+            "st_evidence_coverage_start": evidence.get("coverage_start"),
+            "st_evidence_coverage_end": evidence.get("coverage_end"),
+            "st_evidence_verified": evidence["verified"],
+            "st_evidence_receipt_reason": evidence.get("reason"),
+            "st_evidence_checkpoint_status": evidence.get("checkpoint_status"),
+            "st_evidence_checkpoint_scope_start": evidence.get("checkpoint_scope_start"),
+            "st_evidence_checkpoint_scope_end": evidence.get("checkpoint_scope_end"),
+            "st_evidence_checkpoint_completed_symbols": evidence.get(
+                "checkpoint_completed_symbols"
+            ),
+            "st_evidence_checkpoint_expected_symbols": evidence.get("checkpoint_expected_symbols"),
+            "st_evidence_checkpoint_unresolved_symbols": evidence.get(
+                "checkpoint_unresolved_symbols"
+            ),
+            "st_evidence_supported_symbols": evidence.get("supported_symbols"),
+            "st_evidence_unsupported_symbols": evidence.get("unsupported_symbols", 0),
+            "st_evidence_unsupported_exchange_counts": evidence.get(
+                "unsupported_exchange_counts", {}
+            ),
+            "source_limited": bool(evidence.get("unsupported_symbols")),
+            "daily_bars_start": bars_start.isoformat() if bars_start else None,
+            "daily_bars_end": bars_end.isoformat() if bars_end else None,
+        }
+    ]
 
-    def feeds(*inputs: str) -> bool:
-        """Whether a scoped audit must run a check that reads *inputs*.
 
-        With a scope, a check none of whose inputs is a candidate returns the
-        same findings before and after the publication, so running it twice
-        can only cancel out. Inputs are what each check reads from the lake.
-        """
-        return scope is None or any(name in scope for name in inputs)
+@dataclass(frozen=True)
+class _Audit:
+    """One audit in progress: what a check may need to know."""
 
-    findings.extend(_index_bars_coverage_findings(config, trade_date))
-    if feeds("daily_bars"):
-        findings.extend(daily_bars_calendar_findings(config, trade_date))
-    if feeds("daily_bars"):
-        findings.extend(daily_bar_finality_findings(config, trade_date))
-    findings.extend(trading_calendar_horizon_findings(config, trade_date))
-    findings.extend(daily_bars_volume_unit_findings(config, trade_date))
-    findings.extend(daily_bars_amount_completeness_findings(config, trade_date))
-    if feeds("daily_bars"):
-        findings.extend(daily_bars_turnover_defect_findings(config, trade_date, full=full))
-    if feeds(
+    config: Config
+    day: date
+    context: dict
+    full: bool
+    scope: Mapping[str, frozenset[str] | None] | None
+    #: What earlier checks found, for the one that must not repeat them.
+    findings: list[dict]
+
+
+@dataclass(frozen=True)
+class _Check:
+    """A cross-dataset check.
+
+    *reads* names the datasets it judges. An audit scoped to a publication
+    skips a check none of whose inputs is a candidate: it returns the same
+    findings before and after, which only cancel out. A check that names none
+    always runs.
+    """
+
+    run: Callable[[_Audit], list[dict]]
+    reads: frozenset[str] = frozenset()
+    #: Asks a vendor or an authority; skipped by an offline audit.
+    online: bool = False
+    #: Spans all history for the inventory only: explicit whole-lake audits.
+    whole_lake: bool = False
+
+
+def _check(run: Callable[[_Audit], list[dict]], *reads: str, **when: bool) -> _Check:
+    return _Check(run, frozenset(reads), **when)
+
+
+def _unrecorded_ex_events(a: _Audit) -> list[dict]:
+    # The loud days the price-based check already named are not reported a
+    # second time by this factor-based one.
+    named = {
+        (finding.get("symbol"), finding.get("trade_date"))
+        for finding in a.findings
+        if finding.get("check") == "missing_corporate_action"
+    }
+    return unrecorded_ex_event_findings(a.config, a.day, exclude=named)
+
+
+def _tushare_peer(a: _Audit) -> list[dict]:
+    # Optional peer: runs only with [sources.tushare] enabled and a token.
+    from cnequity.quality.tushare_peer import run_tushare_peer_checks
+
+    return run_tushare_peer_checks(a.config, a.day)
+
+
+_FACTOR_INPUTS = ("adj_factors", "corporate_actions", "instruments", "trading_calendar")
+_EX_EVENT_INPUTS = (*_FACTOR_INPUTS, "daily_bars", "share_structure")
+
+#: The cross-dataset checks, in the order they run and report. A new check is
+#: one line here. Online ones are also gated by their own source's switch, so
+#: a lake without it (and every unit test) stays off the network.
+_CHECKS: tuple[_Check, ...] = (
+    _check(lambda a: _calendar_forward_findings(a.config, a.day)),
+    _check(lambda a: _st_coverage_findings(a.config, a.day, a.context)),
+    _check(lambda a: _index_bars_coverage_findings(a.config, a.day)),
+    _check(lambda a: daily_bars_calendar_findings(a.config, a.day), "daily_bars"),
+    _check(lambda a: daily_bar_finality_findings(a.config, a.day), "daily_bars"),
+    _check(lambda a: trading_calendar_horizon_findings(a.config, a.day)),
+    _check(lambda a: trading_calendar_official_findings(a.config)),
+    _check(lambda a: daily_bars_unit_findings(a.config, a.day), "daily_bars"),
+    _check(
+        lambda a: daily_bars_turnover_defect_findings(a.config, a.day, full=a.full), "daily_bars"
+    ),
+    _check(
+        lambda a: _optional_intraday_findings(a.config, a.day),
         "daily_bars",
         "minute_bars",
         "minute_bars_5m",
@@ -516,88 +642,118 @@ def _collect_lake_findings(
         "futures_contracts",
         "option_bars",
         "option_contracts",
-    ):
-        findings.extend(_optional_intraday_findings(config, trade_date))
-    # Reaches an external vendor for ~12 quotes; gated on [sources.sina] so a
-    # lake without it (and every unit test) stays offline.
-    if not offline:
-        findings.extend(
-            daily_bars_close_crosscheck_findings(config, last_trading_day(config, trade_date))
-        )
-    if feeds("valuation_metrics", "daily_bars"):
-        findings.extend(valuation_bars_coverage_findings(config, trade_date))
-    if feeds(
+    ),
+    # About 12 quotes from Sina.
+    _check(
+        lambda a: daily_bars_close_crosscheck_findings(a.config, last_trading_day(a.config, a.day)),
+        "daily_bars",
+        online=True,
+    ),
+    _check(
+        lambda a: valuation_bars_coverage_findings(a.config, a.day),
+        "valuation_metrics",
+        "daily_bars",
+    ),
+    _check(
+        lambda a: adj_factor_reconciliation_findings(
+            a.config, a.day, lookback_days=None if a.full else ADJ_RECON_LOOKBACK_DAYS
+        ),
+        *_EX_EVENT_INPUTS,
+    ),
+    _check(
+        lambda a: adj_factor_coverage_findings(a.config, a.day),
         "adj_factors",
-        "corporate_actions",
         "daily_bars",
         "instruments",
-        "share_structure",
-        "trading_calendar",
-    ):
-        findings.extend(
-            adj_factor_reconciliation_findings(
-                config,
-                trade_date,
-                lookback_days=None if full else ADJ_RECON_LOOKBACK_DAYS,
-            )
-        )
-    if feeds("adj_factors", "daily_bars", "instruments"):
-        findings.extend(adj_factor_coverage_findings(config, trade_date))
-    if feeds("daily_bars", "instruments", "delisting_events", "trading_status"):
-        findings.extend(universe_survivorship_findings(config, trade_date))
-    findings.extend(instrument_listing_order_findings(config))
-    findings.extend(untraded_instrument_findings(config, trade_date))
-    findings.extend(undeclared_source_findings(config, None if scope is None else set(scope)))
-    findings.extend(daily_bars_implied_price_findings(config, trade_date))
-    if feeds("valuation_metrics"):
-        findings.extend(valuation_ratio_unit_findings(config, trade_date))
-    findings.extend(balance_sheet_identity_findings(config))
-    findings.extend(share_structure_vendor_findings(config, trade_date))
-    findings.extend(degraded_job_findings(config))
-    if feeds("adj_factors", "corporate_actions", "instruments", "trading_calendar"):
-        findings.extend(adj_factor_arbitration_findings(config))
-    # After the price-based check, so the loud days it already named are not
-    # reported a second time by the factor-based one.
-    findings.extend(
-        unrecorded_ex_event_findings(
-            config,
-            trade_date,
-            exclude={
-                (finding.get("symbol"), finding.get("trade_date"))
-                for finding in findings
-                if finding.get("check") == "missing_corporate_action"
-            },
-        )
-    )
-    if feeds("adj_factors", "corporate_actions", "instruments", "trading_calendar"):
-        findings.extend(unstepped_corporate_action_findings(config, trade_date))
-    if feeds("daily_bars"):
-        findings.extend(daily_bars_arbitration_findings(config))
-    findings.extend(financial_statement_peer_findings(config))
-    findings.extend(index_constituents_peer_findings(config))
-    findings.extend(
-        corporate_action_classification_findings(
-            config, trade_date - timedelta(days=ADJ_RECON_LOOKBACK_DAYS), trade_date
-        )
-    )
-    # Both sides already in curated — costs no requests (issue #10).
-    findings.extend(st_label_crosscheck_findings(config, trade_date))
-    if feeds("trading_status", "daily_bars"):
-        findings.extend(trading_status_bars_findings(config, trade_date))
-    # This warning-only inventory spans all history. A partition-scoped
-    # publication compares errors; repeating it there cannot change the gate.
-    if full and scope is None:
-        findings.extend(trading_state_coverage_findings(config, trade_date))
-    findings.extend(macro_staleness_findings(config, trade_date))
-    # Reaches the statistics bureau and the exchanges; gated on [sources.nbs]
-    # and [sources.exchange] so an offline lake (and every unit test) stays off
-    # the network.
-    if not offline:
-        findings.extend(run_authority_checks(config, trade_date))
-        # Optional peer: runs only with [sources.tushare] enabled and a token.
-        from cnequity.quality.tushare_peer import run_tushare_peer_checks
+    ),
+    _check(
+        lambda a: universe_survivorship_findings(a.config, a.day),
+        "daily_bars",
+        "instruments",
+        "delisting_events",
+        "trading_status",
+    ),
+    _check(lambda a: instrument_listing_order_findings(a.config), "instruments"),
+    _check(lambda a: untraded_instrument_findings(a.config, a.day), "daily_bars"),
+    _check(
+        lambda a: undeclared_source_findings(a.config, None if a.scope is None else set(a.scope))
+    ),
+    _check(lambda a: valuation_ratio_unit_findings(a.config, a.day), "valuation_metrics"),
+    _check(lambda a: balance_sheet_identity_findings(a.config), "financial_statement_items"),
+    _check(lambda a: share_structure_vendor_findings(a.config, a.day), "share_structure"),
+    _check(lambda a: degraded_job_findings(a.config)),
+    _check(lambda a: adj_factor_arbitration_findings(a.config), *_FACTOR_INPUTS),
+    _check(_unrecorded_ex_events, *_EX_EVENT_INPUTS),
+    _check(lambda a: unstepped_corporate_action_findings(a.config, a.day), *_FACTOR_INPUTS),
+    _check(lambda a: daily_bars_arbitration_findings(a.config), "daily_bars"),
+    _check(lambda a: financial_statement_peer_findings(a.config), "financial_statement_items"),
+    _check(lambda a: index_constituents_peer_findings(a.config), "index_constituents"),
+    # The SQL adjustment macros against load(), on a sample.
+    _check(lambda a: adjustment_parity_findings(a.config, a.day), "daily_bars", "adj_factors"),
+    # Re-parses the archived answers of recent days; reads no network.
+    _check(
+        lambda a: raw_replay_findings(a.config, a.day),
+        "announcement_index",
+        "margin_trading",
+        "sector_members",
+        "industry_members",
+    ),
+    _check(
+        lambda a: corporate_action_classification_findings(
+            a.config, a.day - timedelta(days=ADJ_RECON_LOOKBACK_DAYS), a.day
+        ),
+        "corporate_actions",
+    ),
+    _check(
+        lambda a: st_label_crosscheck_findings(a.config, a.day), "trading_status", "instruments"
+    ),
+    _check(lambda a: trading_status_bars_findings(a.config, a.day), "trading_status", "daily_bars"),
+    # Warnings only, while a scoped publication compares errors.
+    _check(lambda a: trading_state_coverage_findings(a.config, a.day), whole_lake=True),
+    _check(lambda a: macro_staleness_findings(a.config, a.day)),
+    _check(lambda a: lost_cell_findings(a.config)),
+    # The statistics bureau and the exchanges.
+    _check(lambda a: run_authority_checks(a.config, a.day), online=True),
+    _check(_tushare_peer, online=True),
+)
 
-        findings.extend(run_tushare_peer_checks(config, trade_date))
+
+LOST_CHECK = "planner_lost_cells"
+
+
+def lost_cell_findings(config: Config) -> list[dict]:
+    """One info line per dataset and reason for cells recorded as no longer to be had."""
+    from cnequity.quality.planned_coverage import lost_ranges
+
+    try:
+        found = lost_ranges(config)
+    except Exception:  # noqa: BLE001 — the ledger is an input here, not the subject
+        logger.debug("lost cells unavailable to the audit", exc_info=True)
+        return []
+    findings = []
+    for dataset, items in sorted(found.items()):
+        for item in items:
+            span = (
+                item["first"]
+                if item["first"] == item["last"]
+                else f"{item['first']}..{item['last']}"
+            )
+            who = f" across {item['entities']} key(s)" if item["entities"] else ""
+            findings.append(
+                {
+                    "dataset": dataset,
+                    "severity": "info",
+                    "check": LOST_CHECK,
+                    "message": (
+                        f"{dataset}: {item['cells']} cell(s) in {span}{who} are recorded as lost "
+                        f"and not asked again: {item['reason'] or 'no reason recorded'}"
+                    ),
+                    "first": item["first"],
+                    "last": item["last"],
+                    "cells": item["cells"],
+                    "reason": item["reason"],
+                }
+            )
     return findings
 
 
@@ -840,28 +996,37 @@ def lake_health(
     from cnequity.quality.freshness import is_stale
     from cnequity.quality.gate import audit_verdict
     from cnequity.quality.historical_validity import historical_universe_validity
+    from cnequity.quality.planned_coverage import last_answered_days
     from cnequity.query.reader import list_datasets
 
     anchor = last_trading_day(config, trade_date)
     # Health can be requested on a weekend/holiday. All data observations
     # (including source snapshots) must use the last actual session; the raw
     # calendar date is retained below for reporting only.
-    findings = _profile_adjusted_findings(
-        config,
-        _collect_lake_findings(config, anchor, None, full=True),
-    )
+    logger.info(N_("Checking whole-lake quality for %s"), anchor)
+    with step_scope("whole-lake quality checks"):
+        findings = _profile_adjusted_findings(
+            config,
+            _collect_lake_findings(config, anchor, None, full=True),
+        )
     # source_diff is local-only: it compares curated rows with the latest
     # already-captured backup snapshot. Running it here makes an explicit
     # health check authoritative even when no ingestion run happened today.
-    findings.extend(run_source_diffs(config, f"health-{anchor.isoformat()}", anchor))
+    with step_scope("audit source comparisons"):
+        findings.extend(run_source_diffs(config, f"health-{anchor.isoformat()}", anchor))
     findings = checked_findings(findings)
     by_severity: dict[str, int] = {}
     for f in findings:
         sev = f.get("severity", "info")
         by_severity[sev] = by_severity.get(sev, 0) + 1
 
-    catalog = list_datasets(config=config)
+    with step_scope("audit dataset inventory"):
+        catalog = list_datasets(config=config)
     stale: list[str] = []
+    try:
+        answered = last_answered_days(config)
+    except (OSError, ValueError):
+        answered = {}
     empty: list[str] = []
     expected_empty: list[str] = []
     for row in catalog.iter_rows(named=True):
@@ -879,7 +1044,7 @@ def lake_health(
         ):
             continue
         mark = row["watermark"] or row["coverage_end"]
-        if is_stale(row["dataset"], mark, anchor, config):
+        if is_stale(row["dataset"], mark, anchor, config, answered=answered):
             stale.append(row["dataset"])
 
     historical_validity = historical_universe_validity(

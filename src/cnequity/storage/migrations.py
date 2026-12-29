@@ -6,7 +6,7 @@ deprecated) or a script only a repository checkout had, and nothing remembered
 which of them a lake had already been through: an operator had to read the
 changelog of every release in between and work it out.
 
-Now every such fix is a `Migration` in `MIGRATIONS`, and ``meta/state/lake.json``
+Now every such fix is a `Migration` in `MIGRATIONS`, and ``meta/lake.json``
 records two things:
 
 * ``created_with`` — the version that built the lake. A migration introduced in
@@ -24,8 +24,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Any
 
 from cnequity.i18n import N_
 
@@ -36,9 +34,12 @@ from cnequity.storage.lake_record import (  # noqa: F401 — re-exported
     LAKE_FILE,
     _parse,
     _write_lake,
+    affected,
     lake_path,
     package_version,
     read_lake,
+    record_migration,
+    require_supported_lake,
     stamp_new_lake,
 )
 
@@ -53,222 +54,84 @@ class Migration:
     run: Callable[..., dict]
     #: Catalog message (`N_`) naming the source it reads, or "" when it reads only the lake.
     reads: str = ""
+    #: An optional migration is never owed: it runs only when named with ``--only``.
+    optional: bool = False
 
     def apply(self, config, *, apply: bool) -> dict:
         return self.run(config, apply=apply)
 
 
-def _repair(module: str, name: str, **kwargs: Any) -> Callable[..., dict]:
-    def run(config, *, apply: bool) -> dict:
-        import importlib
-
-        return getattr(importlib.import_module(f"cnequity.storage.repairs.{module}"), name)(
-            config, apply=apply, **kwargs
-        )
-
-    return run
-
-
 def _repartition(dataset: str) -> Callable[..., dict]:
-    def run(config, *, apply: bool) -> dict:
-        from cnequity.storage.repairs.repartition import RepartitionError, repartition_dataset
+    """Rewrite *dataset* into the partitions its spec now names, one gated revision.
 
-        try:
-            result = repartition_dataset(config, dataset, dry_run=not apply)
-        except RepartitionError:
-            # No partitions yet: nothing laid out the old way to rewrite.
-            return {"dataset": dataset, "rows_changed": 0}
-        stale = result.changed or result.partitions_after != result.partitions_before
-        return {
-            "dataset": dataset,
-            "rows_changed": result.rows if stale else 0,
-            "files": f"{result.files_before} -> {result.files_after}",
-        }
+    Each new partition reads the rows of the old files that fall in it and is
+    written whole; the old files leave with it. Rows do not change.
+    """
+
+    def run(config, *, apply: bool) -> dict:
+        from contextlib import nullcontext
+        from datetime import datetime, timezone
+
+        from cnequity.storage.lake_write import planned_on
+        from cnequity.storage.repairs.publish import PartitionRewrite
+        from cnequity.storage.revisions import RevisionStore
+
+        run_id = f"repartition-{dataset}-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+        store = RevisionStore(config.meta_root, config.curated_root, config.derived_root)
+        report = {"dataset": dataset, "partitions": 0, "rows_changed": 0}
+        with (
+            planned_on(config) if apply else nullcontext(),
+            PartitionRewrite(config, store, dataset, run_id=run_id, apply=apply) as rewrite,
+        ):
+            if rewrite.laid_out():
+                return report
+            for label in rewrite.labels():
+                frame = rewrite.rows(label)
+                if frame is None:
+                    continue
+                report["partitions"] += 1
+                report["rows_changed"] += frame.height
+                if apply:
+                    rewrite.replace(label, frame)
+            if apply:
+                published = rewrite.publish({"reason": "repartition"})
+                report["revision"] = published and published["revision"]
+        return report
 
     return run
 
 
-def _missing_values(dataset: str) -> Callable[..., dict]:
-    def run(config, *, apply: bool) -> dict:
-        from cnequity.storage.repairs.missing_values import repair_missing_values
+def _publish_delisting_evidence(config, *, apply: bool) -> dict:
+    """Publish the delisting catalogue and identity observation from ``meta/`` into the lake."""
+    from cnequity.storage.delisting_evidence import _evidence_frame, publish_delisting_evidence
 
-        return repair_missing_values(config, dataset, apply=apply)
+    if not apply:
+        return {"dataset": "delisting_evidence", "rows": _evidence_frame(config).height}
+    return {"dataset": "delisting_evidence", **publish_delisting_evidence(config)}
 
-    return run
 
-
-#: In the order they are applied. Each was a `cne repair` command for lakes written
-#: by 0.17 or earlier; `status-outages` stays a manual repair, since only the
-#: operator knows the outage window it rebuilds.
+#: In the order they are applied. The ones 0.25.x ran to bring an older lake
+#: onto its catalog are gone with that upgrade (see
+#: ``lake_record.BRIDGE_MIGRATIONS``): a lake that did not finish it is refused.
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(
-        "orphan-symbols",
-        N_("Drop factor and action rows for securities the lake holds no prices for"),
-        "0.18.0",
-        _repair("orphan_symbols", "repair_orphan_symbols"),
+        "trading-status-year-partitions",
+        N_("Rewrite trading_status from one file per month into one file per year"),
+        "0.28.0",
+        _repartition("trading_status"),
     ),
     Migration(
-        "stale-suspensions",
-        N_("Drop inferred suspensions that later evidence contradicts"),
-        "0.18.0",
-        _repair("orphan_symbols", "repair_stale_derived_suspensions"),
-    ),
-    Migration(
-        "status-listing-window",
-        N_("Drop trading_status rows outside a security's listing window"),
-        "0.18.0",
-        _repair("status_listing_window", "repair_status_listing_window"),
-    ),
-    Migration(
-        "missing-values-valuation",
-        N_("Turn valuation zero placeholders into nulls"),
-        "0.18.0",
-        _missing_values("valuation_metrics"),
-    ),
-    Migration(
-        "missing-values-index-weights",
-        N_("Turn missing EastMoney and CNI index weights into nulls"),
-        "0.18.0",
-        _missing_values("index_constituents"),
-    ),
-    Migration(
-        "valuation-basis",
-        N_("Unify the P/E and market-cap bases of valuation rows"),
-        "0.18.0",
-        _repair("valuation_basis", "repair_valuation_basis"),
-    ),
-    Migration(
-        "misdated-valuation",
-        N_("Replace push2 valuation snapshots stored under the wrong date"),
-        "0.18.0",
-        _repair("valuation_snapshots", "repair_misdated_valuation"),
-        N_("EastMoney datacenter, when there are rows to replace"),
-    ),
-    Migration(
-        "financial-announcements",
-        N_("Add financial statements rebuilt on their original disclosure dates"),
-        "0.18.0",
-        _repair("financial_announcements", "repair_financial_announcements"),
-    ),
-    Migration(
-        "fund-factors",
-        N_("Add the share conversions ETF/LOF factors were missing"),
-        "0.18.0",
-        _repair("fund_factors", "repair_fund_factors"),
-    ),
-    Migration(
-        "fund-listing-dates",
-        N_("Fill fund listing dates from the exchanges' official lists"),
-        "0.18.0",
-        _repair("fund_listing_dates", "repair_fund_listing_dates"),
-        N_("the exchanges' official fund lists"),
-    ),
-    Migration(
-        "daily-bar-coverage",
-        N_("Settle Beijing whole-day and pre-listing daily-bar debts already proven"),
-        "0.18.0",
-        _repair("daily_bar_coverage", "repair_daily_bar_coverage"),
-    ),
-    Migration(
-        "industry-levels",
-        N_("Fill industry level columns on industry_members rows written before 0.20"),
-        "0.20.0",
-        _repair("industry_levels", "repair_industry_levels"),
-        N_("EastMoney datacenter industry boards, when EastMoney rows need levels"),
-    ),
-    Migration(
-        "sw-delisted",
-        N_("Drop Shenwan industry rows dated on or after the stock's delisting"),
-        "0.20.0",
-        _repair("sw_delisted", "repair_sw_delisted"),
-    ),
-    Migration(
-        "offshore-final",
-        N_("Replace COMEX gold bars stored before their session closed"),
-        "0.20.0",
-        _repair("offshore_final", "repair_offshore_final"),
-        N_("Sina's COMEX gold daily bars"),
-    ),
-    Migration(
-        "sw-never-listed",
-        N_("Drop Shenwan industry rows of securities that never listed"),
-        "0.20.0",
-        _repair("sw_never_listed", "repair_sw_never_listed"),
-    ),
-    Migration(
-        "financial-comparatives",
-        N_("Add statement items first seen only as a later filing's comparative on their own date"),
-        "0.21.0",
-        _repair("financial_announcements", "repair_financial_announcements"),
-    ),
-    Migration(
-        "delist-dates",
-        N_("Move delist dates stored as the removal date back to the last listed session"),
-        "0.21.0",
-        _repair("delist_dates", "repair_delist_dates"),
-    ),
-    Migration(
-        "bar-listing-window",
-        N_("Drop zero-volume daily bars dated after a security's delisting"),
-        "0.21.0",
-        _repair("bar_listing_window", "repair_bar_listing_window"),
-    ),
-    Migration(
-        "daily-bars-month-partitions",
-        N_("Rewrite daily_bars history from one file per day into one file per month"),
-        "0.23.0",
-        _repartition("daily_bars"),
-    ),
-    Migration(
-        "adj-factors-month-partitions",
-        N_("Rewrite adj_factors history from one file per day into one file per month"),
-        "0.23.0",
-        _repartition("adj_factors"),
-    ),
-    Migration(
-        "margin-trading-month-partitions",
-        N_("Rewrite margin_trading history from one file per day into one file per month"),
-        "0.23.0",
-        _repartition("margin_trading"),
-    ),
-    Migration(
-        "valuation-metrics-month-partitions",
-        N_("Rewrite valuation_metrics history from one file per day into one file per month"),
-        "0.23.0",
-        _repartition("valuation_metrics"),
-    ),
-    Migration(
-        "limit-prices-month-partitions",
-        N_("Rewrite limit_prices history from one file per day into one file per month"),
-        "0.23.0",
-        _repartition("limit_prices"),
-    ),
-    Migration(
-        "fund-flow-tushare-month-partitions",
-        N_("Rewrite fund_flow_tushare history from one file per day into one file per month"),
-        "0.23.0",
-        _repartition("fund_flow_tushare"),
-    ),
-    Migration(
-        "chip-distribution-month-partitions",
-        N_("Rewrite chip_distribution history from one file per day into one file per month"),
-        "0.23.0",
-        _repartition("chip_distribution"),
-    ),
-    Migration(
-        "vendor-zero-nulls",
-        N_(
-            "Turn vendor zero placeholders into nulls, and convertible bond prices on "
-            "sessions without a trade"
-        ),
-        "0.23.0",
-        _repair("missing_values", "repair_all_missing_values"),
+        "delisting-evidence-in-lake",
+        N_("Publish the delisting catalogue strict research profiles check into the lake"),
+        "0.29.0",
+        _publish_delisting_evidence,
     ),
 )
 
 
 def owed(config) -> list[Migration]:
     """Migrations this lake has neither had nor been built too new to need."""
+    require_supported_lake(config)
     record = read_lake(config)
     done = record.get("migrations") or {}
     created = record.get("created_with")
@@ -276,40 +139,47 @@ def owed(config) -> list[Migration]:
         migration
         for migration in MIGRATIONS
         if migration.id not in done
+        and not migration.optional
         and (created is None or _parse(created) < _parse(migration.introduced_in))
     ]
 
 
-def affected(report: Any) -> int:
-    """How many rows (or settled keys) a repair report says it touches.
+def bind(config, migration: Migration):
+    """*migration* as the core's upgrade runs it: on this lake, with its title."""
+    from functools import partial
 
-    A report that separates what it read (``rows``) from what it rewrites
-    (``rows_changed``) is counted by the latter.
-    """
-    if isinstance(report, dict) and isinstance(report.get("rows_changed"), int):
-        return report["rows_changed"]
-    if isinstance(report, dict):
-        total = 0
-        for key, value in report.items():
-            if key in {"rows", "rows_dropped"} and isinstance(value, int):
-                total += value
-            elif key in {"resolved_sessions", "resolved_prelisting_keys"} and isinstance(
-                value, list
-            ):
-                total += len(value)
-            elif isinstance(value, dict):
-                total += affected(value)
-        return total
-    return 0
+    from equitylake_core.upgrade import Migration as CoreMigration
+
+    return CoreMigration(
+        id=migration.id,
+        title=migration.title,
+        run=partial(migration.run, config),
+        introduced_in=migration.introduced_in,
+        optional=migration.optional,
+    )
+
+
+def format_migrations(config) -> tuple:
+    """The core's format migrations for this lake (``equitylake_core.upgrade``)."""
+    from cnequity.domain.core_registry import core_registry
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core.upgrade import format_migrations as core_format
+
+    return core_format(lake_root(config), core_registry())
+
+
+def format_owed(config) -> list:
+    """The core's format migrations this lake owes; each says so from the catalog itself."""
+    from equitylake_core.upgrade import owed as owed_of
+
+    return owed_of({}, format_migrations(config))
+
+
+def all_owed(config) -> list:
+    """Everything ``cne upgrade --apply`` would run, in order: the core's, then this release's."""
+    return [*format_owed(config), *(bind(config, migration) for migration in owed(config))]
 
 
 def record(config, migration: Migration, report: dict) -> None:
     """Note in ``lake.json`` that *migration* ran here, applied or found nothing to do."""
-    lake = read_lake(config)
-    lake.setdefault("migrations", {})[migration.id] = {
-        "status": "applied" if affected(report) else "not_needed",
-        "affected": affected(report),
-        "at": datetime.now(timezone.utc).isoformat(),
-        "version": package_version(),
-    }
-    _write_lake(config, lake)
+    record_migration(config, migration.id, report)

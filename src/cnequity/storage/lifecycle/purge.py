@@ -12,12 +12,13 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from cnequity.file_lock import lake_mutation_lock
 from cnequity.i18n import _
+from cnequity.meta_layout import MANIFEST_FILE, lake_dir
 from cnequity.sqlite_readonly import connect_readonly
-from cnequity.storage.atomic import replace_with_retry, write_json_atomic
-from cnequity.storage.lifecycle import LifecycleError, _read, _tree_signature, digest
-from cnequity.storage.revisions import _reject_symlink_path, sha256_file
+from cnequity.storage.lifecycle import LifecycleError, _read
+from cnequity.storage.revisions import _reject_symlink_path
+from equitylake_core.files import write_json_atomic
+from equitylake_core.lock import lake_maintenance, lake_mutation_lock
 
 
 def check_idle(manifest: Path) -> None:
@@ -27,7 +28,7 @@ def check_idle(manifest: Path) -> None:
     try:
         with closing(connect_readonly(manifest)) as connection:
             active = connection.execute(
-                "SELECT run_id FROM ingestion_runs WHERE status = 'running' LIMIT 1"
+                "SELECT run_id FROM runs WHERE status = 'running' LIMIT 1"
             ).fetchone()
     except sqlite3.Error as exc:
         raise LifecycleError("Cannot verify that ingestion is idle") from exc
@@ -44,53 +45,6 @@ def unfinished(store) -> list[Path]:
             p for p in sorted(events.glob("*.json")) if _read(p).get("status") != "complete"
         )
     return found
-
-
-def verify_content(store, obj: dict, root: Path, *, partial: bool = False) -> int:
-    """Check every remaining byte against the immutable generation receipt."""
-    _reject_symlink_path(root)
-    if not root.is_dir():
-        raise LifecycleError(f"Missing generation: {root}")
-    info = root.stat()
-    if [info.st_dev, info.st_ino] != obj["directory_identity"][:2]:
-        raise LifecycleError(f"Generation identity changed: {root}")
-    receipt_path = (
-        store.meta
-        / "revisions"
-        / obj["dataset"]
-        / (f"{obj['revision']:08d}-{obj['revision_id']}.json")
-    )
-    if sha256_file(receipt_path) != obj["receipt_digest"]:
-        raise LifecycleError(f"Receipt changed: {receipt_path}")
-    receipt = _read(receipt_path)
-    expected = {}
-    directories = set()
-    for item in receipt["generation_files"]:
-        relative = Path(item["path"]).relative_to(obj["dataset"])
-        if relative.is_absolute() or ".." in relative.parts or relative in expected:
-            raise LifecycleError("Invalid or duplicate file in receipt")
-        expected[relative] = item
-        directories.update(p for p in relative.parents if p != Path("."))
-    actual = set()
-    # The strict walker rejects links and special files before reading contents.
-    _tree_signature(root)
-    for path in root.rglob("*"):
-        relative = path.relative_to(root)
-        if path.is_dir():
-            if relative not in directories:
-                raise LifecycleError(f"Unreceipted directory: {path}")
-            continue
-        actual.add(relative)
-        item = expected.get(relative)
-        if (
-            item is None
-            or path.stat().st_size != item["size_bytes"]
-            or sha256_file(path) != item["sha256"]
-        ):
-            raise LifecycleError(f"Generation content differs from receipt: {path}")
-    if not partial and actual != set(expected):
-        raise LifecycleError(f"Generation file list differs from receipt: {root}")
-    return sum(expected[p]["size_bytes"] for p in actual)
 
 
 def explicit_deletable(obj: dict) -> bool:
@@ -117,7 +71,6 @@ def prepare_selected(store, report: dict, object_ids: list[str]) -> dict:
                     "retained, or has no receipt."
                 ).format(oid=oid)
             )
-        verify_content(store, obj, store.meta / obj["path"])
         selected.append(obj)
     report["purge_ids"] = [o["object_id"] for o in selected]
     report["logical_bytes_to_purge"] = sum(o["logical_bytes"] for o in selected)
@@ -135,8 +88,11 @@ def execute(store, plan_id: str, *, maintenance: bool, manifest: Path | None = N
         raise LifecycleError("A deletion plan is required")
     event_path = store.root / "purges" / f"{plan_id}.json"
     _reject_symlink_path(event_path)
-    with lake_mutation_lock(store.meta, blocking=False):
-        check_idle(manifest or store.meta / "manifest.db")
+    with (
+        lake_maintenance(lake_dir(store.meta)),
+        lake_mutation_lock(lake_dir(store.meta), blocking=False),
+    ):
+        check_idle(manifest or store.meta / MANIFEST_FILE)
         registry = store.registry(required=True)
         if plan["lake_id"] != registry["lake_id"] or plan["meta_root"] != str(store.meta):
             raise LifecycleError("Purge belongs to another lake")
@@ -177,30 +133,17 @@ def execute(store, plan_id: str, *, maintenance: bool, manifest: Path | None = N
             ):
                 raise LifecycleError("Invalid completed purge journal")
             return journal
-        # Quarantine paths are derived, never accepted from a journal or CLI.
-        trash = store.root / "trash" / plan_id
-        _reject_symlink_path(trash)
         removed_from_source = set()
+        # A purge that stopped after the catalog expired its snapshots, before
+        # the journal said so, finds them gone from the inventory.
+        held_now = {o["object_id"] for o in store.inventory(measure=False)}
         for obj in selected:
             oid = obj["object_id"]
-            source = store.meta / obj["path"]
-            target = trash / digest(oid)
             state = journal["items"].get(oid)
-            _reject_symlink_path(source)
-            _reject_symlink_path(target)
             if state not in (None, "moving", "deleting", "deleted"):
                 raise LifecycleError("Invalid purge item state")
-            if target.exists():
-                if source.exists() or state not in ("moving", "deleting"):
-                    raise LifecycleError("Conflicting quarantine/source state")
-                verify_content(store, obj, target, partial=state == "deleting")
+            if state == "deleted" or (state == "deleting" and oid not in held_now):
                 removed_from_source.add(oid)
-            elif not source.exists():
-                if state not in ("deleting", "deleted"):
-                    raise LifecycleError("Generation disappeared outside the purge")
-                removed_from_source.add(oid)
-            elif state in ("deleting", "deleted"):
-                raise LifecycleError("Deleted generation path was reused")
         actual = store._plan(plan["keep"])
         expected = {
             k: v
@@ -227,44 +170,57 @@ def execute(store, plan_id: str, *, maintenance: bool, manifest: Path | None = N
         )
         if actual != expected:
             raise LifecycleError("Purge plan is stale; protections or contents changed")
-        # A plan of the retired mark-and-wait phase selected generations with
-        # no protection at all, so the same check covers it.
-        for obj in selected:
+        if any(o.get("storage") != "catalog" for o in selected):
+            raise LifecycleError(
+                "This plan selects revision folders from before 0.25.0, which this release "
+                "no longer deletes; make a new plan"
+            )
+        catalog_selected = selected
+        for obj in catalog_selected:
             if not explicit_deletable(obj):
                 raise LifecycleError(
                     _("Cannot delete {oid}: its protection has changed.").format(
                         oid=obj["object_id"]
                     )
                 )
-            if obj["object_id"] not in removed_from_source:
-                verify_content(store, obj, store.meta / obj["path"])
-        # All candidates are validated before the first destructive operation.
-        trash.mkdir(parents=True, exist_ok=True)
-        if trash.stat().st_dev != store.meta.stat().st_dev:
-            raise LifecycleError("Quarantine must be on the same filesystem")
-        if any(o["directory_identity"][0] != trash.stat().st_dev for o in selected):
-            raise LifecycleError("All selected generations must share the quarantine filesystem")
 
+        # All candidates are validated before the first destructive operation.
         def save() -> None:
             _reject_symlink_path(event_path)
             write_json_atomic(event_path, journal, indent=2)
 
         save()
         try:
-            for obj in selected:
-                oid = obj["object_id"]
-                source, target = store.meta / obj["path"], trash / digest(oid)
-                if journal["items"].get(oid) == "deleted":
-                    continue
-                if source.exists():
-                    journal["items"][oid] = "moving"
-                    save()
-                    replace_with_retry(source, target)
-                journal["items"][oid] = "deleting"
-                save()
-                if target.exists():
-                    shutil.rmtree(target)
+            for oid in removed_from_source:
                 journal["items"][oid] = "deleted"
+            pending_catalog = [
+                obj
+                for obj in catalog_selected
+                if journal["items"].get(obj["object_id"]) != "deleted"
+            ]
+            if pending_catalog:
+                from cnequity.storage.catalog_bridge import FILE_GRACE_HOURS
+                from equitylake_core.catalog import ALIAS, Catalog
+                from equitylake_core.lock import lake_files
+
+                lake_path = lake_dir(store.meta)
+                for obj in pending_catalog:
+                    journal["items"][obj["object_id"]] = "deleting"
+                save()
+                snapshots = sorted({int(obj["snapshot"]) for obj in pending_catalog})
+                with lake_files(lake_path, shared=False, timeout=0), Catalog(lake_path) as catalog:
+                    versions = "[" + ", ".join(map(str, snapshots)) + "]"
+                    catalog.execute(
+                        f"CALL ducklake_expire_snapshots('{ALIAS}', versions => {versions})"
+                    )
+                    catalog.con.abort()
+                    catalog.execute(
+                        f"CALL ducklake_cleanup_old_files('{ALIAS}', "
+                        f"older_than => now() - INTERVAL ({int(FILE_GRACE_HOURS)}) HOUR)"
+                    )
+                    catalog.con.abort()
+                for obj in pending_catalog:
+                    journal["items"][obj["object_id"]] = "deleted"
                 journal["logical_bytes_deleted"] = sum(
                     objects[key]["logical_bytes"]
                     for key, status in journal["items"].items()
@@ -283,6 +239,5 @@ def execute(store, plan_id: str, *, maintenance: bool, manifest: Path | None = N
             journal["error"] = f"{type(exc).__name__}: {exc}"
             save()
             raise
-        # The journal is authoritative; inventory no longer exposes physically
-        # removed generations.
+        # The journal is authoritative; inventory no longer exposes expired snapshots.
         return journal

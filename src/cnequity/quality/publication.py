@@ -17,12 +17,14 @@ import polars as pl
 
 from cnequity.config import Config
 from cnequity.domain.datasets import DATASETS
+from cnequity.meta_layout import STORAGE_RECORD
 from cnequity.quality.factor_policy import advisory_factor_findings, factor_advisory
 from cnequity.quality.gate import contradictions
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 from cnequity.sqlite_readonly import connect_readonly
-from cnequity.storage.atomic import write_json_atomic
-from cnequity.storage.locator import layer_root, logical_root
-from cnequity.storage.read_context import read_root
+from cnequity.storage.locator import logical_root
+from cnequity.storage.revisions import is_lake_meta
+from equitylake_core.files import write_json_atomic
 
 # Coverage gaps (absent observations) remain audit findings and explicit
 # quality gates may reject them; they do not invalidate independent
@@ -38,6 +40,83 @@ def _link_read_only(source: str, target: str) -> str:
     except OSError:
         shutil.copy2(source, target)
     return target
+
+
+def _forget(view: Config) -> None:
+    from cnequity.query import catalog_read
+    from cnequity.storage.revision_records import forget
+
+    catalog_read.close(view)
+    forget(view.meta_root)
+
+
+def _clone_lake(config: Config, view: Config, catalog_datasets: set[str]) -> None:
+    """Give *view* a lake catalog of its own that holds what *config*'s publishes.
+
+    The catalog database is copied and reads the lake's own data files, which
+    are immutable; no file is copied. The copy records every revision, so the
+    view reads each dataset as the lake publishes it, and a publish rehearsed
+    in the view is read back the same way. Calling it again resets the view's
+    lake, undoing a rehearsed publish.
+
+    A lake whose revisions are still recorded in pointer files (one that has
+    not had the ``revision-records`` migration) has the pointers and receipts
+    of its catalog datasets copied instead.
+    """
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core.catalog import copy_catalog
+
+    source, target = lake_root(config), lake_root(view)
+    _forget(view)
+    if target.exists():
+        shutil.rmtree(target)
+    copy_catalog(source, target)
+    write_json_atomic(
+        view.meta_root / STORAGE_RECORD, {"publish": "catalog", "revisions": "catalog"}
+    )
+
+
+def _has_catalog(config: Config) -> bool:
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core.catalog import CATALOG_FILE
+
+    return (lake_root(config) / CATALOG_FILE).exists()
+
+
+def _catalog_datasets(config: Config) -> set[str]:
+    """Datasets whose published revision lives only in the lake catalog."""
+    from cnequity.storage.revisions import RevisionStore
+
+    store = RevisionStore(config.meta_root, config.curated_root, config.derived_root, create=False)
+    names = set()
+    for name in DATASETS:
+        try:
+            pointer = store.current_pointer(name)
+        except Exception:  # noqa: BLE001 - an unreadable pointer is not a catalog dataset
+            continue
+        if pointer is not None and pointer.get("storage") == "catalog":
+            names.add(name)
+    return names
+
+
+def _rehearse(lake_write, view: Config, names) -> None:
+    """Publish the checkouts of *names* into *view*'s lake, as the run would into the real one."""
+    from cnequity.domain.contracts import data_contract_fingerprint, dataset_contract
+    from cnequity.query import catalog_read
+    from cnequity.storage.lake_write import DatasetPublish
+
+    catalog_read.close(view)
+    lake_write.rehearse(
+        view,
+        {
+            name: DatasetPublish(
+                schema_version=int(dataset_contract(name)["schema_version"]),
+                contract_fingerprint=data_contract_fingerprint(name),
+            )
+            for name in names
+        },
+        message="publication rehearsal",
+    )
 
 
 def _errors(
@@ -75,13 +154,11 @@ def _factor_action_errors(config: Config, symbols: frozenset[str]) -> list[dict]
 
 
 def _repair_actions(view: Config, symbols: frozenset[str]) -> pl.DataFrame:
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
-    root = view.curated_root / "corporate_actions"
-    if not symbols or not dataset_has_parquet(root):
+    if not symbols or not has_dataset(view, "corporate_actions"):
         return pl.DataFrame(schema={"symbol": pl.Utf8, "ex_date": pl.Date, "action_type": pl.Utf8})
     return (
-        scan_parquet_root(root, partition_col="ex_date", symbols=sorted(symbols))
+        scan_dataset(view, "corporate_actions", partition_col="ex_date", symbols=sorted(symbols))
         .select("symbol", "ex_date", "action_type")
         .unique()
         .collect()
@@ -96,15 +173,12 @@ def _halt_dated_removals(view: Config, before: pl.DataFrame, after: pl.DataFrame
     so only this invariant can catch it. A date the whole market was shut
     (a Saturday in an old TDX record) is not protected.
     """
-    from cnequity.query.parquet_scan import scan_parquet_root
 
     removed = before.join(after, on=["symbol", "ex_date", "action_type"], how="anti")
     if removed.is_empty():
         return []
-    bars_root = view.curated_root / "daily_bars"
-    from cnequity.query.parquet_scan import dataset_has_parquet
 
-    if not dataset_has_parquet(bars_root):
+    if not has_dataset(view, "daily_bars"):
         # No bars, no evidence the market was open on any of these days.
         return []
     # "The market was open" means some security has a bar that day. Ask the
@@ -113,11 +187,8 @@ def _halt_dated_removals(view: Config, before: pl.DataFrame, after: pl.DataFrame
     # ex-date as a closed market and waved every removal through.
     ex_dates = removed.get_column("ex_date").unique()
     open_days = (
-        scan_parquet_root(
-            bars_root,
-            partition_col="trade_date",
-            start=ex_dates.min(),
-            end=ex_dates.max(),
+        scan_dataset(
+            view, "daily_bars", partition_col="trade_date", start=ex_dates.min(), end=ex_dates.max()
         )
         .filter(pl.col("trade_date").is_in(ex_dates.implode()))
         .select(pl.col("trade_date").alias("ex_date"))
@@ -128,8 +199,9 @@ def _halt_dated_removals(view: Config, before: pl.DataFrame, after: pl.DataFrame
     if market_open.is_empty():
         return []
     traded = (
-        scan_parquet_root(
-            bars_root,
+        scan_dataset(
+            view,
+            "daily_bars",
             partition_col="trade_date",
             symbols=market_open.get_column("symbol").unique().to_list(),
             traded_only=True,
@@ -317,12 +389,20 @@ def evaluate_publication(
     changed: dict[str, list[Path]] | None = None,
     *,
     repair_symbols: frozenset[str] = frozenset(),
+    lake_write=None,
 ) -> dict:
     """Audit the candidates against the committed lake; block new or worse errors.
 
     Structural checks run only for the candidate datasets, limited to the
     partitions in ``changed`` when given; the deep historical sweep of every
     dataset belongs to ``cne audit --full``.
+
+    A lake that publishes into its catalog gets a clone of the catalog in the
+    audit view, so datasets that exist only there are read as published. A
+    candidate that *lake_write* holds as a checkout is a set of changed
+    partitions, not a whole dataset tree: the checkouts are published into the
+    clone as the run would publish them. Every candidate has to be such a
+    checkout; one that is not fails the audit.
     """
     mode = config.publication_gate
     if mode == "off" or not candidates:
@@ -338,12 +418,15 @@ def evaluate_publication(
             name: None if parts is None else sorted(parts) for name, parts in scope.items()
         },
     }
+    cloned_view: Config | None = None
     try:
         with tempfile.TemporaryDirectory(prefix="cnequity-publication-") as directory:
             root = Path(directory)
             view = replace(config, data_root=root)
-            for name, spec in DATASETS.items():
-                source = read_root(config, name)
+            cloned_view = view
+            # A lake's rows are in its catalog; only a folder without one is copied.
+            for spec in DATASETS.values() if not is_lake_meta(config.meta_root) else ():
+                source = logical_root(config, spec)
                 if source.is_dir():
                     target = logical_root(view, spec)
                     shutil.copytree(source, target, copy_function=_link_read_only)
@@ -356,6 +439,7 @@ def evaluate_publication(
                 "source_snapshots",
                 "research",
                 "seeds",
+                "source_cache/szse_calendar",
             ):
                 source = config.meta_root / relative
                 if source.is_dir():
@@ -369,16 +453,24 @@ def evaluate_publication(
                     closing(sqlite3.connect(view.manifest_path)) as copied,
                 ):
                     original.backup(copied)
+            rehearsed = sorted(
+                name for name in candidates if lake_write is not None and lake_write.has(name)
+            )
+            loose = sorted(name for name in candidates if name not in rehearsed)
+            if loose:
+                raise ValueError(
+                    "a candidate must be a checkout of the write that publishes it: "
+                    + ", ".join(loose)
+                )
+            catalog_only = _catalog_datasets(config) if _has_catalog(config) else set()
+            cloned = lake_write is not None or bool(catalog_only)
+            if cloned:
+                _clone_lake(config, view, catalog_only)
             baseline = [item for item in _errors(view, day, scope) if not factor_advisory(item)]
             factor_baseline = advisory_factor_findings(_factor_action_errors(view, repair_symbols))
             guard_actions = "corporate_actions" in candidates and bool(repair_symbols)
             actions_before = _repair_actions(view, repair_symbols) if guard_actions else None
-            for name, source in candidates.items():
-                layer = layer_root(view, name)
-                target = layer / name
-                if target.exists():
-                    shutil.rmtree(target)
-                shutil.copytree(source, target, copy_function=_link_read_only)
+            _rehearse(lake_write, view, rehearsed)
             candidate_errors = [
                 item for item in _errors(view, day, scope) if not factor_advisory(item)
             ]
@@ -410,32 +502,24 @@ def evaluate_publication(
                 # This also catches cross-dataset checks: if either side's
                 # removal resolves the finding, both sides are held together.
                 introduced_keys = Counter(issue_key(item) for item in introduced)
-                for name, source in candidates.items():
-                    layer = (
-                        view.derived_root
-                        if DATASETS[name].layer == "derived"
-                        else view.curated_root
+                for name in rehearsed:
+                    # Rehearse the publish again without this candidate.
+                    _clone_lake(config, view, catalog_only)
+                    others = [other for other in rehearsed if other != name]
+                    if others:
+                        _rehearse(lake_write, view, others)
+                    remaining = Counter(
+                        issue_key(item) for item in _new_errors(baseline, _errors(view, day, scope))
                     )
-                    target = layer / name
-                    shutil.rmtree(target)
-                    original = read_root(config, name)
-                    if original.is_dir():
-                        shutil.copytree(original, target, copy_function=_link_read_only)
-                    try:
-                        remaining = Counter(
-                            issue_key(item)
-                            for item in _new_errors(baseline, _errors(view, day, scope))
-                        )
-                    finally:
-                        if target.exists():
-                            shutil.rmtree(target)
-                        shutil.copytree(source, target, copy_function=_link_read_only)
                     if any(remaining[key] < count for key, count in introduced_keys.items()):
                         blocked_datasets.add(name)
                 if not blocked_datasets:
                     # A check with no attributable input is unsafe to publish.
                     blocked_datasets.update(candidates)
             report["blocked_datasets"] = sorted(blocked_datasets)
+            if cloned:
+                # Release the clone's catalog before its directory is removed.
+                _forget(view)
     except Exception as exc:
         # In block mode an audit that could not inspect the candidate is not a
         # successful publication check. Preserve the reason for a safe retry.
@@ -448,6 +532,9 @@ def evaluate_publication(
             }
         ]
         report["blocked_datasets"] = sorted(candidates) if mode == "block" else []
+    finally:
+        if cloned_view is not None and (lake_write is not None or _has_catalog(config)):
+            _forget(cloned_view)
     report["blocked"] = bool(report.get("blocked_datasets"))
     path = config.meta_root / "quality" / "publication" / f"{run_id}.json"
     write_json_atomic(path, report, indent=2, default=str)
@@ -462,23 +549,25 @@ def check_repair_publication(
     changed_files: list[Path],
     *,
     symbols: frozenset[str] = frozenset(),
+    lake_write,
 ) -> dict:
-    """Require a clean candidate comparison before an offline repair commits."""
-    from cnequity.storage.revisions import RevisionStore
+    """Require a clean candidate comparison before an offline repair commits.
 
-    layer = layer_root(config, dataset)
-    candidate = layer / dataset
+    The candidate is the checkout *lake_write* holds of the dataset: the
+    partitions that write would publish.
+    """
     report = evaluate_publication(
         replace(config, publication_gate="block"),
         run_id,
         datetime.now(timezone.utc).date(),
-        {dataset: candidate},
+        {dataset: lake_write.checkout(dataset).root},
         {dataset: changed_files},
         repair_symbols=symbols,
+        lake_write=lake_write,
     )
     if report["blocked"]:
-        store = RevisionStore(config.meta_root, config.curated_root, config.derived_root)
-        quarantine = store.quarantine_candidate(dataset, run_id=run_id, reason="repair_gate")
+        # Published data was never touched; keep the checkout for inspection.
+        quarantine = lake_write.discard(dataset)
         raise RuntimeError(
             f"repair publication gate blocked {dataset}: {report.get('report_path')}"
             + (f"; candidate: {quarantine}" if quarantine else "")

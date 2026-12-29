@@ -7,6 +7,7 @@ from cnequity.domain.schemas import (
     FETCHED_AT_DTYPE,
     SchemaValidationError,
     validate_dataframe,
+    with_provenance,
 )
 
 
@@ -281,3 +282,57 @@ def test_a_reference_price_belongs_only_to_restructuring_conversions():
     assert validate_dataframe(reorg, "corporate_actions")["reference_price"][0] == 4.0
     # Rows written before the column existed read it as null.
     assert validate_dataframe(_fund_action(), "corporate_actions")["reference_price"][0] is None
+
+
+def test_a_float_truncated_by_an_integer_column_is_logged_and_left_as_before(caplog):
+    import logging
+
+    from cnequity.domain.schemas import _note_integer_cast_loss
+
+    frame = pl.DataFrame({"volume": [12344.999999999998, 1.5, 7.0, None]})
+    with caplog.at_level(logging.INFO, logger="cnequity.domain.schemas"):
+        _note_integer_cast_loss(frame, "daily_bars", {"volume": pl.Int64})
+        _note_integer_cast_loss(pl.DataFrame({"volume": [3.0]}), "daily_bars", {"volume": pl.Int64})
+    assert [r.getMessage() for r in caplog.records] == [
+        "integer-cast-loss dataset=daily_bars column=volume rows=3 fractional=1 noise=1 "
+        "truncated=2 samples=[12344.999999999998, 1.5]"
+    ]
+
+
+def test_exchange_reference_rows_carry_a_reference_price_and_nothing_else_may():
+    from cnequity.domain.schemas import SchemaValidationError
+
+    row = {
+        "symbol": "600080.SH",
+        "ex_date": date(2006, 6, 14),
+        "action_type": "exchange_reference",
+        "cash_dividend": 0.0,
+        "bonus_ratio": 0.0,
+        "transfer_ratio": 0.0,
+        "allotment_ratio": None,
+        "allotment_price": None,
+        "reference_price": 3.63,
+    }
+    validate_dataframe(
+        with_provenance(
+            pl.DataFrame(
+                [row],
+                schema_overrides={"allotment_ratio": pl.Float64, "allotment_price": pl.Float64},
+            ),
+            source="tushare",
+            data_version="v1",
+        ),
+        "corporate_actions",
+    )
+    with pytest.raises(SchemaValidationError):
+        validate_dataframe(
+            with_provenance(
+                pl.DataFrame(
+                    [{**row, "action_type": "cash_dividend"}],
+                    schema_overrides={"allotment_ratio": pl.Float64, "allotment_price": pl.Float64},
+                ),
+                source="tushare",
+                data_version="v1",
+            ),
+            "corporate_actions",
+        )

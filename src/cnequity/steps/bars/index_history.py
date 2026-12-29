@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import polars as pl
 
-from cnequity.adapters.tdx_protocol.client import (
-    INDEX_SYMBOLS,
-    fetch_index_bars,
-    normalize_with_source,
-)
 from cnequity.config import Config
+from cnequity.datasets.index_bars.source import INDEX_SYMBOLS, fetch_index_bars
+from cnequity.domain.schemas import normalize_with_source
 from cnequity.orchestrator.registry import register_step
+from cnequity.query.parquet_scan import scan_dataset
 from cnequity.run_scope import backfill_of
 from cnequity.steps.bars import bar_scope
 from cnequity.steps.bars._base import logger
@@ -24,7 +22,6 @@ from cnequity.steps.common import (
     load_curated_instruments,
     load_symbols,
 )
-from cnequity.storage.state import StateStore
 
 
 def _index_bar_missing_keys(config: Config, df, start: date, end: date) -> list[tuple[str, date]]:
@@ -61,17 +58,25 @@ def step_index_bars(config: Config, trade_date: date, run_id: str, context: dict
         allow_mock=config.tdx_allow_mock,
         backfill=backfill_of(config).active,
         config=config,
-        allow_partial=True,
     )
     df = normalize_with_source(df, "tdx_protocol")
     missing = _index_bar_missing_keys(config, df, start, end)
     from cnequity.steps.common import write_simple
 
     result = write_simple(config, run_id, "index_bars", df)
+    from cnequity.quality.planned_coverage import answer_finding
+
+    # A session some index is missing from is answered in part and stays
+    # owed; a clean one settles what an earlier run left partial.
+    short = {session for _, session in missing}
+    clean = set(list_trading_dates(config, start, end)) - short
+    findings = result.setdefault("context_updates", {}).setdefault("audit_findings", [])
+    asked = datetime.now(UTC)
+    if short:
+        findings.append(answer_finding("index_bars", short, asked, "partial"))
+    if clean:
+        findings.append(answer_finding("index_bars", clean, asked, "complete"))
     if missing:
-        StateStore(config.meta_root).record_outstanding_keys(
-            "index_bars", missing, run_id=run_id, reason="source_scope_incomplete"
-        )
         result.update(
             status="warning",
             coverage_status="partial",
@@ -146,7 +151,7 @@ def step_daily_bars_history(config: Config, trade_date: date, run_id: str, conte
     # "a session with no rows" in the next.
     end = last_session_on_or_before(config, backfill_of(config).end or date(2015, 12, 31))
     plan = _history_plan(config, start, end)
-    resume = set(context.get("_history_done") or [])
+    resume = set() if backfill_of(config).redo == "all" else set(context.get("_history_done") or [])
     if resume:
         plan = [p for p in plan if p[0] not in resume]
 
@@ -249,7 +254,7 @@ def sweep_stock_bars_planned(
     batch_size: int = 50,
 ) -> list[str]:
     """Sweep a per-symbol plan, batching writes. Returns failed symbols."""
-    from cnequity.adapters.ths.stock_bars import fetch_stock_bars
+    from cnequity.datasets.daily_bars.ths import fetch_stock_bars
 
     rows: list[dict] = []
     batch: list[str] = []
@@ -298,14 +303,14 @@ def _delisted_universe(config: Config, start: date, end: date) -> list[str]:
     snapshot lost — the survivorship gap, 16.8% of the cross-section on
     2016-06-30 and still 6.0% on 2020-06-30.
     """
-    from cnequity.adapters.baostock._session import _finish_session, _login, import_baostock
-    from cnequity.adapters.baostock.access import hold_baostock_connection
-    from cnequity.adapters.baostock.delisted_bars import roster_on
-    from cnequity.domain.http_policy import SourceCoolingDown
-    from cnequity.query.parquet_scan import scan_parquet_root
+    from cnequity.datasets.daily_bars.baostock_delisted import roster_on
+    from cnequity.sources.baostock.access import hold_baostock_connection
+    from cnequity.sources.baostock.session import _finish_session, _login, import_baostock
+    from equitylake_core.http_policy import SourceCoolingDown
 
-    bars_root = config.curated_root / "daily_bars"
-    bars = scan_parquet_root(bars_root, partition_col="trade_date", hive=False, traded_only=True)
+    bars = scan_dataset(
+        config, "daily_bars", partition_col="trade_date", hive=False, traded_only=True
+    )
     have = set(bars.select("symbol").unique().collect()["symbol"].to_list())
 
     bs = import_baostock()
@@ -357,7 +362,7 @@ def step_daily_bars_delisted(config: Config, trade_date: date, run_id: str, cont
     """
     import polars as pl
 
-    from cnequity.adapters.baostock.delisted_bars import fetch_delisted_bars
+    from cnequity.datasets.daily_bars.baostock_delisted import fetch_delisted_bars
     from cnequity.domain.schemas import data_version_for, with_provenance
     from cnequity.storage import StagingWriter
 
@@ -436,7 +441,7 @@ def _append_diff(path: Path, frame: pl.DataFrame) -> None:
     reader holding the previous footer sees as a corrupt file, and which
     would silently damage any generation that hardlinks this path.
     """
-    from cnequity.storage.atomic import write_parquet_atomic
+    from equitylake_core.files import write_parquet_atomic
 
     if frame.is_empty():
         return

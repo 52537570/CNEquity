@@ -8,13 +8,14 @@ from datetime import date
 
 from cnequity.config import Config
 from cnequity.orchestrator.outcomes import SourceUnavailableError
+from cnequity.orchestrator.verdict import OVER_TOLERANCE
 from cnequity.quality.audit import persist_step_findings
-from cnequity.steps.bars import admission, gapfill, gapfill_chain, staging
+from cnequity.steps.bars import admission, gapfill_chain, staging
 from cnequity.steps.bars._base import logger
 from cnequity.steps.common import (
     list_trading_dates,
+    owe_keys,
 )
-from cnequity.storage.state import StateStore
 
 
 def _finish_daily_bars(
@@ -55,8 +56,10 @@ def _finish_daily_bars(
     }
     source_empty_symbols: set[str] = set()
     source_attempts: list[dict] = []
+    no_trade_keys: set[tuple[str, date]] = set()
 
-    def capture_source_outcomes(payload: dict | None, stage: str) -> None:
+    def capture_gapfill_evidence(payload: dict | None, stage: str) -> None:
+        no_trade_keys.update((payload or {}).get("no_trade_keys", ()))
         for source, outcome in ((payload or {}).get("source_outcomes") or {}).items():
             source_attempts.append({"stage": stage, "source": source, **dict(outcome)})
 
@@ -79,7 +82,7 @@ def _finish_daily_bars(
         fallback_failed_symbols = set(sina_result.get("failed_symbol_names") or [])
         sina_findings = (sina_result.get("context_updates") or {}).get("audit_findings") or []
         findings.extend(sina_findings)
-        capture_source_outcomes(sina_result, "initial_fallback")
+        capture_gapfill_evidence(sina_result, "initial_fallback")
 
     tip = start == end
     historical_tip = tip and end != trade_date
@@ -102,32 +105,23 @@ def _finish_daily_bars(
     if tip:
         expected_symbols = set(expected_tdx_symbols) | set(expected_fallback_symbols or [])
         if not historical_tip:
-            staged_before_gapfill = staging._staged_daily_bar_symbols(config, run_id, end)
-            had_tip_gap = bool(expected_symbols - staged_before_gapfill)
-            gap = gapfill._gapfill_tip_via_clist(
-                config, end, run_id, expected_symbols=expected_tdx_symbols
-            )
-            rows_read += int(gap.get("rows_read", 0))
-            rows_written += int(gap.get("rows_written", 0))
-            findings.extend(gap.get("audit_findings") or [])
-            capture_source_outcomes(gap, "tip_clist_gapfill")
-            # A clean primary day still needs an independent peer capture. The
-            # gap-fill path already captures one when it had to query the
-            # clist; avoid issuing that expensive full-market request twice.
-            if not had_tip_gap and expected_symbols:
+            # Tip keys TDX missed go to the per-symbol chain below; the
+            # EastMoney clist snapshot (push2) no longer fills them. The
+            # failover peer snapshot is still taken once a day for the
+            # revision gate, gap or no gap.
+            if expected_symbols:
                 from cnequity.quality.failover import (
                     failover_spec,
-                    snapshot_daily_bars_clist,
+                    snapshot_daily_bars_peer,
                 )
 
                 failover = failover_spec(config, "daily_bars")
                 if failover is not None and failover.snapshot_cadence == "daily":
                     try:
-                        backup_snapshot = snapshot_daily_bars_clist(
+                        backup_snapshot = snapshot_daily_bars_peer(
                             config,
                             trade_date=end,
                             run_id=run_id,
-                            batch_id="em-clist-independent-snapshot",
                             symbols=sorted(expected_symbols),
                         )
                         if backup_snapshot is None or backup_snapshot.is_empty():
@@ -169,9 +163,8 @@ def _finish_daily_bars(
             expected_symbols - staging._staged_daily_bar_symbols(config, run_id, end)
         )
         if missing_staged:
-            # clist is a live snapshot: it can supplement today's close but
-            # must never be re-stamped onto an older retry date. Per-symbol
-            # kline is also the bounded second chance for today's clist misses.
+            # The per-symbol chain (exchange, Sina, THS, Baostock) is the
+            # tip's gap-fill.
             kline = gapfill_chain._gapfill_multiday_via_kline(
                 config,
                 run_id,
@@ -183,7 +176,7 @@ def _finish_daily_bars(
             rows_read += int(kline.get("rows_read", 0))
             rows_written += int(kline.get("rows_written", 0))
             findings.extend(kline.get("audit_findings") or [])
-            capture_source_outcomes(kline, "tip_kline_gapfill")
+            capture_gapfill_evidence(kline, "tip_kline_gapfill")
             explicit_no_data.update(kline.get("expected_no_data_symbols") or [])
             source_empty_symbols.update(kline.get("expected_no_data_symbols") or [])
     elif failed_symbols or expected_tdx_symbols or expected_fallback_symbols:
@@ -206,7 +199,7 @@ def _finish_daily_bars(
             rows_read += int(gap.get("rows_read", 0))
             rows_written += int(gap.get("rows_written", 0))
             findings.extend(gap.get("audit_findings") or [])
-            capture_source_outcomes(gap, "failed_batch_gapfill")
+            capture_gapfill_evidence(gap, "failed_batch_gapfill")
             explicit_no_data.update(gap.get("expected_no_data_symbols") or [])
             source_empty_symbols.update(gap.get("expected_no_data_symbols") or [])
             # A source can complete the failed symbol set in two valid ways:
@@ -217,7 +210,7 @@ def _finish_daily_bars(
             # a failed state.  Do not clear errors for an unattempted fallback
             # with neither rows nor explicit expected-no-data evidence.
             if gap.get("complete", False) and (
-                gap.get("filled") or gap.get("expected_no_data_symbols")
+                gap.get("filled") or gap.get("expected_no_data_symbols") or gap.get("no_trade_keys")
             ):
                 _resolve_recovered_daily_batches(config, run_id, resolved_symbols=failed_set)
 
@@ -231,11 +224,13 @@ def _finish_daily_bars(
                 start=gap_start,
                 end=gap_end,
                 require_complete=False,
+                # TDX served these symbols rows and left the missing sessions out.
+                primary_answered=frozenset(partial_only) & set(expected_tdx_symbols or ()),
             )
             rows_read += int(gap.get("rows_read", 0))
             rows_written += int(gap.get("rows_written", 0))
             findings.extend(gap.get("audit_findings") or [])
-            capture_source_outcomes(gap, "partial_key_gapfill")
+            capture_gapfill_evidence(gap, "partial_key_gapfill")
             explicit_no_data.update(gap.get("expected_no_data_symbols") or [])
             source_empty_symbols.update(gap.get("expected_no_data_symbols") or [])
 
@@ -301,11 +296,15 @@ def _finish_daily_bars(
     # from before a listing that has not happened.
     certified_no_data: set[str] = set(probe_settled)
     unresolved_tolerated: set[str] = set()
-
+    over_tolerance = False
+    # A quiet tip settles only that session. A symbol with other staged
+    # sessions still goes through the interior-key check below.
+    quiet_tip = {s for s, d in no_trade_keys if d == end}
     if tip:
+        certified_no_data.update(quiet_tip)
         staged = staging._staged_daily_bar_symbols(config, run_id, end)
         expected_symbols = set(expected_tdx_symbols) | set(expected_fallback_symbols or [])
-        missing_staged = expected_symbols - staged
+        missing_staged = expected_symbols - staged - quiet_tip
         if missing_staged:
             certified, unknown, ownership = admission._certify_missing_daily_symbols(
                 config,
@@ -373,7 +372,8 @@ def _finish_daily_bars(
                     }
                 )
                 if not tolerated:
-                    StateStore(config.meta_root).record_outstanding_keys(
+                    owe_keys(
+                        config,
                         "daily_bars",
                         {(symbol, end) for symbol in unknown},
                         run_id=run_id,
@@ -383,13 +383,15 @@ def _finish_daily_bars(
                     raise SourceUnavailableError(
                         f"daily_bars {end}: no usable rows after permitted failover." + remedy
                     )
-                owed = StateStore(config.meta_root).record_outstanding_keys(
+                owed = owe_keys(
+                    config,
                     "daily_bars",
                     {(symbol, end) for symbol in unknown},
                     run_id=run_id,
                     reason="unresolved_tip",
                 )
                 unresolved_tolerated.update(unknown)
+                over_tolerance = len(unknown) > budget
                 logger.warning(
                     "%s; coverage threshold %d keys, publishing valid rows "
                     "(%d key(s) now owed — `cne backfill daily_bars --outstanding`).%s",
@@ -413,7 +415,7 @@ def _finish_daily_bars(
             dict.fromkeys((expected_tdx_symbols or []) + (expected_fallback_symbols or []))
         )
         staged = staging._staged_daily_bar_symbols(config, run_id, end)
-        missing_staged = set(all_expected_symbols) - staged
+        missing_staged = set(all_expected_symbols) - staged - quiet_tip
         if missing_staged:
             certified, unknown, ownership = admission._certify_missing_daily_symbols(
                 config,
@@ -488,9 +490,11 @@ def _finish_daily_bars(
                     }
                 )
                 if not tolerated:
-                    StateStore(config.meta_root).record_outstanding_keys(
+                    owe_keys(
+                        config,
                         "daily_bars",
-                        admission._owed_keys_for_symbols(config, unknown, start, end),
+                        admission._owed_keys_for_symbols(config, unknown, start, end)
+                        - no_trade_keys,
                         run_id=run_id,
                         reason="source_unavailable",
                     )
@@ -502,11 +506,17 @@ def _finish_daily_bars(
                 # whole sweep window for a symbol listed halfway through it
                 # would owe sessions that never existed, and a debt nothing can
                 # ever pay off is worse than no ledger at all.
-                owed_pairs = admission._owed_keys_for_symbols(config, unknown, start, end)
-                owed = StateStore(config.meta_root).record_outstanding_keys(
-                    "daily_bars", owed_pairs, run_id=run_id, reason="unresolved_symbol"
+                owed_pairs = (
+                    admission._owed_keys_for_symbols(config, unknown, start, end) - no_trade_keys
+                )
+                owed = owe_keys(
+                    config, "daily_bars", owed_pairs, run_id=run_id, reason="unresolved_symbol"
                 )
                 unresolved_tolerated.update(unknown)
+                # ``unknown`` lacks the window's last session: the day asked for.
+                over_tolerance = len(unknown) > admission._unresolved_budget(
+                    config, len(all_expected_symbols), tip=True
+                )
                 logger.warning(
                     "%s; continuing (%d key(s) now owed — "
                     "`cne backfill daily_bars --outstanding`).%s",
@@ -543,8 +553,18 @@ def _finish_daily_bars(
         for leg_symbols, leg_start in legs:
             if leg_symbols and leg_start < end:
                 missing_pairs |= staging._staged_daily_bar_missing_keys(
-                    config, run_id, list(dict.fromkeys(leg_symbols)), leg_start, end
+                    config,
+                    run_id,
+                    list(dict.fromkeys(leg_symbols)),
+                    leg_start,
+                    end,
+                    no_trade_keys=no_trade_keys,
                 )
+        # Some funds supplied no rows at all. The key check above must
+        # account for every earlier session before certifying that window.
+        if quiet_tip:
+            observed = staging._staged_daily_bar_symbols(config, run_id, None, start=start, end=end)
+            certified_no_data.update(quiet_tip - observed - {s for s, _ in missing_pairs})
         if missing_pairs:
             missing_symbols = {symbol for symbol, _day in missing_pairs}
             # Judged against the keys this sweep actually asked for, not the
@@ -591,8 +611,8 @@ def _finish_daily_bars(
             # for these sessions again — the watermark has moved over them. The
             # ledger is the only thing that remembers, and `cne backfill
             # daily_bars --outstanding` is what works it off.
-            outstanding = StateStore(config.meta_root).record_outstanding_keys(
-                "daily_bars", missing_pairs, run_id=run_id, reason="interior_gap"
+            outstanding = owe_keys(
+                config, "daily_bars", missing_pairs, run_id=run_id, reason="interior_gap"
             )
             _mark_unresolved_daily_bar_batches(config, run_id, missing_pairs)
             unresolved_tolerated.update(missing_symbols)
@@ -672,7 +692,7 @@ def _finish_daily_bars(
         # init staged 3,894,608 rows and published none of them.
         result["batch_settled"] = True
         result["coverage_status"] = "partial"
-        result["reason_code"] = "source_scope_incomplete"
+        result["reason_code"] = OVER_TOLERANCE if over_tolerance else "source_scope_incomplete"
     return result
 
 

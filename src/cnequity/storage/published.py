@@ -27,7 +27,13 @@ import polars as pl
 import pyarrow.parquet as pq
 
 from cnequity.domain.datasets import DATASETS
-from cnequity.domain.partitions import parse_partition
+from cnequity.storage.read_cache import MISS, ReadCache
+from equitylake_core.partitions import parse_partition
+
+#: Combined day digests for a published file list. The partition cache already
+#: skips unchanged files; this skips restamping and recombining them.
+_DIGESTS: dict[tuple, dict[date, str]] = {}
+_DIGESTS_KEPT = ReadCache("day_digests", max_bytes=8 * 1024 * 1024)
 
 
 @dataclass(frozen=True)
@@ -124,21 +130,61 @@ def _as_date(value: str | None, *, upper: bool) -> date | None:
         return period.end if upper else period.start
 
 
-def _from_catalog(config, dataset: str, generation: Path) -> Published | None:
-    from cnequity.query.catalog_read import generation_identity, published_stats
+def _from_catalog(config, dataset: str, revision: str) -> Published | None:
+    from cnequity.query.catalog_read import published_stats
+    from cnequity.storage.catalog_bridge import lake_root
+    from cnequity.storage.lake_write import _LAID_OUT
+    from equitylake_core.catalog import lake_data_root
 
-    identity = generation_identity(generation)
-    if identity is None:
-        return None
-    found = published_stats(config, *identity, column=DATASETS[dataset].partition_col)
+    identity = (dataset, revision)
+    table = lake_data_root(lake_root(config)) / "main" / dataset
+    column = DATASETS[dataset].partition_col
+    found = published_stats(config, *identity, column=None)
     if found is None:
         return None
     stats, unique, schema = found
     if not stats:
         return None
+
+    def folder(path: str) -> str | None:
+        """The partition folder of a file the lake's writers laid out, else ``None``."""
+        relative = Path(path)
+        if table not in relative.parents or not _LAID_OUT.match(relative.name):
+            return None
+        parts = relative.relative_to(table).parts
+        return parts[0] if len(parts) == 2 else "" if len(parts) == 1 else None
+
+    folders = [folder(item.path) for item in stats]
+    if None not in folders:
+        # One group per partition: its range is the partition's period, as in
+        # a generation, so nothing is read from the catalog's statistics.
+        grouped: dict[str, list] = {}
+        for name, item in zip(folders, stats, strict=True):
+            grouped.setdefault(name, []).append(item)
+        groups = []
+        for name, items in sorted(grouped.items()):
+            period = parse_partition(name) if name and column else None
+            groups.append(
+                FileGroup(
+                    key=name,
+                    files=tuple(Path(item.path) for item in sorted(items, key=lambda i: i.path)),
+                    low=period.start if period else None,
+                    high=period.end if period else None,
+                    bytes=sum(item.bytes for item in items),
+                    rows=sum(item.rows for item in items),
+                )
+            )
+        return Published(dataset, table, tuple(groups), True, unique, schema)
+    # Files the catalog laid out itself: every file is a group, bounded by its statistics.
+    found = published_stats(config, *identity, column=column)
+    if found is None:
+        return None
+    stats, unique, schema = found
     root = Path(stats[0].path).parent
     while root.name.startswith(("year=", "month=")):
         root = root.parent
+    if any(root not in Path(item.path).parents for item in stats):
+        root = table
     groups = tuple(
         FileGroup(
             key=Path(item.path).relative_to(root).as_posix(),
@@ -188,19 +234,59 @@ def _from_generation(dataset: str, root: Path) -> Published:
     return Published(dataset, root, tuple(groups), False, False)
 
 
+#: Catalog file groups already built for one dataset revision.
+_PUBLISHED: dict[tuple, Published | None] = {}
+_PUBLISHED_KEPT = ReadCache("catalog_published")
+
+
 def catalog_published(config, dataset: str, read_context=None) -> Published | None:
     """*dataset*'s published files when the lake catalog holds them, else ``None``."""
-    from cnequity.storage.read_context import read_root
+    from cnequity.read_trace import note
 
-    return _from_catalog(config, dataset, Path(read_root(config, dataset, read_context)))
+    note(dataset)
+    from cnequity.storage.read_context import selected_revision
+
+    revision = selected_revision(config, dataset, read_context)
+    if revision is None:
+        return None
+    key = (str(config.data_root), dataset, revision)
+    if key in _PUBLISHED:
+        return _PUBLISHED[key]
+    from cnequity.storage.catalog_bridge import lake_root
+
+    root = lake_root(config)
+    stored = _PUBLISHED_KEPT.get(root, dataset, key)
+    if stored is not MISS:
+        _PUBLISHED[key] = stored
+        return stored
+    found = _from_catalog(config, dataset, revision)
+    if len(_PUBLISHED) > 256:
+        _PUBLISHED.clear()
+    _PUBLISHED[key] = found
+    if found is not None:
+        _PUBLISHED_KEPT.put(root, dataset, key, found)
+    return found
 
 
 def published(config, dataset: str, read_context=None) -> Published:
-    """*dataset*'s published files, pinned by *read_context* when one is given."""
-    from cnequity.storage.read_context import read_root
+    """*dataset*'s published files, pinned by *read_context* when one is given.
 
-    root = Path(read_root(config, dataset, read_context))
-    return _from_catalog(config, dataset, root) or _from_generation(dataset, root)
+    A lake reads only its catalog; a folder without one is read as it is.
+    """
+    from cnequity.read_trace import note
+
+    note(dataset)
+    from cnequity.storage.locator import logical_root
+    from cnequity.storage.revisions import is_lake_meta
+
+    found = catalog_published(config, dataset, read_context)
+    if found is not None:
+        return found
+    root = logical_root(config, dataset)
+    if is_lake_meta(config.meta_root):
+        # A lake that has published none of it holds no rows.
+        return Published(dataset, root, (), False, False)
+    return _from_generation(dataset, root)
 
 
 #: Bump when the digest computation changes; every cached answer is then recomputed.
@@ -269,26 +355,48 @@ def day_digests(config, dataset: str, read_context=None) -> dict[date, str]:
     store = published(config, dataset, read_context)
     if not store.groups:
         return {}
+    memo = (
+        str(config.data_root),
+        dataset,
+        tuple((group.key, tuple(str(path) for path in group.files)) for group in store.groups),
+        _DIGEST_VERSION,
+        _duckdb_major_minor(),
+    )
+    hit = _DIGESTS.get(memo)
+    if hit is not None:
+        return dict(hit)
+    from cnequity.storage.catalog_bridge import lake_root
+
+    root = lake_root(config)
+    stored = _DIGESTS_KEPT.get(root, dataset, memo)
+    if stored is not MISS:
+        _DIGESTS[memo] = stored
+        return dict(stored)
+
+    con_holder: list[duckdb.DuckDBPyConnection | None] = [None]
 
     def compute(files: list[Path]) -> list:
         paths = ", ".join("'" + Path(path).as_posix().replace("'", "''") + "'" for path in files)
         scan = f"read_parquet([{paths}], union_by_name = true, hive_partitioning = false)"
-        con = duckdb.connect()
-        try:
-            present = {row[0] for row in con.execute(f"DESCRIBE SELECT * FROM {scan}").fetchall()}
-            rows = con.execute(_day_rows_sql(scan, present, dataset, column)).fetchall()
-        finally:
-            con.close()
+        if con_holder[0] is None:
+            con_holder[0] = duckdb.connect()
+        con = con_holder[0]
+        present = {row[0] for row in con.execute(f"DESCRIBE SELECT * FROM {scan}").fetchall()}
+        rows = con.execute(_day_rows_sql(scan, present, dataset, column)).fetchall()
         return [[day.isoformat(), count, xor, total] for day, count, xor, total in rows if day]
 
-    answers = cached_partition_values(
-        config.meta_root,
-        store.root,
-        f"day_digests-{dataset}",
-        {group.key: list(group.files) for group in store.groups},
-        compute,
-        version=_DIGEST_VERSION * 1000 + _duckdb_major_minor(),
-    )
+    try:
+        answers = cached_partition_values(
+            config.meta_root,
+            store.root,
+            f"day_digests-{dataset}",
+            {group.key: list(group.files) for group in store.groups},
+            compute,
+            version=_DIGEST_VERSION * 1000 + _duckdb_major_minor(),
+        )
+    finally:
+        if con_holder[0] is not None:
+            con_holder[0].close()
     combined: dict[str, list[int]] = {}
     for parts in answers.values():
         for day, count, xor, total in parts:
@@ -296,7 +404,12 @@ def day_digests(config, dataset: str, read_context=None) -> dict[date, str]:
             entry[0] += int(count)
             entry[1] ^= int(xor)
             entry[2] += int(total)
-    return {date.fromisoformat(day): _digest(*entry) for day, entry in combined.items()}
+    found = {date.fromisoformat(day): _digest(*entry) for day, entry in combined.items()}
+    if len(_DIGESTS) > 32:
+        _DIGESTS.clear()
+    _DIGESTS[memo] = found
+    _DIGESTS_KEPT.put(root, dataset, memo, found)
+    return dict(found)
 
 
 def period_digest(days: dict[date, str], period_days) -> str | None:
@@ -311,49 +424,3 @@ def _duckdb_major_minor() -> int:
 
     major, minor, *_ = (int(part) for part in duckdb.__version__.split(".")[:2] + ["0"])
     return major * 100 + minor
-
-
-def export_partitioned(config, dataset: str, destination: Path, read_context=None) -> list[Path]:
-    """Write *dataset*'s published rows under *destination* in its own partition layout.
-
-    One file per partition, ``<column>=<value>/part-merged.parquet`` (or one
-    ``part-merged.parquet`` for an unpartitioned dataset), holding exactly the
-    table's columns: what a generation of this dataset looks like after a
-    file merge. Snapshots of a revision published only into the lake catalog
-    are taken this way, so verifying and restoring them works as for any other.
-    """
-    from cnequity.domain.partitions import partition_value
-
-    store = published(config, dataset, read_context)
-    scan = store.scan()
-    if scan is None:
-        return []
-    spec = DATASETS[dataset]
-    column = spec.partition_col
-    frame = scan.collect()
-    if column is None or column not in frame.columns:
-        target = destination / "part-merged.parquet"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        frame.write_parquet(target)
-        return [target]
-    dtype = frame.schema[column]
-    if dtype == pl.String:
-        labels = frame[column]
-    else:
-        granularity = spec.partition_granularity
-        labels = pl.Series(
-            [
-                None if day is None else partition_value(day, granularity)
-                for day in frame[column].cast(pl.Date)
-            ]
-        )
-    written: list[Path] = []
-    frame = frame.with_columns(labels.alias("__partition"))
-    for (label,), group in frame.partition_by("__partition", as_dict=True).items():
-        if label is None:
-            continue
-        target = destination / f"{column}={label}" / "part-merged.parquet"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        group.drop("__partition").write_parquet(target)
-        written.append(target)
-    return sorted(written)

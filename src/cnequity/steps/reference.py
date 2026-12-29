@@ -9,19 +9,22 @@ from datetime import date, timedelta
 
 import polars as pl
 
-from cnequity.adapters.calendar.exchange_calendar import calendar_seed_end, curated_bar_dates
-from cnequity.adapters.eastmoney.instruments import enrich_instrument_list_dates
-from cnequity.adapters.tdx_protocol.client import (
-    fetch_instruments,
-    fetch_trading_calendar,
-    fetch_trading_status,
-    normalize_with_source,
-)
 from cnequity.config import Config
+from cnequity.datasets.instruments.list_dates import enrich_instrument_list_dates
+from cnequity.datasets.instruments.tdx import fetch_instruments
+from cnequity.datasets.trading_calendar.exchange_calendar import (
+    calendar_seed_end,
+    confirmed_calendar_end,
+    curated_bar_dates,
+    load_official_calendar,
+    szse_calendar_month_path,
+)
+from cnequity.datasets.trading_calendar.source import fetch_trading_calendar
+from cnequity.datasets.trading_status.source import fetch_trading_status
 from cnequity.domain.frames import with_columns_unless_blank
-from cnequity.domain.http_policy import SourceCoolingDown
 from cnequity.domain.market_profile import BSE_FIRST_SESSION, served
-from cnequity.domain.schemas import with_provenance
+from cnequity.domain.market_time import shanghai_today
+from cnequity.domain.schemas import normalize_with_source, with_provenance
 from cnequity.domain.symbols import (
     is_all_a_symbol,
     is_cdr_symbol,
@@ -39,6 +42,7 @@ from cnequity.domain.trading_status import (
     split_before_listing,
 )
 from cnequity.i18n import N_
+from cnequity.meta_layout import SOURCE_CACHE
 from cnequity.orchestrator.manifest import Manifest
 from cnequity.orchestrator.outcomes import (
     SOURCE_LIMIT_REASONS,
@@ -60,6 +64,7 @@ from cnequity.quality.st_coverage import (
     st_evidence_unsupported_symbols,
     write_st_checkpoint,
 )
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 from cnequity.run_scope import backfill_of, set_backfill
 from cnequity.steps.common import (
     BACKFILL_START,
@@ -72,6 +77,8 @@ from cnequity.steps.common import (
 )
 from cnequity.steps.http_common import write_fetched
 from cnequity.storage.state import StateStore
+from equitylake_core.files import replace_with_retry
+from equitylake_core.http_policy import SourceCoolingDown
 
 logger = logging.getLogger(__name__)
 
@@ -94,13 +101,19 @@ _ST_BACKFILL_CHUNK = 20
 _TUSHARE_ST_BACKFILL_CHUNK = 500
 
 
-@register_step("instruments", group="core", requires_workers=False)
+# Listing dates fall back to each code's first traded bar already in the lake.
+@register_step("instruments", group="core", requires_workers=False, optional_inputs=("daily_bars",))
 def step_instruments(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
     rl = config.tdx_rate_limit_spec()
     backfill = backfill_of(config).active
     stage = stage_progress(logger, "instruments", 6 if backfill else 5)
     stage(N_("TDX security list"))
-    df = fetch_instruments(rate_limit=rl, allow_mock=config.tdx_allow_mock, config=config)
+    df = fetch_instruments(
+        rate_limit=rl,
+        allow_mock=config.tdx_allow_mock,
+        config=config,
+        known_names=_known_names(config),
+    )
     df = normalize_with_source(df, "tdx_protocol")
     # Enrichment last, and deliberately: it fills null list_dates from
     # EastMoney, and the two merges below are exactly where the undated rows
@@ -119,10 +132,15 @@ def step_instruments(config: Config, trade_date: date, run_id: str, context: dic
     # names it cannot date yet. Re-deriving every date daily cost ~100s of
     # Baostock paging (2,000 rows per ~14s page) for answers already held.
     df = _carry_known_list_dates(config, df)
+    df = _fill_beijing_listing_dates(config, df)
+    df = _fill_recent_beijing_listing_dates(config, df, trade_date)
     ask_vendors = _undated_need_vendors(config, df, trade_date)
     stage(N_("fund listing dates"), held=df.height)
     df = _enrich_etf_list_dates_from_profiles(config, df, trade_date)
-    if ask_vendors and config.ingest_listed_funds and config.sources.get("exchange", True):
+    # The exchanges' own fund lists answer for nearly every ETF/LOF in two
+    # requests, so they come before the vendors whatever the ingest scope:
+    # behind them EastMoney's push2 was the only other source of these dates.
+    if ask_vendors and config.sources.get("exchange", True):
         df, listing_findings = _enrich_fund_list_dates_from_exchange(config, df, trade_date, run_id)
         findings.extend(listing_findings)
     stage(N_("listing dates (Baostock, EastMoney)"), held=df.height)
@@ -207,9 +225,9 @@ def _classify_new_delistings(config: Config) -> list[dict]:
 def _enrich_fund_list_dates_from_exchange(
     config: Config, instruments: pl.DataFrame, on: date, run_id: str
 ) -> tuple[pl.DataFrame, list[dict]]:
-    from cnequity.adapters.eastmoney.instruments import _fill_list_dates
-    from cnequity.adapters.exchange.fund_listings import fetch_exchange_fund_listings
-    from cnequity.storage.raw_archive import RawPayloadArchive
+    from cnequity.datasets.instruments.exchange_funds import fetch_exchange_fund_listings
+    from cnequity.datasets.instruments.list_dates import _fill_list_dates
+    from cnequity.storage.raw_archive import raw_archive
 
     missing = instruments.filter((pl.col("asset_type") == "etf") & pl.col("list_date").is_null())
     if missing.is_empty():
@@ -217,13 +235,7 @@ def _enrich_fund_list_dates_from_exchange(
     exchanges = {symbol.rsplit(".", 1)[1] for symbol in missing["symbol"].to_list()}
     try:
         dates, wire = fetch_exchange_fund_listings(config, exchanges=exchanges)
-        archive = RawPayloadArchive(
-            config.meta_root,
-            enabled=True,
-            datasets=["instruments"],
-            compression=config.raw_archive_compression,
-            max_payload_bytes=config.raw_archive_max_payload_bytes,
-        )
+        archive = raw_archive(config, "instruments")
         for url, payload, params, kind in wire:
             archive.archive(
                 "instruments",
@@ -373,6 +385,15 @@ def _require_beijing_instrument_scope(
     }
 
 
+def _known_names(config: Config) -> dict[str, str]:
+    """The lake's names, to complete the ones an exchange day marker cut (``XD贵州茅``)."""
+    existing = load_curated_instruments(config)
+    if existing is None or "name" not in existing.columns:
+        return {}
+    named = existing.filter(pl.col("name").is_not_null())
+    return dict(zip(named["symbol"].to_list(), named["name"].to_list(), strict=True))
+
+
 def _carry_lake_facts(config: Config, df: pl.DataFrame) -> pl.DataFrame:
     """Keep the facts this lake knows and no vendor reports.
 
@@ -438,16 +459,19 @@ def _merge_bse_instruments(config: Config, df: pl.DataFrame, trade_date: date) -
     """
     if not config.sources.get("bse", True):
         return df
-    from cnequity.adapters.bse.instruments import fetch_bse_instruments
+    from cnequity.datasets.instruments.bse import fetch_bse_instruments
 
     try:
         board = fetch_bse_instruments(trade_date, config=config)
     except Exception as exc:  # noqa: BLE001 — the sweep replay is the floor
         logger.warning("instruments: BSE board unavailable for %s: %s", trade_date, exc)
-        return df
+        return _carry_listed_beijing(config, df, trade_date)
     if board.is_empty():
-        return df
+        logger.warning("instruments: BSE board empty for %s", trade_date)
+        return _carry_listed_beijing(config, df, trade_date)
 
+    later = "board_session" in board.columns and board["board_session"].max() != trade_date
+    board = board.drop("board_session", strict=False)
     known = set(df["symbol"].to_list()) if not df.is_empty() else set()
     fresh = board.filter(~pl.col("symbol").is_in(list(known)))
     if not fresh.is_empty():
@@ -459,9 +483,41 @@ def _merge_bse_instruments(config: Config, df: pl.DataFrame, trade_date: date) -
     # The names are worth carrying for the ones already known, too: these rows
     # came in from a code-space sweep with `name` null, and Beijing's ST
     # designation lives in 证券简称 and nowhere else this pipeline can reach.
-    return pl.concat(
+    merged = pl.concat(
         [with_provenance(board, source="bse", data_version="v1"), df], how="diagonal_relaxed"
     )
+    # A later session's board cannot say who had left by *trade_date*: a stock
+    # whose last session that was is off it already, and is not absent yet.
+    return _carry_listed_beijing(config, merged, trade_date) if later else merged
+
+
+def _carry_listed_beijing(config: Config, df: pl.DataFrame, trade_date: date) -> pl.DataFrame:
+    """Keep currently listed Beijing names when the board cannot be read.
+
+    The code-space sweep replay only knows the last discover run. Names that
+    entered through the daily board — 32 of them on 2026-12-15 — vanish from
+    the snapshot when the board answers 403, and two such days stamp a sticky
+    ``delist_date`` on stocks that are still trading.
+    """
+    from cnequity.storage.instruments import reconcile_beijing_delistings
+
+    held = load_curated_instruments(config)
+    if held is None or held.is_empty() or "symbol" not in held.columns:
+        return df
+    live = reconcile_beijing_delistings(config, held, through=trade_date).filter(
+        pl.col("symbol").str.ends_with(".BJ")
+    )
+    if "delist_date" in live.columns:
+        live = live.filter(pl.col("delist_date").is_null() | (pl.col("delist_date") >= trade_date))
+    known = set(df["symbol"].to_list()) if not df.is_empty() else set()
+    missing = live.filter(~pl.col("symbol").is_in(sorted(known)))
+    if missing.is_empty():
+        return df
+    logger.warning(
+        "instruments: carried %d listed Beijing name(s) from the lake that no board for the session lists",
+        missing.height,
+    )
+    return pl.concat([df, missing], how="diagonal_relaxed")
 
 
 def _merge_untdxable_instruments(config: Config, df: pl.DataFrame) -> pl.DataFrame:
@@ -522,7 +578,7 @@ def _instrument_basics_once(config: Config) -> Callable[[], pl.DataFrame]:
 
     def basics() -> pl.DataFrame:
         if "frame" not in held:
-            from cnequity.adapters.baostock import instruments as baostock_instruments
+            from cnequity.datasets.instruments import baostock as baostock_instruments
 
             held["frame"] = baostock_instruments.fetch_instrument_basics(config=config)
             basics.fetched = True
@@ -538,6 +594,82 @@ def _instrument_basics_once(config: Config) -> Callable[[], pl.DataFrame]:
 _UNDATED_RECHECK_DAYS = 7
 _UNDATED_CHECKED_ON = "undated_checked_on"
 _UNDATED_SYMBOLS = "undated_symbols"
+#: ``meta/source_cache/instruments_undated.json``: names a vendor round could not date.
+_UNDATED_RECORD = "instruments_undated"
+
+
+def _undated_beijing(frame: pl.DataFrame) -> pl.DataFrame:
+    return frame.filter(
+        (pl.col("source") == "bse")
+        & (pl.col("asset_type") == "stock")
+        & pl.col("symbol").str.ends_with(".BJ")
+        & pl.col("list_date").is_null()
+        & pl.col("delist_date").is_null()
+    )
+
+
+def _fill_beijing_listing_dates(config: Config, frame: pl.DataFrame) -> pl.DataFrame:
+    """Date the Beijing stocks the lake cannot date yet, all in one request.
+
+    Asked only while one is undated: once on a new lake, then on the days a
+    new listing appears. A failed request leaves them undated for tomorrow.
+    """
+    from cnequity.datasets.instruments.eastmoney_beijing import fetch_beijing_listing_dates
+    from cnequity.datasets.instruments.list_dates import _fill_list_dates
+
+    if (
+        config.tdx_allow_mock
+        or not config.sources.get("eastmoney", True)
+        or "source" not in frame.columns
+        or _undated_beijing(frame).is_empty()
+    ):
+        return frame
+    try:
+        dates = fetch_beijing_listing_dates(config)
+    except Exception as exc:  # noqa: BLE001 — enrichment never fails the directory
+        logger.warning("instruments: Beijing listing dates unavailable: %s", exc)
+        return frame
+    today = shanghai_today()
+    wanted = set(_undated_beijing(frame)["symbol"])
+    return _fill_list_dates(frame, {s: d for s, d in dates.items() if s in wanted and d <= today})
+
+
+def _fill_recent_beijing_listing_dates(
+    config: Config, frame: pl.DataFrame, trade_date: date
+) -> pl.DataFrame:
+    """Recover IPOs missed during a board outage, after carrying known dates.
+
+    A first appearance is not a listing date. Only a dated CNINFO listing
+    event can fill it. Limit scans to the previous five published sessions.
+    """
+    import httpx
+
+    from cnequity.datasets.instruments.cninfo_listings import fetch_listing_calendar
+    from cnequity.datasets.instruments.list_dates import _fill_list_dates
+    from cnequity.query.calendar import list_trading_dates as published_dates
+
+    if not config.sources.get("cninfo", False) or "source" not in frame.columns:
+        return frame
+    missing = _undated_beijing(frame)
+    if missing.is_empty():
+        return frame
+    wanted = set(missing["symbol"])
+    days = published_dates(
+        config, trade_date - timedelta(days=30), trade_date - timedelta(days=1), warn_partial=False
+    )
+    dates: dict[str, date] = {}
+    conflicts: set[str] = set()
+    for day in reversed(days[-5:]):
+        try:
+            events = fetch_listing_calendar(config, day)
+        except (OSError, ValueError, RuntimeError, httpx.HTTPError) as exc:
+            logger.warning("BSE listing-date enrichment unavailable for %s: %s", day, exc)
+            break
+        for symbol in wanted.intersection(events):
+            if events[symbol] != day or symbol in dates:
+                conflicts.add(symbol)
+            dates[symbol] = day
+    return _fill_list_dates(frame, {s: d for s, d in dates.items() if s not in conflicts})
 
 
 def _carry_known_list_dates(config: Config, df: pl.DataFrame) -> pl.DataFrame:
@@ -577,18 +709,18 @@ def _undated_need_vendors(config: Config, df: pl.DataFrame, on: date) -> bool:
     undated = _undated_symbols(df)
     if not undated:
         return False
-    state = StateStore(config.meta_root)
-    checked_on = state.get_date("instruments", _UNDATED_CHECKED_ON)
+    state = StateStore(config.meta_root, SOURCE_CACHE)
+    checked_on = state.get_date(_UNDATED_RECORD, _UNDATED_CHECKED_ON)
     if checked_on is None or not 0 <= (on - checked_on).days < _UNDATED_RECHECK_DAYS:
         return True
-    return not undated <= state.get_string_set("instruments", _UNDATED_SYMBOLS)
+    return not undated <= state.get_string_set(_UNDATED_RECORD, _UNDATED_SYMBOLS)
 
 
 def _remember_undated(config: Config, df: pl.DataFrame, on: date) -> None:
     """Record the names a full vendor round could not date."""
-    state = StateStore(config.meta_root)
-    state.set_string_set("instruments", _UNDATED_SYMBOLS, _undated_symbols(df))
-    state.set_date("instruments", on, field=_UNDATED_CHECKED_ON)
+    state = StateStore(config.meta_root, SOURCE_CACHE)
+    state.set_string_set(_UNDATED_RECORD, _UNDATED_SYMBOLS, _undated_symbols(df))
+    state.set_date(_UNDATED_RECORD, on, field=_UNDATED_CHECKED_ON)
 
 
 def _merge_delisted_instruments(
@@ -694,16 +826,40 @@ def _earliest_bar_date(config: Config) -> date | None:
     """
     earliest: date | None = None
     for dataset in ("index_bars", "daily_bars"):
-        root = config.curated_root / dataset
-        if not root.exists():
-            continue
-        dates = curated_bar_dates(config.curated_root, dataset)
+        dates = curated_bar_dates(config, dataset)
         if not dates:
             continue
         first = min(dates)
         if first is not None and (earliest is None or first < earliest):
             earliest = first
     return earliest
+
+
+def _refresh_szse_calendar(config: Config, start: date, end: date) -> None:
+    """Cache SZSE's published months in [start, end]; best effort, one request per month.
+
+    Every month in the window is asked again on each run, since the exchange
+    can still change an announced month; months that are over keep their
+    cached copy. An unpublished month is not cached, so it stays unknown
+    rather than becoming closed.
+    """
+    from cnequity.datasets.trading_calendar.szse import fetch_month, months_between, parse_month
+
+    if not config.sources.get("exchange", False):
+        return
+    for year, month in months_between(start, end):
+        path = szse_calendar_month_path(config.meta_root, year, month)
+        try:
+            payload = fetch_month(year, month, config=config)
+        except Exception as exc:
+            logger.warning("SZSE calendar %d-%02d unavailable: %s", year, month, exc)
+            continue
+        if not parse_month(payload, year, month):
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        staging = path.with_suffix(".json.tmp")
+        staging.write_bytes(payload)
+        replace_with_retry(staging, path)
 
 
 @register_step("trading_calendar", group="core")
@@ -716,13 +872,32 @@ def step_trading_calendar(config: Config, trade_date: date, run_id: str, context
             start = earliest
     else:
         start = trade_date - timedelta(days=30)
-    # A year ahead, but never past the bundled holiday table. Beyond it no
-    # weekday can be classified, and asking anyway failed this step — and so
-    # phase 1 of every `cne init` and the daily calendar — from the first day
-    # the year ahead crossed the table's end. Shrinking forward coverage is
-    # the audit's `calendar_forward_coverage` warning to report, not a reason
-    # to stop.
-    end = min(trade_date + timedelta(days=365), max(calendar_seed_end(), trade_date))
+    # A year ahead, but never past what can be classified: the holiday table,
+    # then the months SZSE has published after it. Asking beyond that failed
+    # this step — and so phase 1 of every `cne init` and the daily calendar —
+    # from the first day the year ahead crossed the table's end. Shrinking
+    # forward coverage is the audit's `calendar_forward_coverage` warning to
+    # report, not a reason to stop.
+    horizon = trade_date + timedelta(days=365)
+    _refresh_szse_calendar(config, trade_date, horizon)
+    official = load_official_calendar(config.meta_root)
+    coverage_end = confirmed_calendar_end(official)
+    end = min(horizon, max(coverage_end, trade_date))
+    # Inside the table the table decides (the audit reports any disagreement);
+    # after it, SZSE's published days are the official answer.
+    beyond = {
+        day: is_session
+        for day, is_session in official.items()
+        if calendar_seed_end() < day <= coverage_end
+    }
+    known = (
+        pl.DataFrame(
+            {"trade_date": list(beyond), "is_trading": list(beyond.values())},
+            schema={"trade_date": pl.Date, "is_trading": pl.Boolean},
+        )
+        if beyond
+        else None
+    )
     rl = config.tdx_rate_limit_spec()
     seed_path = config.meta_root / "seeds" / "trading_calendar.csv"
     df = fetch_trading_calendar(
@@ -730,10 +905,18 @@ def step_trading_calendar(config: Config, trade_date: date, run_id: str, context
         end,
         rate_limit=rl,
         allow_mock=config.tdx_allow_mock,
-        curated_root=config.curated_root,
+        lake=config,
         seed_path=seed_path if seed_path.exists() else None,
+        known=known,
     )
     df = normalize_with_source(df, source="exchange_calendar")
+    if beyond:
+        df = df.with_columns(
+            pl.when(pl.col("trade_date") > calendar_seed_end())
+            .then(pl.lit("szse_calendar"))
+            .otherwise(pl.col("source"))
+            .alias("source")
+        )
     return write_simple(config, run_id, "trading_calendar", df)
 
 
@@ -762,7 +945,8 @@ def _delisted_instruments(config: Config) -> pl.DataFrame:
     them was published as not-under-risk-warning on every session since it
     delisted.
     """
-    from cnequity.adapters.exchange.st_lists import is_st_name
+    from cnequity.datasets.trading_status.exchange_names import is_st_name
+    from cnequity.storage.instruments import reconcile_beijing_delistings
 
     frame = load_curated_instruments(config)
     if frame is None or frame.is_empty():
@@ -774,6 +958,7 @@ def _delisted_instruments(config: Config) -> pl.DataFrame:
             schema={"symbol": pl.Utf8, "delist_date": pl.Date, "risk_warning": pl.Boolean}
         )
     name_col = pl.col("name") if "name" in frame.columns else pl.lit(None, dtype=pl.Utf8)
+    frame = reconcile_beijing_delistings(config, frame)
     impossible = impossible_delistings(frame)
     return (
         frame.filter(pl.col("delist_date").is_not_null() & ~pl.col("symbol").is_in(impossible))
@@ -806,7 +991,7 @@ def _beijing_status(
       the SH/SZ rate roughly a dozen BJ halts were stored as normal
       sessions.
 
-    Not a source switch under ADR-0003: there is no competing answer to
+    Not a source switch: there is no competing answer to
     override, only two columns the primary leaves unserved by construction.
     Best effort in both directions — a board that fails, or a walk too
     incomplete to read an absence, leaves EastMoney's rows exactly as they
@@ -817,7 +1002,7 @@ def _beijing_status(
     bj = served("bse_boards", day_symbols)
     if not bj or frame.is_empty():
         return frame
-    from cnequity.adapters.bse.trading_status import fetch_trading_status_bse
+    from cnequity.datasets.trading_status.bse import fetch_trading_status_bse
 
     try:
         result = fetch_trading_status_bse(bj, day, config=config)
@@ -880,7 +1065,7 @@ def _drop_unlisted_codes(
     sh_sz_board = None
     sh_sz = set(served("exchange_boards", candidates))
     if sh_sz and config.sources.get("exchange", True):
-        from cnequity.adapters.exchange.trading_status import fetch_trading_status_exchange
+        from cnequity.datasets.trading_status.exchange import fetch_trading_status_exchange
 
         try:
             sh_sz_board = fetch_trading_status_exchange(None, trade_date, config=config)
@@ -895,7 +1080,7 @@ def _drop_unlisted_codes(
             unlisted |= {s for s in sh_sz if s.rsplit(".", 1)[-1] in answered and s not in on_board}
     bj = candidates - sh_sz
     if bj and config.sources.get("bse", True):
-        from cnequity.adapters.bse.trading_status import board_names
+        from cnequity.datasets.trading_status.bse import board_names
 
         try:
             listed, complete = board_names(trade_date, config=config)
@@ -925,21 +1110,18 @@ def _drop_unlisted_codes(
 def first_traded_dates(config: Config, symbols: list[str]) -> pl.DataFrame:
     """``symbol / first_traded``: each code's earliest traded ``daily_bars`` session."""
     schema = {"symbol": pl.Utf8, "first_traded": pl.Date}
-    root = config.curated_root / "daily_bars"
     if not symbols:
         return pl.DataFrame(schema=schema)
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "daily_bars"):
         return pl.DataFrame(schema=schema)
     return (
-        scan_parquet_root(
-            root,
+        scan_dataset(
+            config,
+            "daily_bars",
             partition_col="trade_date",
             symbols=sorted(symbols),
             traded_only=True,
-            dataset="daily_bars",
-            meta_root=config.meta_root,
         )
         .group_by("symbol")
         .agg(pl.col("trade_date").min().alias("first_traded"))
@@ -1046,19 +1228,21 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
     # EastMoney is the only daily ST feed. An AkShare union used to sit here as a
     # "second source", but `ak.stock_zh_a_st_em` requests the same push2 clist
     # endpoint with the same `fs=m:0+f:4,m:1+f:4` filter that
-    # adapters/eastmoney/trading_status.py already queries — same vendor, same
+    # datasets/trading_status/eastmoney.py already queries — same vendor, same
     # board, same filter — so it could only ever repeat this answer or fail. The
     # push2 → push2delay failover in the EastMoney client is the real robustness
     # here. The one genuinely independent ST reading, baostock's per-day `isST`,
     # is a per-symbol sweep and stays where it is affordable: the `--backfill`
     # path below. See issue #3.
     # Per session: (day, exchange boards, EastMoney, carried forward, dated
-    # symbols left without a row, undated codes left without a row).
-    coverage: list[tuple[date, int, int, int, int, int]] = []
+    # symbols left without a row, undated codes left without a row, funds
+    # no board listed, left to the day's bars).
+    coverage: list[tuple[date, int, int, int, int, int, int]] = []
     source_errors: list[str] = []
     board_failures: list[str] = []
     cached_snapshot: pl.DataFrame | None = None
     list_dates: dict[str, date | None] | None = None
+    asset_types: dict[str, str | None] = {}
 
     def _cached_status(day: date) -> pl.DataFrame | None:
         """Carry each symbol's last first-hand status forward, or None.
@@ -1174,7 +1358,7 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
         bj = served("bse_boards", day_symbols)
 
         if sh_sz and config.sources.get("exchange", True):
-            from cnequity.adapters.exchange.trading_status import fetch_trading_status_exchange
+            from cnequity.datasets.trading_status.exchange import fetch_trading_status_exchange
 
             try:
                 result = fetch_trading_status_exchange(sh_sz, day, config=config)
@@ -1193,7 +1377,7 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
             sym for sym in sh_sz if is_etf_symbol(sym.rsplit(".", 1)[0], sym.rsplit(".", 1)[-1])
         ]
         if funds and config.sources.get("exchange", True):
-            from cnequity.adapters.exchange.trading_status import (
+            from cnequity.datasets.trading_status.exchange import (
                 fetch_fund_trading_status_exchange,
             )
 
@@ -1209,7 +1393,7 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
                 board_failures.append(f"{day.isoformat()}: fund boards: {exc}")
 
         if bj and config.sources.get("bse", True):
-            from cnequity.adapters.bse.trading_status import fetch_trading_status_bse
+            from cnequity.datasets.trading_status.bse import fetch_trading_status_bse
 
             try:
                 result = fetch_trading_status_bse(bj, day, config=config)
@@ -1235,7 +1419,7 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
         nearly the whole market; EastMoney is asked only for the remainder and
         is skipped outright while push2 is paused. Each row names its owner.
         """
-        nonlocal cached_snapshot, list_dates
+        nonlocal cached_snapshot, list_dates, asset_types
         day_symbols = _live_symbols(day)
         if not day_symbols:
             # Every name in the universe had already delisted by this session.
@@ -1320,12 +1504,24 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
 
             meta = instrument_metadata(config)
             list_dates = dict(zip(meta["symbol"], meta["list_date"], strict=True))
+            if "asset_type" in meta.columns:
+                asset_types = dict(zip(meta["symbol"], meta["asset_type"], strict=True))
         # An undated code that no board lists is a placeholder or not listed
         # yet (89 of the 97 on 2026-10-27), not a security missing its status.
         # A code instruments does not know at all is counted as listed.
         undated = sum(1 for sym in unanswered if sym in list_dates and list_dates[sym] is None)
-        coverage.append((day, boards, vendor, carried, len(unanswered) - undated, undated))
-        if carried or len(unanswered) > undated:
+        # A thinly traded fund drops off the boards on the days it does not
+        # trade (seven LOF/ETFs, 2026-11). Its bars settle it after compact: a
+        # print becomes a `derived_traded` row, a zero-volume day owes none,
+        # and a missing bar is daily_bars' own coverage gap.
+        funds = sum(
+            1
+            for sym in unanswered
+            if asset_types.get(sym) == "etf" and not (sym in list_dates and list_dates[sym] is None)
+        )
+        missing = len(unanswered) - undated - funds
+        coverage.append((day, boards, vendor, carried, missing, undated, funds))
+        if carried or missing:
             logger.warning(
                 "trading_status %s: %d from the exchange boards, %d from EastMoney, %d carried "
                 "forward, %d listed symbol(s) without a row",
@@ -1333,7 +1529,7 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
                 boards,
                 vendor,
                 carried,
-                len(unanswered) - undated,
+                missing,
             )
         return out
 
@@ -1375,7 +1571,8 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
     carried_total = sum(row[3] for row in coverage)
     degraded = bool(board_failures) or unanswered > 0
     undated_total = sum(row[5] for row in coverage)
-    if coverage and (carried_total or unanswered or undated_total or board_failures):
+    funds_total = sum(row[6] for row in coverage)
+    if coverage and (carried_total or unanswered or undated_total or funds_total or board_failures):
         findings.append(
             {
                 "dataset": "trading_status",
@@ -1384,7 +1581,8 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
                 "message": (
                     f"{carried_total} symbol-day(s) carried forward from an earlier reading; "
                     f"{unanswered} listed symbol-day(s) have no status row; "
-                    f"{undated_total} undated code-day(s) no board lists"
+                    f"{undated_total} undated code-day(s) no board lists; "
+                    f"{funds_total} fund-day(s) left to the day's bars"
                     + (
                         f"; {len(board_failures)} exchange board(s) failed"
                         if board_failures
@@ -1399,8 +1597,9 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
                         "carried_forward": carried,
                         "without_row": missing,
                         "undated_without_row": undated,
+                        "funds_left_to_bars": funds,
                     }
-                    for day, boards, vendor, carried, missing, undated in coverage
+                    for day, boards, vendor, carried, missing, undated, funds in coverage
                 ],
                 "errors": (board_failures + source_errors)[:3],
             }
@@ -1418,72 +1617,6 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
     if findings:
         result["context_updates"] = {"audit_findings": findings}
     return result
-
-
-@register_step(
-    "limit_prices",
-    group="core",
-    depends_on=["instruments"],
-    description="Exchange limit-up / limit-down prices per stock (Tushare)",
-)
-def step_limit_prices(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
-    """Price bands from Tushare ``stk_limit``; no default schedule runs this.
-
-    Without a token this sends nothing and reports skipped. Codes outside
-    ``instruments`` (B shares) are left out.
-    """
-    from cnequity.adapters.tushare.client import tushare_enabled
-    from cnequity.adapters.tushare.limit_prices import (
-        LIMIT_PRICES_FLOOR,
-        SOURCE,
-        fetch_limit_prices,
-    )
-    from cnequity.steps.common import load_symbols, walk_day_backfill
-
-    if not tushare_enabled(config):
-        return {"rows_written": 0, "status": "skipped", "reason": "tushare not configured"}
-    universe = sorted(set(load_symbols(config)))
-
-    def fetch_day(day: date) -> pl.DataFrame:
-        return fetch_limit_prices(day, config=config).filter(pl.col("symbol").is_in(universe))
-
-    if backfill_of(config).active:
-        return walk_day_backfill(
-            config,
-            trade_date,
-            run_id,
-            "limit_prices",
-            fetch_day,
-            source=SOURCE,
-            floor=LIMIT_PRICES_FLOOR,
-        )
-    df = fetch_day(trade_date)
-    if df.is_empty():
-        raise SourceUnavailableError(f"limit_prices: tushare has no bands for {trade_date}")
-    return write_fetched(config, run_id, "limit_prices", df, source=SOURCE)
-
-
-@register_step(
-    "name_history",
-    group="core",
-    description="Security name history, the ST labels on halted sessions included (Tushare)",
-)
-def step_name_history(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
-    """Re-read every security's name history from Tushare ``namechange``.
-
-    The suspension derive takes a halted session's ST label from here. Without
-    a token this sends nothing and reports skipped, so the core group never
-    fails for want of an optional source.
-    """
-    from cnequity.adapters.tushare.client import tushare_enabled
-    from cnequity.adapters.tushare.name_history import SOURCE, fetch_name_history
-
-    if not tushare_enabled(config):
-        return {"rows_written": 0, "status": "skipped", "reason": "tushare not configured"}
-    df = fetch_name_history(config)
-    if df.is_empty():
-        raise SourceUnavailableError("name_history: tushare returned no rows")
-    return write_fetched(config, run_id, "name_history", df, source=SOURCE)
 
 
 # How far back an unbounded derive re-examines sessions for interior bar gaps
@@ -1524,7 +1657,6 @@ def step_trading_status_derive(
     the whole bar history is reconstructed in one pass.
     """
     from cnequity.derive.trading_status_history import derive_suspension_history
-    from cnequity.storage.state import StateStore
 
     start = context.get("derive_start")
     end = context.get("derive_end")
@@ -1542,14 +1674,30 @@ def step_trading_status_derive(
         # staging file overwrite the other.
         batch_id=str(context.get("_batch_id") or "derive-0"),
     )
-    gaps = StateStore(config.meta_root).get_payload("daily_bars")
-    partial = any(gaps.get(key) for key in ("missing_ranges", "missing_units", "outstanding_keys"))
+    from cnequity.quality.planned_coverage import unanswered_keys
+    from cnequity.storage.coverage import GAP_SAMPLE_LIMIT
+
+    gaps = unanswered_keys(config, "daily_bars", start, end or trade_date)
+    partial = not gaps.is_empty()
     return {
         "rows_read": rows,
         "rows_written": rows,
+        "input_gaps": {
+            "dataset": "daily_bars",
+            "start": start.isoformat() if start else None,
+            "end": (end or trade_date).isoformat(),
+            "missing_keys": gaps.height,
+            "sample_keys": [
+                {"symbol": symbol, "trade_date": day.isoformat()}
+                for symbol, day in gaps.sort("symbol", "trade_date")
+                .head(GAP_SAMPLE_LIMIT)
+                .iter_rows()
+            ],
+        },
         "usable_result": True,
         "coverage_status": "partial" if partial else "unknown",
-        "status": "warning" if partial else "success",
+        # The bars owe those keys; every halt they can show was derived.
+        "status": "success",
         "reason_code": "input_coverage_limited" if partial else None,
     }
 
@@ -1614,22 +1762,30 @@ def _backfill_trading_status_st_source(
 ) -> dict:
     """Backfill one source-owned slice of the historical ST evidence scope."""
     if source == "baostock":
-        from cnequity.adapters.baostock.st_history import fetch_st_history
+        from cnequity.datasets.trading_status.baostock_st import fetch_st_history
     elif source == "tushare":
-        from cnequity.adapters.tushare.st_history import fetch_st_history
+        from cnequity.datasets.tushare.st_history import fetch_st_history
     else:
         raise ValueError(f"unknown historical ST source: {source}")
 
     start = backfill_of(config).start or BACKFILL_START
     end = backfill_of(config).end or trade_date
+    redo = backfill_of(config).redo
     scope = build_st_scope(universe, start, end, universe=universe_name, source=source)
     checkpoint = load_st_checkpoint(config, scope)
-    completed = reusable_st_checkpoint_symbols(config, checkpoint, run_id)
+    raw_completed = (
+        set() if redo == "all" else reusable_st_checkpoint_symbols(config, checkpoint, run_id)
+    )
     evidence_rows = {
         symbol: int(count)
         for symbol, count in (checkpoint.get("evidence_rows_by_symbol") or {}).items()
-        if symbol in completed
+        if symbol in raw_completed
     }
+    completed = (
+        {symbol for symbol in raw_completed if evidence_rows.get(symbol, 0) > 0}
+        if redo == "empty"
+        else raw_completed
+    )
     unresolved = set(checkpoint.get("unresolved_symbols", []))
     todo = [symbol for symbol in universe if symbol not in completed]
     if not todo:
@@ -1768,6 +1924,57 @@ def _backfill_trading_status_st_source(
     return result
 
 
+def _replay_bse_boards(config: Config, run_id: str, symbols: list[str], start: date, end: date):
+    """Beijing status for *symbols* over [start, end], from the boards kept for each day.
+
+    Baostock has no Beijing series, so a past Beijing session is read again
+    only from the board the daily run kept for it: offline, and the same rows
+    the daily run would write today. A day with no board kept is left alone.
+    ``None`` when no day had one.
+    """
+    from cnequity.datasets.trading_status.bse import fetch_trading_status_bse
+    from cnequity.sources.bse import BseBoardNotKept
+
+    frames: list[pl.DataFrame] = []
+    replayed: list[date] = []
+    for day in list_trading_dates(config, max(start, BSE_FIRST_SESSION), end):
+        try:
+            result = fetch_trading_status_bse(symbols, day, config=config, replay=True)
+        except BseBoardNotKept:
+            continue
+        replayed.append(day)
+        if not result.is_empty:
+            frames.append(result.rows)
+    if not replayed:
+        return None
+    written = (
+        write_fetched(
+            config,
+            run_id,
+            "trading_status",
+            pl.concat(frames, how="diagonal_relaxed"),
+            source="bse",
+            batch_id="bse-board-replay",
+        )
+        if frames
+        else {"rows_read": 0, "rows_written": 0}
+    )
+    logger.info(
+        "trading_status: replayed the kept Beijing board for %d session(s) (%s..%s)",
+        len(replayed),
+        replayed[0],
+        replayed[-1],
+    )
+    return {
+        "status": "success",
+        "rows_read": int(written.get("rows_read", 0)),
+        "rows_written": int(written.get("rows_written", 0)),
+        "completed_symbols": len(symbols),
+        "expected_symbols": len(symbols),
+        "replayed_sessions": len(replayed),
+    }
+
+
 def _backfill_trading_status_st(
     config: Config,
     trade_date: date,
@@ -1810,6 +2017,11 @@ def _backfill_trading_status_st(
                 batch_id=batch_id,
             )
         )
+    beijing = sorted(symbol for symbol in universe if symbol.endswith(".BJ"))
+    if beijing and config.sources.get("bse", True):
+        replayed = _replay_bse_boards(config, run_id, beijing, start, end)
+        if replayed is not None:
+            results.append(replayed)
     if not results:
         if unsupported_symbols:
             return {

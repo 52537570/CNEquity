@@ -6,12 +6,8 @@ const canPick = o => !o.current && o.reasons.every(r => r === "recent_generation
 let keepCount = 5;
 const reasonText = code => ({
   current_generation: tr("当前版本", "Current version"),
-  recent_generation: tr(`最近 ${keepCount} 代`, `Latest ${keepCount} generations`),
+  recent_generation: tr(`最近 ${keepCount} 版`, `Latest ${keepCount} revisions`),
   explicit_hold: tr("审计或人工保留", "Audit or manual hold"),
-  referenced_path: tr("仍有路径引用", "Still referenced"),
-  missing_current_pointer: tr("缺少当前版本指针", "Missing current pointer"),
-  unreceipted_generation: tr("缺少版本收据", "Missing generation receipt"),
-  missing_file_manifest: tr("缺少文件清单", "Missing file manifest"),
   incomplete_batches: tr("仍有未完成批次", "Incomplete batches remain"),
   not_compacted: tr("尚未成功合并", "Not successfully compacted"),
   running: tr("运行中", "Running"),
@@ -54,15 +50,23 @@ const escHtml = value => String(value ?? "").replace(/[&<>"]/g, ch => ({ "&": "&
 let generation = 0;
 export function closeStorage() { generation++; }
 
-export async function renderStorage({ api, setPage, esc, dataTable }) {
+export async function renderStorage({ api, setPage, esc, dataTable, opsStatus }) {
   const current = ++generation;
   let summary, review, running = false;
+  let writable = false;
+  try {
+    writable = Boolean((await (opsStatus ? opsStatus() : api("/api/ops/status")))?.mode?.ops_enabled);
+  } catch {
+    writable = false;
+  }
   let view = "deletable";
+  let selecting = false;
   let query = "";
   let picked = new Set();
   let listed = [];
   let groupMembers = new Map();
   const openGroups = new Set();
+  let primedGroups = false;
   const alive = () => current === generation;
   const post = (path, body) => api(path, {
     method: "POST", headers: { "Content-Type": "application/json", "X-CNE-Storage-CSRF": summary.csrf_token },
@@ -281,8 +285,8 @@ export async function renderStorage({ api, setPage, esc, dataTable }) {
       dock.innerHTML = "";
       return;
     }
-    const picking = view === "deletable";
-    const items = picking ? buckets.deletable : buckets.kept;
+    const picking = view === "deletable" && selecting;
+    const items = view === "deletable" ? buckets.deletable : buckets.kept;
     const groups = new Map();
     for (const item of items) {
       const key = groupKey(item);
@@ -291,14 +295,23 @@ export async function renderStorage({ api, setPage, esc, dataTable }) {
     }
     const ordered = [...groups.entries()].sort((a, b) => bytesOf(b[1]) - bytesOf(a[1]) || groupTitle(a[0]).localeCompare(groupTitle(b[0]), locale()));
     groupMembers = new Map(ordered.map(([name, members]) => [name, members.map(o => o.object_id)]));
+    if (!primedGroups && !q && ordered[0]) {
+      openGroups.add(ordered[0][0]);
+      primedGroups = true;
+    }
     const body = ordered.map(([name, members]) => {
       const versions = [...members].sort((a, b) => versionName(b).localeCompare(versionName(a), "zh", { numeric: true }));
       const opened = Boolean(q) || openGroups.has(name);
+      const browsing = view === "deletable" && !selecting;
       const table = dataTable(
-        picking ? [tr("选择", "Select"), tr("版本", "Version"), tr("说明", "Note"), { h: tr("账面大小", "Logical size"), n: true }] : [tr("版本", "Version"), tr("不能删除的原因", "Why it stays"), { h: tr("账面大小", "Logical size"), n: true }],
+        picking ? [tr("选择", "Select"), tr("版本", "Version"), tr("说明", "Note"), { h: tr("账面大小", "Logical size"), n: true }]
+          : browsing ? [tr("版本", "Version"), tr("说明", "Note"), { h: tr("账面大小", "Logical size"), n: true }]
+          : [tr("版本", "Version"), tr("不能删除的原因", "Why it stays"), { h: tr("账面大小", "Logical size"), n: true }],
         versions.map(o => picking
           ? `<tr><td><input type="checkbox" class="storage-pick" data-storage-action data-object-id="${esc(o.object_id)}" aria-label="${tr(`选择 ${groupTitle(groupKey(o))} ${versionName(o)}`, `Select ${groupTitle(groupKey(o))} ${versionName(o)}`)}"></td><td title="${esc(o.object_id)}">${esc(versionName(o))}</td><td>${esc(why(o))}</td><td class="n">${size(o.logical_bytes)}</td></tr>`
-          : `<tr><td title="${esc(o.object_id)}">${esc(versionName(o))}</td><td>${esc(why(o))}</td><td class="n">${size(o.logical_bytes)}</td></tr>`),
+          : browsing
+            ? `<tr><td title="${esc(o.object_id)}">${esc(versionName(o))}</td><td>${esc(why(o))}</td><td class="n">${size(o.logical_bytes)}</td></tr>`
+            : `<tr><td title="${esc(o.object_id)}">${esc(versionName(o))}</td><td>${esc(why(o))}</td><td class="n">${size(o.logical_bytes)}</td></tr>`),
         tr("没有版本。", "No versions."),
       );
       const box = picking
@@ -307,9 +320,17 @@ export async function renderStorage({ api, setPage, esc, dataTable }) {
       return `<section class="storage-group"><div class="storage-group-head">${box}<button type="button" class="storage-group-toggle" data-toggle="${esc(name)}" aria-expanded="${opened ? "true" : "false"}">${esc(groupTitle(name))}</button><span class="storage-group-meta">${countText(versions)}</span></div><div class="storage-group-body"${opened ? "" : " hidden"}>${table}</div></section>`;
     }).join("");
     list.innerHTML = body || `<p class="empty-table">${q ? tr("没有符合筛选的项目。", "Nothing matches the filter.") : picking ? tr("没有可以删除的历史版本。", "No deletable history.") : tr("没有受保护的历史版本。", "No protected history.")}</p>`;
-    dock.innerHTML = picking
-      ? `<p id="storage-selection-meta">${tr("未选择", "None selected")}</p><div class="action-row"><button class="button button-ghost" type="button" data-storage-action id="storage-select-listed">${tr("全选列出的可删除项", "Select listed items")}</button><button class="button button-danger" type="button" data-storage-action id="storage-delete-selected" disabled>${tr("删除所选", "Delete selected")}</button></div>`
-      : "";
+    dock.innerHTML = view !== "deletable"
+      ? ""
+      : selecting
+        ? `<p id="storage-selection-meta">${tr("未选择", "None selected")}</p><div class="action-row"><button class="button button-ghost" type="button" data-storage-action id="storage-select-listed">${tr("全选列出的可删除项", "Select listed items")}</button><button class="button button-danger" type="button" data-storage-action id="storage-delete-selected" disabled>${tr("删除所选", "Delete selected")}</button><button class="button button-ghost" type="button" id="storage-select-cancel">${tr("取消选择", "Cancel selection")}</button></div>`
+        : writable
+          ? `<div class="action-row"><button class="button button-ghost" type="button" id="storage-select-start">${tr("选择要删除的版本", "Select versions to delete")}</button></div>`
+          : "";
+    const start = document.getElementById("storage-select-start");
+    if (start) start.onclick = () => { selecting = true; renderList(); };
+    const cancel = document.getElementById("storage-select-cancel");
+    if (cancel) cancel.onclick = () => { selecting = false; picked = new Set(); renderList(); };
     list.querySelectorAll(".storage-pick").forEach(el => el.addEventListener("change", () => {
       if (el.checked) picked.add(el.dataset.objectId); else picked.delete(el.dataset.objectId);
       refreshSelection();
@@ -341,6 +362,8 @@ export async function renderStorage({ api, setPage, esc, dataTable }) {
   function setView(next) {
     if (next === view) return;
     view = next;
+    selecting = false;
+    picked = new Set();
     document.querySelectorAll("[data-view]").forEach(el => {
       const on = el.dataset.view === view;
       el.classList.toggle("on", on);
@@ -351,26 +374,45 @@ export async function renderStorage({ api, setPage, esc, dataTable }) {
   function paint() {
     review = null;
     picked = new Set();
+    selecting = false;
     const live = summary.objects.filter(o => o.current);
     const deletable = summary.objects.filter(canPick);
     const kept = summary.objects.filter(o => !o.current && !canPick(o));
     const metric = (id, title, items, note) => `<button type="button" class="storage-metric${view === id ? " on" : ""}" data-storage-action data-view="${id}" aria-pressed="${view === id}"><span class="metric-label">${title}</span><span class="metric-value">${items.length.toLocaleString("zh-CN")}</span><span class="metric-note">${note || countText(items)}</span></button>`;
-    const unfinished = summary.unfinished.length ? `<section class="surface-panel report-panel storage-review"><h2>${tr("有未完成的删除", "An unfinished deletion is open")}</h2><p class="panel-note">${tr("已完成的不会再次删除。请核对剩余项目。", "Finished items are not deleted again. Review what remains.")}</p>${summary.unfinished.map((x, i) => `<div class="storage-resume"><code>${esc(x.plan_id)}</code><button class="button button-primary" data-storage-action data-resume="${i}" type="button">${tr("重新审核", "Review again")} ${x.kind === "revisions" ? tr("版本", "versions") : tr("暂存", "staging")}</button></div>`).join("")}</section>` : "";
+    const unfinished = writable && summary.unfinished.length ? `<section class="surface-panel report-panel storage-review"><h2>${tr("有未完成的删除", "An unfinished deletion is open")}</h2><p class="panel-note">${tr("已完成的不会再次删除。请核对剩余项目。", "Finished items are not deleted again. Review what remains.")}</p>${summary.unfinished.map((x, i) => `<div class="storage-resume"><code>${esc(x.plan_id)}</code><button class="button button-primary" data-storage-action data-resume="${i}" type="button">${tr("重新审核", "Review again")} ${x.kind === "revisions" ? tr("版本", "versions") : tr("暂存", "staging")}</button></div>`).join("")}</section>` : "";
     keepCount = summary.keep;
     const pill = summary.automatic_retention
       ? tr(`回补和日更后保留最近 ${keepCount} 代`, `Backfill and the daily run keep the latest ${keepCount}`)
       : tr("不自动删除", "No automatic deletion");
     setPage(`<section class="page-heading"><div class="heading-row"><h1>${tr("存储", "Storage")}</h1><span class="status-pill">${pill}</span></div></section>
       ${unfinished}
-      ${!summary.registered ? `<p class="panel-note err">${tr("尚未导入生命周期引用。删除历史版本前，先运行 <code>cne storage import</code>。", "Lifecycle references are not imported. Run <code>cne storage import</code> before deleting old versions.")}</p>` : ""}
+      ${summary.refreshing ? `<p class="panel-note muted" role="status">${tr("湖有变化，正在后台更新清单；下面是上一次的结果。", "The lake changed; the list is being rebuilt in the background. Showing the previous result.")}</p>` : ""}
       <div class="storage-metrics">${metric("deletable", tr("可删除", "Deletable"), deletable, size(bytesOf(deletable)))}${metric("current", tr("正在使用", "In use"), live, size(bytesOf(live)))}${metric("kept", tr("受保护", "Protected"), kept, size(bytesOf(kept)))}<div class="storage-metric is-static"><span class="metric-label">${tr("磁盘可用", "Disk free")}</span><span class="metric-value">${size(summary.disk_free_bytes)}</span><span class="metric-note">${tr("共", "of")} ${size(summary.disk_total_bytes)}</span></div></div>
       <p id="storage-message" class="panel-note" role="status" aria-live="polite"></p>
       <div id="storage-review" class="storage-review"></div>
-      <section class="surface-panel storage-board"><div class="storage-toolbar"><label for="storage-query">${tr("筛选", "Filter")}</label><input id="storage-query" type="search" value="${esc(query)}" placeholder="${tr("数据集、版本或原因", "Dataset, version, or reason")}"></div><div id="storage-dock"></div><div id="storage-list"></div></section>`, "storage");
+      <section class="surface-panel storage-board"><div class="storage-toolbar"><label class="search-field"><span aria-hidden="true">⌕</span><input id="storage-query" type="search" value="${esc(query)}" placeholder="${tr("数据集、版本或原因", "Dataset, version, or reason")}" autocomplete="off"></label></div><div id="storage-dock"></div><div id="storage-list"></div></section>`, "storage");
     document.getElementById("storage-query").oninput = event => { query = event.target.value; renderList(); };
     document.querySelectorAll("[data-view]").forEach(el => { el.onclick = () => setView(el.dataset.view); });
     document.querySelectorAll("[data-resume]").forEach(el => { el.onclick = () => resumeDeletion(summary.unfinished[Number(el.dataset.resume)]); });
     renderList();
+    if (summary.refreshing) followRebuild();
+  }
+  // The server answered its last inventory while building a new one; pick
+  // the new one up without making the reader press refresh.
+  let following = false;
+  async function followRebuild() {
+    if (following) return;
+    following = true;
+    try {
+      for (let attempt = 0; attempt < 60 && alive(); attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 3000));
+        if (!alive() || running || review || picked.size) return;
+        const next = await api("/api/storage");
+        if (!alive() || running || review || picked.size) return;
+        if (!next.refreshing) { summary = next; paint(); return; }
+      }
+    } catch { /* keep the shown inventory */ }
+    finally { following = false; }
   }
   setPage(`<section class="page-heading"><h1>${tr("存储", "Storage")}</h1><p class="meta-row" role="status">${tr("正在读取…", "Reading…")}</p></section>`, "storage");
   summary = await api("/api/storage");

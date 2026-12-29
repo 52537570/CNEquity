@@ -15,7 +15,7 @@ and meaning is the whole reason an agent picks the right argument.
 
 from __future__ import annotations
 
-from cnequity.mcp_server import tools
+from cnequity.mcp_server import realtime, tools
 
 _LIMIT = {
     "type": "integer",
@@ -52,7 +52,10 @@ TOOLS: list[dict] = [
             "on, some answers come from the vendor rather than the lake and say so. "
             "Then pick a tool: resolve_symbol for names, query_bars for prices, "
             "query_fundamentals for financials, query_dataset for everything else, "
-            "run_sql for aggregation."
+            "run_sql for aggregation, and get_quote / get_market_snapshot / "
+            "get_intraday / get_ticks / get_futures_quote / get_options / get_sectors / get_limit_pool "
+            "/ get_movers for what is trading right now (no "
+            "lake holds that)."
         ),
         "inputSchema": {
             "type": "object",
@@ -144,6 +147,13 @@ TOOLS: list[dict] = [
                 "limit": _LIMIT,
                 "offset": _OFFSET,
                 "include_provenance": _PROVENANCE,
+                "include_now": {
+                    "type": "boolean",
+                    "description": "daily_bars/index_bars/minute_bars/minute_bars_5m with "
+                    "symbols: append today's session so far (origin='realtime'): the daily "
+                    "bar from the live quote, minute bars from TDX, adjusted the way the "
+                    "lake will adjust them. Not with universe.",
+                },
             },
         },
         "handler": tools.query_bars,
@@ -197,7 +207,7 @@ TOOLS: list[dict] = [
         "name": "query_dataset",
         "description": (
             "Read any other dataset by date window and symbol — fund_flow, "
-            "margin_trading, dragon_tiger, block_trades, northbound_holdings, "
+            "margin_trading, etf_shares, dragon_tiger, block_trades, northbound_holdings, "
             "share_unlock_schedule, corporate_actions, valuation_metrics, "
             "index_constituents and the rest. Call describe_lake for the full "
             "list and each one's coverage. Bars go through query_bars and "
@@ -232,8 +242,13 @@ TOOLS: list[dict] = [
             "correct and far cheaper than paging thousands of rows back and "
             "adding them up. `daily_bars_adj` is a ready-made view carrying "
             "hfq_open/high/low/close and open-lake qfq_* beside the raw columns; "
-            "for a bounded historical qfq window use `daily_bars_qfq(start_date, "
-            "end_date)` so the anchor matches that window. Prefer these over "
+            "for a bounded window use `daily_bars_qfq(start_date, end_date)` "
+            "so the anchor matches that window, or `daily_bars_hfq(start_date, "
+            "end_date)`, which reads only the window; add `symbols := ['600519.SH']` "
+            "to read only those symbols (far faster over long windows). Minute bars "
+            "and trade_ticks have `<dataset>_hfq`/`_qfq` macros of the same shape "
+            "(e.g. `minute_bars_5m_qfq`). For index members on a date use "
+            "`index_constituents_as_of(as_of, index_symbols := [...])`. Prefer these over "
             "joining adj_factors yourself. Single SELECT only: no writes, DDL or "
             "multiple statements. For one symbol's bars use query_bars, and for "
             "plain dataset reads query_dataset."
@@ -251,6 +266,295 @@ TOOLS: list[dict] = [
             "required": ["sql"],
         },
         "handler": tools.run_sql,
+    },
+]
+
+TOOLS += [
+    {
+        "name": "get_quote",
+        "description": (
+            "The current quote of up to 80 securities, fetched from the vendors now and "
+            "not stored: last price, change and percent change, open/high/low, previous "
+            "close, volume, amount, price limits, turnover rate, volume ratio and market "
+            "caps. Use it for 'what is X trading at', never query_bars, whose newest bar "
+            "is the last close. Symbols in any spelling: '600519.SH', '600519', '茅台', "
+            "'gzmt'; an index needs its suffix ('000300.SH'); convertible bonds too ('111012', "
+            "'福新转债'). An ambiguous name is refused "
+            "with candidates. Read `session`: when `live` is false the prices are that "
+            "session's last ones (a weekend, before the open, after the close) and the "
+            "payload says so in `warning`. Unadjusted; for history use query_bars."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbols": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Codes or names, at most 80, e.g. ['600519.SH', '宁德时代'].",
+                },
+                "depth": {
+                    "type": "boolean",
+                    "description": "Add the five-level order book (bid1..5, ask1..5 and volumes).",
+                },
+            },
+            "required": ["symbols"],
+        },
+        "handler": realtime.get_quote,
+    },
+    {
+        "name": "get_market_snapshot",
+        "description": (
+            "Every listed security on a board, fetched now, ranked by one column and cut "
+            "to the first `top` rows (default 20, cap 200): today's top gainers, losers, "
+            "most traded. Not stored, and reused for 10 seconds, so asking again with "
+            "another sort costs nothing. Boards: all (every A-share stock), sh, sz, bj, "
+            "main, chinext, star, etf, cb (convertible bonds, priced per 100 yuan face, "
+            "volume in 张). For a ranking over history use run_sql on the lake."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "board": {
+                    "type": "string",
+                    "enum": list(realtime.BOARDS),
+                    "description": "Default all.",
+                },
+                "sort": {
+                    "type": "string",
+                    "description": "Column to rank by: pct_change (default), amount, volume, "
+                    "turnover_rate, volume_ratio, total_mcap, last...",
+                },
+                "descending": {
+                    "type": "boolean",
+                    "description": "Largest first (default); false for the smallest, e.g. losers.",
+                },
+                "top": {"type": "integer", "description": "Rows to return, default 20, cap 200."},
+            },
+        },
+        "handler": realtime.get_market_snapshot,
+    },
+    {
+        "name": "get_intraday",
+        "description": (
+            "One security's minute line for the current session, fetched now and not "
+            "stored: one row per bar, labelled by the minute it ends (09:31 holds the "
+            "opening auction, 15:00 the closing one), with the bar's last price, the "
+            "running average price, and the bar's volume and amount. 240 one-minute bars "
+            "for a full session; pass every=5, 15, 30 or 60 for fewer, larger bars. Use "
+            "it for 'how did X trade today'; for earlier days use query_bars on the "
+            "lake's minute_bars. A futures contract (RB2705) works too: its night session "
+            "comes first and each bar has the open interest. Read `session`: when `live` is "
+            "false this is the last session's line, and `warning` says so."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {
+                    "type": "string",
+                    "description": "One code or name, e.g. '600519.SH', '茅台', '000300.SH', 'RB2705'.",
+                },
+                "every": {
+                    "type": "integer",
+                    "enum": list(realtime.EVERY),
+                    "description": "Minutes per bar, default 1.",
+                },
+            },
+            "required": ["symbol"],
+        },
+        "handler": realtime.get_intraday,
+    },
+    {
+        "name": "get_ticks",
+        "description": (
+            "One security's latest trades in the current session, fetched now and not "
+            "stored, oldest first: time, price, volume, amount and side (buy, sell or "
+            "neutral, e.g. an auction). Each row is the exchange's roughly three-second "
+            "trade summary, not individual orders. Default the latest 100, cap 2000. Use "
+            "it for 'who is buying X right now' or the closing auction print; SH and SZ "
+            "stocks and funds only (indexes and Beijing have no trades). For earlier days "
+            "use query_dataset on the lake's trade_ticks. Read `session` and `precision`: "
+            "a TDX fallback gives times to the minute and no amount."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {
+                    "type": "string",
+                    "description": "One code or name, e.g. '600519.SH', '茅台'.",
+                },
+                "last": {
+                    "type": "integer",
+                    "description": "How many of the latest trades, default 100, cap 2000.",
+                },
+            },
+            "required": ["symbol"],
+        },
+        "handler": realtime.get_ticks,
+    },
+    {
+        "name": "get_futures_quote",
+        "description": (
+            "Current quotes of China's futures (SHFE, INE, DCE, CZCE, CFFEX, GFEX), fetched "
+            "from Sina now and not stored: of up to 80 contracts named ('RB2705', 'rb2705', "
+            "'IF2701.CFE', 'SA705', '螺纹钢2705'), or of a whole board ranked by `sort` "
+            "(all, an exchange: shf ine dce czc cfe gfe, or a product such as 'rb'), cut to "
+            "`top` (default 20, cap 200). Last price, change against the previous "
+            "settlement, open/high/low, settle, volume and open interest (lots, one side), "
+            "amount, VWAP, CFFEX price limits. Each row's session_state is its own "
+            "product's: night sessions differ by product. For history use query_bars on "
+            "futures_bars."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbols": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Contracts, at most 80, e.g. ['RB2705', 'IF2701'].",
+                },
+                "board": {
+                    "type": "string",
+                    "description": "Instead of symbols: all, shf, ine, dce, czc, cfe, gfe, or "
+                    "a product code (rb).",
+                },
+                "sort": {
+                    "type": "string",
+                    "description": "With board: volume (default), open_interest, pct_change, "
+                    "amount...",
+                },
+                "descending": {"type": "boolean", "description": "Largest first (default)."},
+                "top": {"type": "integer", "description": "With board: rows, default 20, cap 200."},
+                "depth": {
+                    "type": "boolean",
+                    "description": "With symbols: add the five-level order book.",
+                },
+            },
+        },
+        "handler": realtime.get_futures_quote,
+    },
+    {
+        "name": "get_options",
+        "description": (
+            "Current quotes of China's exchange-traded options (commodity, CFFEX index, SSE and "
+            "SZSE ETF), fetched from Sina now and not stored. Give `underlying` for the "
+            "whole chain with implied volatility and Greeks: a futures contract ('cu2702'), an "
+            "index ('000300', '000852', '000016') or an ETF ('510300'), with `expiry` ('2701', "
+            "or 'all') for an index or ETF, the nearest month by default. Or give `symbols` for "
+            "up to 80 contracts named ('IO2701C3900', 'm2705-C-3000', '10012880'). Many "
+            "strikes hardly trade: read is_stale and greeks_status before quoting a row. For "
+            "history use query_dataset on option_bars and option_greeks."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbols": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Contracts, at most 80, instead of underlying.",
+                },
+                "underlying": {
+                    "type": "string",
+                    "description": "A futures contract, an index or an ETF: its chain.",
+                },
+                "expiry": {
+                    "type": "string",
+                    "description": "Expiry month of an index or ETF chain, e.g. '2701'; 'all'.",
+                },
+                "sort": {
+                    "type": "string",
+                    "description": "With underlying: a column such as volume or open_interest; "
+                    "default by expiry and strike.",
+                },
+                "descending": {"type": "boolean", "description": "With sort: default true."},
+                "top": {"type": "integer", "description": "With underlying: rows, cap 200."},
+            },
+        },
+        "handler": realtime.get_options,
+    },
+    {
+        "name": "get_sectors",
+        "description": (
+            "Sectors ranked right now, from Tencent, not stored: which industries or concepts "
+            "lead or lag today, how many of their stocks are up, turnover, estimated "
+            "main-force net inflow, 5/20-day and year-to-date moves, and the leading stock. "
+            "kind: industry (31 Shenwan level-1 industries, default), industry_l2 (level 2), "
+            "concept (some 800 concepts and styles), region. Reused for 10 seconds. For "
+            "history use run_sql on industry_index or sector_bars."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": list(realtime.SECTOR_KINDS)},
+                "sort": {
+                    "type": "string",
+                    "description": "Column to rank by: pct_change (default), amount, "
+                    "est_main_net_inflow, up_count, turnover_rate, pct_change_5d...",
+                },
+                "descending": {
+                    "type": "boolean",
+                    "description": "Largest first (default); false for the weakest.",
+                },
+                "top": {"type": "integer", "description": "Rows to return, default 20, cap 200."},
+            },
+        },
+        "handler": realtime.get_sectors,
+    },
+    {
+        "name": "get_limit_pool",
+        "description": (
+            "The stocks at their daily price limits right now (涨停池 / 炸板 / 跌停池), worked "
+            "out from the whole board's quotes, not stored: state up (at the upper limit, "
+            "default), broken (touched it today and fell back), down (at the lower limit), "
+            "or all. Each row has the orders queued at the limit and the limit-up streak "
+            "(连板数), largest queue first. `counts` is the whole number of stocks; the rows "
+            "are cut to `top`. The first call of a session can take several seconds."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "state": {"type": "string", "enum": list(realtime.POOL_STATES)},
+                "board": {
+                    "type": "string",
+                    "enum": list(realtime.POOL_BOARDS),
+                    "description": "Default all.",
+                },
+                "top": {"type": "integer", "description": "Rows to return, default 20, cap 200."},
+            },
+        },
+        "handler": realtime.get_limit_pool,
+    },
+    {
+        "name": "get_movers",
+        "description": (
+            "What is moving right now (异动: 快速拉升 / 快速下跌 / 放量): a board's stocks "
+            "ranked by their change over the last minutes, not stored. The default window of "
+            "300 seconds answers at once. Another window compares with the board as this "
+            "server saw it that long ago, so the first call says how long to wait before "
+            "asking again; it also gives the yuan traded in the window and how that compares "
+            "with the stock's pace earlier today. descending=false for the fastest fallers."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window": {
+                    "type": "number",
+                    "description": "Seconds, 30 to 900; default 300.",
+                },
+                "board": {
+                    "type": "string",
+                    "enum": list(realtime.BOARDS),
+                    "description": "Default all (stocks).",
+                },
+                "sort": {
+                    "type": "string",
+                    "description": "Column to rank by: speed (default), window_amount, "
+                    "amount_pace, pct_change, amount...",
+                },
+                "descending": {"type": "boolean", "description": "Default true."},
+                "top": {"type": "integer", "description": "Rows to return, default 20, cap 200."},
+            },
+        },
+        "handler": realtime.get_movers,
     },
 ]
 

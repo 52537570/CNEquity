@@ -2,34 +2,28 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
-import warnings
-from collections.abc import Mapping
-from datetime import date, timedelta
+from collections.abc import Mapping, Sequence
+from datetime import date
 from pathlib import Path
 from typing import Literal
 
 import polars as pl
 
 from cnequity.config import Config, load_config
-from cnequity.derive.adj_factors import STORED_ADJUST_TYPE
-from cnequity.domain.action_sessions import effective_session
 from cnequity.domain.canonical import (
+    authoritative_rows_only,
     dedupe_by_primary_key,
-    one_book_per_index_date,
+    pit_canonical_rows,
 )
+from cnequity.domain.core_registry import core_spec
 from cnequity.domain.datasets import (
     DATASETS,
-    DERIVE_COMMAND_DATASETS,
     curated_dataset_names,
     derived_dataset_names,
     pit_dataset_names,
-)
-from cnequity.domain.market_profile import (
-    OTC_SCOPED_DATASETS,
-    otc_candidate_expr,
-    otc_quote_expr,
 )
 from cnequity.domain.pit import (
     PIT_STORAGE_COLUMNS,
@@ -39,26 +33,32 @@ from cnequity.domain.pit import (
     retain_pit_vintages,
 )
 from cnequity.domain.schemas import DATASET_SCHEMAS, PRIMARY_KEYS, validate_dataframe
-from cnequity.domain.universe_profiles import (
-    UniverseProfile,
-    UniverseProfileError,
-    resolve_universe_profile,
+from cnequity.domain.symbols import lake_symbols, spell_symbol
+from cnequity.query.market import (
+    LakeRead,
+    market_adjustment,
+    market_read_scope,
+    unpublished_rows,
 )
 from cnequity.query.parquet_scan import (
-    collect_parquet_root,
-    dataset_has_parquet,
+    has_dataset,
     partition_col_for_dataset,
-    scan_parquet_root,
+    scan_dataset,
+    scan_published,
 )
-from cnequity.query.universe import apply_universe_filter
-from cnequity.storage.locator import logical_root
+from cnequity.storage.read_cache import MISS, ReadCache
 from cnequity.storage.read_context import ReadContext
+from equitylake_core import adjust as core_adjust
+from equitylake_core.catalog import pinned_snapshots
+from equitylake_core.market import AdjustmentUnavailable, Read, Scope
+from equitylake_core.read import latest as core_latest
 
 logger = logging.getLogger(__name__)
 
 AdjustType = Literal["qfq", "hfq", "total_return"]
-UniverseType = Literal["all_a", "all_a_sh_sz"]
-UniverseProfileLike = str | UniverseProfile
+UniverseType = Literal["all_a_sh_sz"]
+#: A profile name, or the market's own profile object.
+UniverseProfileLike = str | object
 RevisionRef = int | str
 RevisionSelection = RevisionRef | Mapping[str, RevisionRef]
 
@@ -69,10 +69,6 @@ DATE_COLUMNS: dict[str, str] = {
     name: spec.query_date_col for name, spec in DATASETS.items() if spec.query_date_col is not None
 }
 PIT_DATASETS = pit_dataset_names()
-# Columns an adjustment factor multiplies. `price` is here for trade_ticks,
-# which has no OHLC — without it the dataset would be in ADJUSTABLE_DATASETS
-# and `load(adjust="hfq")` would return no adj_ columns at all, silently.
-PRICE_COLS = ("open", "high", "low", "close", "price")
 # Datasets carrying per-share prices that adj_factors can adjust. Intraday
 # datasets come from the registry so a new frequency is adjustable the day it
 # is registered. Index levels are not per-share prices and must never be
@@ -82,8 +78,8 @@ PRICE_COLS = ("open", "high", "low", "close", "price")
 # (see its DatasetSpec), but its prices still cross ex-dividend dates and a
 # comparison spanning one would otherwise see a gap that is not a price move.
 # The stored 15m/30m/60m resamples are unadjusted per-share prices too.
-#: Datasets ``adjust=`` applies to (``DatasetSpec.adjustable``).
-ADJUSTABLE_DATASETS = frozenset(name for name, spec in DATASETS.items() if spec.adjustable)
+#: Datasets ``adjust=`` applies to (``ReadRules.adjustable``).
+ADJUSTABLE_DATASETS = frozenset(name for name, spec in DATASETS.items() if spec.read.adjustable)
 
 
 class ReaderError(ValueError):
@@ -159,108 +155,6 @@ def _revision_for_dataset(
     return None
 
 
-def _resolve_reader_scope(
-    *,
-    universe: UniverseType | str | None,
-    profile: UniverseProfileLike | None,
-    universe_profile: UniverseProfileLike | None,
-    strict_universe: bool,
-) -> tuple[str | None, UniverseProfile | None, bool]:
-    """Resolve profile/universe compatibility arguments for one read.
-
-    The old ``universe`` argument remains a permissive compatibility path.  A
-    named profile is an explicit research contract and enables its strict
-    evidence requirements automatically.  ``universe_profile`` is a deprecated
-    second spelling of ``profile``; supplying both is only valid when they
-    resolve to the same registry record.
-    """
-
-    if universe_profile is not None:
-        warnings.warn(
-            "load(universe_profile=...) is deprecated and will be removed in 0.25.0; "
-            "pass profile=... instead",
-            DeprecationWarning,
-            stacklevel=3,
-        )
-    selected = profile
-    if profile is not None and universe_profile is not None:
-        try:
-            if resolve_universe_profile(profile) != resolve_universe_profile(universe_profile):
-                raise ReaderError("profile and universe_profile refer to different profiles")
-        except UniverseProfileError as exc:
-            raise ReaderError(str(exc)) from exc
-    elif selected is None:
-        selected = universe_profile
-
-    if selected is not None:
-        try:
-            resolved = resolve_universe_profile(selected)
-        except UniverseProfileError as exc:
-            raise ReaderError(str(exc)) from exc
-        if universe is not None and universe != resolved.legacy_universe:
-            raise ReaderError(
-                f"universe={universe!r} conflicts with profile={resolved.name!r} "
-                f"(profile uses {resolved.legacy_universe!r})"
-            )
-        return resolved.legacy_universe, resolved, bool(strict_universe or resolved.strict_research)
-
-    if universe == "all_a":
-        warnings.warn(
-            "universe='all_a' is a deprecated compatibility alias and will be removed in "
-            "0.25.0; pass profile='legacy_all_a' for the same rows, or choose a versioned "
-            "profile such as 'cn_a_sh_sz_research_v1' or 'cn_a_all_experimental_v1'",
-            DeprecationWarning,
-            stacklevel=3,
-        )
-    return universe, None, strict_universe
-
-
-def _require_profile_delisting_evidence(
-    config: Config,
-    frame: pl.DataFrame,
-    profile: UniverseProfile,
-    read_context: ReadContext | None = None,
-) -> None:
-    """Fail closed when a strict profile cannot prove survivorship coverage."""
-    if not profile.strict_research or frame.is_empty() or "trade_date" not in frame.columns:
-        return
-    if not any(
-        requirement.startswith("historical_delisting_coverage")
-        for requirement in profile.evidence_requirements
-    ):
-        return
-    from cnequity.quality.delisted_coverage import delisted_coverage_report
-
-    start = frame["trade_date"].min()
-    end = frame["trade_date"].max()
-    report = delisted_coverage_report(
-        config,
-        start,
-        end,
-        universe=profile.legacy_universe,
-        read_context=read_context,
-    )
-    if not report.get("verified"):
-        counts = report.get("counts") or {}
-        unresolved = sum(
-            int(counts.get(key, 0) or 0)
-            for key in (
-                "pending_probe",
-                "missing_bars",
-                "unknown_overlap",
-                "terminal_mismatch",
-                "missing_instrument",
-                "invalid_delist_date",
-                "recent_quarantined",
-                "formal_unresolved",
-            )
-        )
-        raise ReaderError(
-            f"profile={profile.name!r} requires complete historical delisting evidence for "
-            f"{start.isoformat()}..{end.isoformat()} (unresolved={unresolved})"
-        )
-
-
 def _parse_date(value: str | date | None) -> date | None:
     if value is None:
         return None
@@ -271,26 +165,43 @@ def _parse_date(value: str | date | None) -> date | None:
 
 def resolve_config(
     *,
-    config: Config | None = None,
+    config: Config | str | Path | None = None,
     data_root: str | Path | None = None,
 ) -> Config:
+    if isinstance(config, (str, os.PathLike)):
+        # The path `--config` takes, as the configuration guide promises for `config=`.
+        path = Path(config).expanduser()
+        if not path.is_file():
+            raise ReaderError(f"config not found: {path}")
+        return load_config(path)
     if config is not None:
         return config
     if data_root is not None:
         return Config(data_root=Path(data_root).expanduser().resolve())
     # The same lookup as the CLI, so `load()` in a notebook opened from any
     # directory reads the lake `cne` commands update.
-    from cnequity.config.locate import PROJECT_CONFIG, find_config, user_config_path
+    from cnequity.config.locate import (
+        PROJECT_CONFIG,
+        config_from_environment,
+        find_config,
+        find_trial_config,
+        user_config_path,
+    )
 
-    env = os.environ.get("CNE_CONFIG")
-    if env:
-        return load_config(Path(env).expanduser())
-    path = find_config()
+    path = config_from_environment() or find_config()
     if path is not None:
         return load_config(path)
+    # Named, never opened: a notebook must not compute on five symbols, or on
+    # synthetic prices, because a trial lake happened to be in its directory.
+    trial = find_trial_config()
+    hint = (
+        f'. A {trial[0]} lake is here: pass config="{trial[1].as_posix()}" to read it'
+        if trial
+        else ""
+    )
     raise ReaderError(
         "No config found: pass config= or data_root=, set CNE_CONFIG, or create "
-        f"{PROJECT_CONFIG.as_posix()} or {user_config_path()} (`cne init` writes the latter)"
+        f"{PROJECT_CONFIG.as_posix()} or {user_config_path()} (`cne init` writes the latter){hint}"
     )
 
 
@@ -302,23 +213,22 @@ def _missing_dataset_message(dataset: str, root, config) -> str:
     on a lake that has bars but no factors yet, where the missing dataset is
     one the reader asked for rather than one the caller named.
     """
-    from cnequity.research.packs import next_command_for_dataset
+    from cnequity.research.packs import build_command
 
-    direct = (
-        f"cne derive {dataset}" if dataset in DERIVE_COMMAND_DATASETS else f"cne backfill {dataset}"
-    )
-    # A demo or sample lake is never grown by `cne init` or a pack's daily
-    # run (both refuse it, or would build a whole market); only the direct
-    # command fills the one dataset that is missing.
-    demo = getattr(config, "lake_profile", None) in {"demo", "sample"}
-    remedy = direct if demo else (next_command_for_dataset(dataset) or direct)
+    remedy = build_command(dataset, config)
+    # The lake reads no folder: naming one sends the reader looking at a
+    # directory that does not decide anything.
+    del root
     return (
-        f"no parquet data for dataset {dataset!r} under {root} (data_root={config.data_root}); "
+        f"no parquet data for dataset {dataset!r} in this lake (data_root={config.data_root}); "
         f"build it with `{remedy}`"
     )
 
 
 def _dataset_root(config: Config, dataset: str) -> Path:
+    from cnequity.read_trace import note
+
+    note(dataset)
     if dataset in DERIVED_DATASETS:
         return config.derived_root / dataset
     if dataset in CURATED_DATASETS:
@@ -326,8 +236,8 @@ def _dataset_root(config: Config, dataset: str) -> Path:
     raise ReaderError(f"unknown dataset {dataset!r}")
 
 
-def _day_has_traded_bar(config: Config, day: date) -> bool:
-    """Whether one daily-bar session contains a real print.
+def _day_has_traded_bar(config: Config, dataset: str, day: date) -> bool:
+    """Whether one session of *dataset* contains a real print.
 
     Coverage only needs the first and last such session. Opening every
     partition footer to answer that question is what made the dashboard's
@@ -335,14 +245,13 @@ def _day_has_traded_bar(config: Config, day: date) -> bool:
     """
     try:
         found = (
-            scan_parquet_root(
-                _dataset_root(config, "daily_bars"),
-                partition_col="trade_date",
+            scan_dataset(
+                config,
+                dataset,
+                partition_col=DATASETS[dataset].partition_col,
                 start=day,
                 end=day,
                 traded_only=True,
-                dataset="daily_bars",
-                meta_root=config.meta_root,
             )
             .limit(1)
             .collect()
@@ -364,38 +273,75 @@ def _catalog_coverage_bounds(config: Config, dataset: str) -> tuple[date | None,
     those datasets, not their announcement dates.
     """
     spec = DATASETS[dataset]
-    root = _dataset_root(config, dataset)
-    if (
-        not dataset_has_parquet(
-            root,
-            dataset=dataset,
-            meta_root=config.meta_root,
-            revision=None,
-        )
-        or spec.partition_col is None
-    ):
+    if not has_dataset(config, dataset) or spec.partition_col is None:
         return None, None
+    from cnequity.storage.catalog_bridge import lake_root
 
-    from cnequity.query.parquet_scan import list_partitions
+    key = _coverage_key(config, dataset)
+    if key is not None:
+        cached = _COVERAGE_KEPT.get(lake_root(config), dataset, key)
+        if cached is not MISS:
+            return cached
+    bounds = _compute_coverage_bounds(config, dataset, spec)
+    if key is not None:
+        _COVERAGE_KEPT.put(lake_root(config), dataset, key, bounds)
+    return bounds
 
-    parts = list_partitions(root, spec.partition_col)
-    root_files = list(root.glob("*.parquet"))
+
+_COVERAGE_KEPT = ReadCache("coverage_bounds")
+_COVERAGE_VERSION = 1
+
+
+def _coverage_key(config: Config, dataset: str) -> tuple | None:
+    from cnequity.storage.read_context import revision_store
+
+    try:
+        revision = revision_store(config).revision_id(dataset)
+    except (OSError, ValueError):
+        return None
+    if revision is None:
+        return None
+    return (str(config.data_root), dataset, revision, _COVERAGE_VERSION)
+
+
+def _compute_coverage_bounds(config: Config, dataset: str, spec) -> tuple[date | None, date | None]:
+    from cnequity.query.parquet_scan import dataset_loose_files, dataset_partitions
+
+    root_files = dataset_loose_files(config, dataset)
+    # Month and year coverage is the real date span, not the period name.
+    # Listing every partition first scanned merged files the bounds never used.
+    needs_partitions = (
+        bool(root_files)
+        or spec.partition_granularity
+        in {
+            "day",
+            "quarter",
+        }
+        or spec.query_date_col != spec.partition_col
+        or spec.read.coverage_traded_only
+    )
+    parts = dataset_partitions(config, dataset, spec.partition_col) if needs_partitions else []
     if parts and spec.partition_granularity == "quarter" and not root_files:
         return parts[0].start, parts[-1].end
     if parts and spec.query_date_col != spec.partition_col and not root_files:
         return parts[0].start, parts[-1].end
     if parts and all(part.start == part.end for part in parts) and not root_files:
-        if dataset != "daily_bars":
+        if not spec.read.coverage_traded_only:
             return parts[0].start, parts[-1].end
         # An empty or all-zero day must not extend coverage, but the days in
         # between are not needed to name the two endpoints.
         start = next(
-            (part.start for part in parts if _day_has_traded_bar(config, part.start)), None
+            (part.start for part in parts if _day_has_traded_bar(config, dataset, part.start)),
+            None,
         )
         if start is None:
             return None, None
         end = next(
-            (part.start for part in reversed(parts) if _day_has_traded_bar(config, part.start)),
+            (
+                part.start
+                for part in reversed(parts)
+                if _day_has_traded_bar(config, dataset, part.start)
+            ),
             None,
         )
         return start, end
@@ -403,15 +349,27 @@ def _catalog_coverage_bounds(config: Config, dataset: str) -> tuple[date | None,
     date_col = spec.query_date_col
     if date_col is None:
         return None, None
+    if not spec.read.coverage_traded_only:
+        from cnequity.query.catalog_read import column_bounds
+
+        found = column_bounds(config, dataset, date_col)
+        if found is not None:
+            start, end = found
+            if spec.read.coverage_end_contiguous:
+                from cnequity.quality.verify import last_contiguous_dense_date
+
+                safe_end = last_contiguous_dense_date(config, spec)
+                if safe_end is not None:
+                    return start, min(end, safe_end)
+            return start, end
     try:
         day_hive = bool(parts and all(part.start == part.end for part in parts) and not root_files)
-        lf = scan_parquet_root(
-            root,
+        lf = scan_dataset(
+            config,
+            dataset,
             partition_col=spec.partition_col,
             hive=day_hive,
-            traded_only=dataset == "daily_bars",
-            dataset=dataset,
-            meta_root=config.meta_root,
+            traded_only=spec.read.coverage_traded_only,
         )
         if date_col not in lf.collect_schema().names():
             return None, None
@@ -425,56 +383,13 @@ def _catalog_coverage_bounds(config: Config, dataset: str) -> tuple[date | None,
         )
     except FileNotFoundError:
         return None, None
-    if spec.coverage_end_contiguous and bounds[1] is not None:
+    if spec.read.coverage_end_contiguous and bounds[1] is not None:
         from cnequity.quality.verify import last_contiguous_dense_date
 
         safe_end = last_contiguous_dense_date(config, spec)
         if safe_end is not None:
             return bounds[0], min(bounds[1], safe_end)
     return bounds[0], bounds[1]
-
-
-def _has_listing_dates(config: Config) -> bool:
-    """Whether a committed ``instruments`` exists for the NEEQ cut to read.
-
-    Without one the cut falls back to the select tier's opening date alone,
-    and the read depends on nothing more than the dataset itself.
-    """
-    from cnequity.storage.revisions import RevisionStore
-
-    store = RevisionStore(config.meta_root, config.curated_root, config.derived_root, create=False)
-    return store.current_root("instruments") is not None
-
-
-def _drop_otc_quotes(
-    df: pl.DataFrame, config: Config, read_context: ReadContext | None, date_col: str
-) -> pl.DataFrame:
-    """Leave out Beijing rows from before the security's exchange start."""
-    from cnequity.query.universe import _load_instruments
-
-    # A pinned read carries instruments when the lake has a committed one;
-    # otherwise the listing dates come from what the lake holds now.
-    pinned = read_context if read_context and "instruments" in read_context.roots else None
-    instruments = _load_instruments(config, pinned)
-    listing = (
-        instruments.select("symbol", "list_date").unique("symbol")
-        if not instruments.is_empty() and "list_date" in instruments.columns
-        else pl.DataFrame(schema={"symbol": pl.Utf8, "list_date": pl.Date})
-    )
-    listing = listing.rename({"list_date": "_list_date"})
-    early = otc_quote_expr(day=date_col, list_date="_list_date").fill_null(False)
-    # Only Beijing rows can be early, and most reads hold none: look at those
-    # few rows first and leave the frame untouched when nothing is dropped.
-    candidates = df.lazy().filter(otc_candidate_expr())
-    drop = (
-        candidates.join(listing.lazy(), on="symbol", how="left")
-        .filter(early)
-        .select("symbol", date_col)
-        .collect()
-    )
-    if drop.is_empty():
-        return df
-    return df.join(drop, on=["symbol", date_col], how="anti", maintain_order="left")
 
 
 def _preview_can_answer(dataset: str, symbols, revision, read_context) -> bool:
@@ -484,10 +399,10 @@ def _preview_can_answer(dataset: str, symbols, revision, read_context) -> bool:
     historical pin; a pin arrives as ``revision``.
     """
     del read_context
-    return dataset == "daily_bars" and bool(symbols) and revision is None
+    return unpublished_rows(dataset) is not None and bool(symbols) and revision is None
 
 
-def _with_daily_bar_preview(
+def _with_unpublished_rows(
     config: Config,
     df: pl.DataFrame,
     *,
@@ -498,11 +413,12 @@ def _with_daily_bar_preview(
     revision: RevisionRef | None,
     read_context: ReadContext | None,
 ) -> pl.DataFrame:
-    """Add sealed, not-yet-published bars for an explicit symbol list.
+    """Add finished, not-yet-published rows for an explicit symbol list.
 
-    A sweep publishes the whole market in one compact. Until then, finished
-    batches are readable only when the caller names symbols and does not pin a
-    revision. Adjusted columns still require published ``adj_factors``.
+    A sweep can publish the whole market in one compact. Until then, a dataset
+    that registered ``unpublished_rows`` is readable for symbols the caller
+    names, when no revision is pinned. Adjusted columns still need published
+    factors.
     """
     if not _preview_can_answer(dataset, symbols, revision, read_context):
         return df
@@ -512,9 +428,7 @@ def _with_daily_bar_preview(
     missing = [symbol for symbol in symbols or [] if symbol not in have]
     if not missing:
         return df
-    from cnequity.research.preview import read_daily_bar_preview
-
-    extra = read_daily_bar_preview(config, missing, start, end)
+    extra = unpublished_rows(dataset)(config, missing, start, end)
     if extra.is_empty():
         return df
     if df.is_empty():
@@ -529,59 +443,43 @@ def _read_dataset(
     start: date | None = None,
     end: date | None = None,
     symbols: list[str] | None = None,
-    universe: UniverseType | str | None = None,
-    strict_universe: bool = False,
+    items: list[str] | None = None,
+    scope: Scope | None = None,
     revision: RevisionRef | None = None,
     read_context: ReadContext | None = None,
     include_otc: bool = True,
 ) -> pl.DataFrame:
-    root = read_context.roots[dataset] if read_context else _dataset_root(config, dataset)
-    published = dataset_has_parquet(
-        root,
-        dataset=dataset,
-        meta_root=config.meta_root,
-        revision=revision,
-        committed=read_context is None,
-    )
+    root = _dataset_root(config, dataset)
+    # A read context already pins the revision *revision* asked for.
+    pinned = None if read_context is not None else revision
+    published = has_dataset(config, dataset, revision=pinned, context=read_context)
     if not published and not _preview_can_answer(dataset, symbols, revision, read_context):
         raise ReaderError(_missing_dataset_message(dataset, root, config))
 
     partition_col = DATE_COLUMNS.get(dataset) or partition_col_for_dataset(dataset)
     df = pl.DataFrame()
-    from_catalog = None
-    if published and revision is None:
-        from cnequity.query.catalog_read import read_published
-
-        # A read context pins one generation per dataset; its directory is
-        # named after the revision, and the catalog answers only for that one.
-        from_catalog = read_published(
-            config,
-            dataset,
-            partition_col=partition_col,
-            start=start,
-            end=end,
-            symbols=symbols,
-            revision_id=root.name if read_context else None,
-        )
-    if from_catalog is not None:
-        df = from_catalog.frame
-    elif published:
+    unique_keys = False
+    if published:
         try:
-            df = collect_parquet_root(
-                root,
+            # A read context pins one revision per dataset; it is read as pinned.
+            scanned, unique_keys = scan_published(
+                config,
+                dataset,
+                revision=pinned,
+                context=read_context,
                 partition_col=partition_col,
                 start=start,
                 end=end,
                 symbols=symbols,
-                dataset=dataset,
-                meta_root=config.meta_root,
-                revision=revision,
-                committed=read_context is None,
             )
+            # Part of the key, so no row left out here could decide one kept.
+            if items and "item_code" in PRIMARY_KEYS.get(dataset, []):
+                scanned = scanned.filter(pl.col("item_code").is_in(items))
+            df = scanned.collect(engine="streaming")
         except FileNotFoundError as exc:
             raise ReaderError(_missing_dataset_message(dataset, root, config)) from exc
     before_preview = df
-    df = _with_daily_bar_preview(
+    df = _with_unpublished_rows(
         config,
         df,
         dataset=dataset,
@@ -594,32 +492,10 @@ def _read_dataset(
     previewed = df is not before_preview
     if df.is_empty() and not published:
         raise ReaderError(_missing_dataset_message(dataset, root, config))
-    if not include_otc and dataset in OTC_SCOPED_DATASETS and not df.is_empty():
-        df = _drop_otc_quotes(df, config, read_context, DATE_COLUMNS.get(dataset, "trade_date"))
-    # Apply semantic scope before strict schema validation.  Live snapshots
-    # legitimately contain retired, future-listed, and unavailable quote
-    # rows; those rows are outside an ``all_a`` query and must not make a
-    # scoped research read fail before the scope can remove them.
-    if universe and dataset == "daily_bars":
-        df = apply_universe_filter(
-            df,
-            config,
-            universe=universe,
-            date_col=DATE_COLUMNS[dataset],
-            strict=strict_universe,
-            read_context=read_context,
+    if scope is not None or not include_otc:
+        df = market_read_scope().apply(
+            df, dataset, scope, include_otc, LakeRead(config, read_context)
         )
-        price_cols = [col for col in ("open", "high", "low", "close") if col in df.columns]
-        if price_cols and not df.is_empty():
-            usable = pl.all_horizontal(pl.col(col) > 0 for col in price_cols)
-            dropped = df.filter(~usable).height
-            if dropped:
-                logger.warning(
-                    "daily_bars: dropped %d non-positive-price placeholder row(s) from universe=%s",
-                    dropped,
-                    universe,
-                )
-                df = df.filter(usable)
 
     if dataset in DATASET_SCHEMAS:
         # Bitemporal PIT columns are an additive, optional storage contract.
@@ -633,9 +509,9 @@ def _read_dataset(
         df = validate_dataframe(df, dataset)
         if dataset in PIT_DATASETS:
             return retain_pit_vintages(df, dataset)
-        if from_catalog is not None and from_catalog.unique_keys and not previewed:
+        if unique_keys and not previewed:
             # The catalog already holds one row per key: nothing to dedupe.
-            return one_book_per_index_date(df, dataset)
+            return authoritative_rows_only(df, dataset)
         return dedupe_by_primary_key(df, dataset)
     return df
 
@@ -676,7 +552,7 @@ def _apply_pit_date_range(
         return df
     dtype = df.schema[column]
     if dtype == pl.String:
-        if dataset != "financial_statement_items" or column != "report_period":
+        if not DATASETS[dataset].read.quarter_label_dates:
             raise ReaderError(
                 f"{dataset}: start/end cannot filter non-temporal date column {column!r}"
             )
@@ -720,328 +596,97 @@ def pit_scan_window(
     return None, None
 
 
+def _requested_symbols(dataset: str, symbols: str | Sequence[str] | None) -> list[str] | None:
+    """*symbols* as *dataset* spells them; an unrecognised one raises instead of matching nothing."""
+    if not symbols:
+        return None
+    kind = "index" if dataset == "index_bars" else None
+    if DATASETS[dataset].read.foreign_symbols:
+        queries = [symbols] if isinstance(symbols, str) else symbols
+        return [spell_symbol(query, kind=kind) or query for query in queries]
+    try:
+        return lake_symbols(symbols, kind=kind)
+    except ValueError as exc:
+        raise ReaderError(str(exc)) from None
+
+
 def _apply_symbol_filter(df: pl.DataFrame, symbols: list[str] | None) -> pl.DataFrame:
     if not symbols or df.is_empty() or "symbol" not in df.columns:
         return df
     return df.filter(pl.col("symbol").is_in(symbols))
 
 
-def _hfq_anchor_factors(
-    factors: pl.DataFrame,
-    bars: pl.DataFrame,
-    end: date | None,
-) -> pl.DataFrame:
-    """Per-symbol latest factor not later than the qfq anchor bar.
+def _market_read(
+    config: Config, read_context: ReadContext, selection: RevisionSelection | None
+) -> Read:
+    """The lake as a market sees it while answering this load (``market.Read``).
 
-    A factor gap on the last bar must make only that bar inexact. Requiring an
-    exact factor on the latest bar made the anchor null for the whole symbol,
-    which silently returned earlier rows at raw prices too.
-    """
-    if end is not None:
-        anchor_bars = bars.filter(pl.col("trade_date") <= end)
-        anchor_factors = factors.filter(pl.col("trade_date") <= end)
-    else:
-        anchor_bars = bars
-        anchor_factors = factors
-
-    bar_anchors = anchor_bars.group_by("symbol").agg(
-        pl.col("trade_date").max().alias("anchor_date")
-    )
-    return (
-        anchor_factors.join(bar_anchors, on="symbol")
-        .filter(pl.col("trade_date") <= pl.col("anchor_date"))
-        .sort(["symbol", "trade_date"])
-        .group_by("symbol", maintain_order=True)
-        .last()
-        .select(["symbol", pl.col("factor").alias("hfq_anchor")])
-    )
-
-
-def _with_distribution_multiplier(
-    joined: pl.DataFrame,
-    config: Config,
-    start: date | None,
-    end: date | None,
-    *,
-    read_context: ReadContext | None,
-) -> pl.DataFrame:
-    """Fold fund cash distributions into ``factor`` for a total-return series.
-
-    A stock's hfq factor already reinvests dividends. The vendor's fund factor
-    moves on unit splits only, so for a fund each recorded cash distribution
-    is reinvested at the close before its ex-date: the factor is multiplied by
-    ``prev_close / (prev_close - cash)`` from that date on. The multiplier is 1
-    on each fund's first bar in scope, so its level there equals the hfq level,
-    the way ``qfq`` anchors on the last bar. hfq and qfq are unchanged.
-    """
-    funds = _read_dataset(config, "instruments", read_context=read_context)
-    if "asset_type" not in funds.columns:
-        return joined
-    fund_symbols = set(
-        funds.filter(pl.col("asset_type") == "etf").get_column("symbol").to_list()
-    ) & set(joined.get_column("symbol").unique().to_list())
-    if not fund_symbols:
-        return joined
-    try:
-        actions = _read_dataset(
-            config,
-            "corporate_actions",
-            start=start,
-            end=end,
-            symbols=sorted(fund_symbols),
-            read_context=read_context,
-        )
-    except ReaderError:
-        return joined
-    payouts = (
-        actions.filter((pl.col("action_type") == "cash_dividend") & (pl.col("cash_dividend") > 0))
-        .group_by("symbol", "ex_date")
-        .agg(pl.col("cash_dividend").max().alias("_cash"))
-    )
-    if payouts.is_empty():
-        return joined
-    ordered = joined.with_row_index("_row").sort("symbol", "trade_date")
-    payouts = (
-        effective_session(payouts, ordered.select("symbol", "trade_date"))
-        .filter(pl.col("effective_session").is_not_null())
-        .group_by("symbol", "effective_session")
-        .agg(pl.col("_cash").sum())
-    )
-    with_steps = (
-        ordered.with_columns(pl.col("close").shift(1).over("symbol").alias("_prev_close"))
-        .join(
-            payouts,
-            left_on=["symbol", "trade_date"],
-            right_on=["symbol", "effective_session"],
-            how="left",
-        )
-        .with_columns(
-            pl.when(
-                pl.col("_cash").is_not_null()
-                & (pl.col("_prev_close") > pl.col("_cash"))
-                & pl.col("symbol").is_in(list(fund_symbols))
-            )
-            .then(pl.col("_prev_close") / (pl.col("_prev_close") - pl.col("_cash")))
-            .otherwise(1.0)
-            .alias("_step")
-        )
-        .with_columns(pl.col("_step").cum_prod().over("symbol").alias("_multiplier"))
-        .with_columns((pl.col("factor") * pl.col("_multiplier")).alias("factor"))
-    )
-    return with_steps.sort("_row").drop("_row", "_prev_close", "_cash", "_step", "_multiplier")
-
-
-# A restructuring suspension can run for months. The last published hfq factor
-# still applies to the zero-volume placeholder bars the vendor keeps writing;
-# looking back this far covers that without scanning the whole factor history
-# on every adjusted load.
-_SUSPENDED_FACTOR_LOOKBACK_DAYS = 400
-_NARROW_FACTOR_READ_SYMBOLS = 500
-
-_FACTOR_SCHEMA = {"symbol": pl.Utf8, "trade_date": pl.Date, "factor": pl.Float64}
-
-
-def _positive_hfq_factors(factors: pl.DataFrame) -> pl.DataFrame:
-    """Keep one finite positive stored hfq factor per symbol and session."""
-
-    if factors.is_empty():
-        return pl.DataFrame(schema=_FACTOR_SCHEMA)
-    frame = factors
-    if "adjust_type" in frame.columns:
-        frame = frame.filter(pl.col("adjust_type") == STORED_ADJUST_TYPE)
-    if not {"symbol", "trade_date", "factor"} <= set(frame.columns):
-        return pl.DataFrame(schema=_FACTOR_SCHEMA)
-    return (
-        frame.select(["symbol", "trade_date", pl.col("factor").cast(pl.Float64)])
-        .filter(
-            pl.col("factor").is_not_null() & pl.col("factor").is_finite() & (pl.col("factor") > 0)
-        )
-        .unique(subset=["symbol", "trade_date"], keep="last")
-    )
-
-
-def _forward_filled_factors(gaps: pl.DataFrame, known: pl.DataFrame) -> pl.DataFrame:
-    """The last known factor at or before each gap key; unmatched gaps are dropped.
-
-    Forward-fill within each symbol never reads a later session, so a factor
-    that changes when trading resumes stays on the resume session.
+    A scalar revision belongs to the primary dataset. Every other dataset has
+    its own revision sequence; absent an explicit map it reads its current
+    committed generation rather than interpreting (say) daily revision 7 as
+    factor revision 7. Research callers can pin each one explicitly.
     """
 
-    if gaps.is_empty() or known.is_empty():
-        return pl.DataFrame(schema=_FACTOR_SCHEMA)
-    on_dtype = gaps.schema["trade_date"]
-    history = (
-        pl.concat(
-            [
-                known.select(
-                    "symbol", pl.col("trade_date").cast(on_dtype), pl.col("factor"), _gap=False
-                ),
-                gaps.with_columns(pl.lit(None, dtype=pl.Float64).alias("factor"), _gap=True),
-            ],
-            how="diagonal_relaxed",
+    def read(
+        dataset: str,
+        *,
+        start: date | None = None,
+        end: date | None = None,
+        symbols: list[str] | None = None,
+        missing_ok: bool = False,
+    ) -> pl.DataFrame:
+        revision = (
+            _revision_for_dataset(selection, dataset, fallback_primary=False)
+            if isinstance(selection, Mapping)
+            else None
         )
-        .sort(["symbol", "trade_date"])
-        .with_columns(pl.col("factor").forward_fill().over("symbol"))
-    )
-    return history.filter(pl.col("_gap") & pl.col("factor").is_not_null()).drop("_gap")
-
-
-def _with_carried_suspension_factors(
-    bars: pl.DataFrame,
-    factors: pl.DataFrame,
-    config: Config,
-    start: date | None,
-    *,
-    revision: RevisionRef | None,
-    read_context: ReadContext | None,
-) -> pl.DataFrame:
-    """Stored hfq factors plus the carried factor for unfactored suspended bars.
-
-    The derive carries the last factor onto every suspended session. A lake
-    derived before that was fixed can still lack rows for zero-volume
-    placeholders, and the next derive only refetches a bounded batch. Until
-    then those bars take the last published factor here, before qfq, hfq and
-    total_return diverge, so every mode prices the same row the same way. A
-    row that actually traded and still has no factor stays missing.
-    """
-
-    known = _positive_hfq_factors(factors)
-    if (
-        "volume" not in bars.columns
-        or "bar_time" in bars.columns
-        or not {"symbol", "trade_date"} <= set(bars.columns)
-    ):
-        return known
-    gaps = (
-        bars.filter(pl.col("volume").is_not_null() & (pl.col("volume") == 0))
-        .select("symbol", "trade_date")
-        .unique()
-    )
-    if gaps.is_empty():
-        return known
-    gaps = gaps.join(
-        known.select("symbol", pl.col("trade_date").cast(gaps.schema["trade_date"])),
-        on=["symbol", "trade_date"],
-        how="anti",
-    )
-    if gaps.is_empty():
-        return known
-    carried = _forward_filled_factors(gaps, known)
-    unmatched = gaps.join(carried, on=["symbol", "trade_date"], how="anti")
-    if not unmatched.is_empty() and isinstance(start, date):
         try:
-            earlier = _read_dataset(
+            return _read_dataset(
                 config,
-                "adj_factors",
-                start=start - timedelta(days=_SUSPENDED_FACTOR_LOOKBACK_DAYS),
-                end=start - timedelta(days=1),
-                symbols=sorted(unmatched["symbol"].unique().to_list()),
+                dataset,
+                start=start,
+                end=end,
+                symbols=symbols,
                 revision=revision,
                 read_context=read_context,
             )
         except ReaderError:
-            earlier = pl.DataFrame()
-        prior = _positive_hfq_factors(earlier)
-        if not prior.is_empty():
-            carried = pl.concat(
-                [carried, _forward_filled_factors(unmatched, pl.concat([prior, known]))],
-                how="diagonal_relaxed",
-            )
-    if carried.is_empty():
-        return known
-    return pl.concat(
-        [known, carried.with_columns(pl.col("trade_date").cast(known.schema["trade_date"]))],
-        how="diagonal_relaxed",
-    )
+            if missing_ok:
+                return pl.DataFrame()
+            raise
+
+    return read
 
 
 def _apply_adjustment(
+    dataset: str,
     bars: pl.DataFrame,
-    config: Config,
     adjust: AdjustType,
     start: date | None,
     end: date | None,
+    read: Read,
     *,
     strict_adj: bool = False,
-    revision: RevisionRef | None = None,
-    read_context: ReadContext | None = None,
 ) -> pl.DataFrame:
-    if bars.is_empty():
-        return bars
-
-    # Every later step joins factors back onto these bars, so a narrow read
-    # only needs their symbols; a whole-market window of factors otherwise
-    # dominates a single-symbol adjusted load.
-    bar_symbols = bars.get_column("symbol").unique() if "symbol" in bars.columns else None
-    factor_symbols = (
-        sorted(bar_symbols.to_list())
-        if bar_symbols is not None and bar_symbols.len() <= _NARROW_FACTOR_READ_SYMBOLS
-        else None
-    )
-    factors = _read_dataset(
-        config,
-        "adj_factors",
-        start=start,
-        end=end,
-        symbols=factor_symbols,
-        revision=revision,
-        read_context=read_context,
-    )
-    if not factors.is_empty():
-        factors = factors.filter(pl.col("adjust_type") == STORED_ADJUST_TYPE)
-        if factors.is_empty():
-            raise ReaderError(
-                f"adj_factors has no {STORED_ADJUST_TYPE!r} rows; re-run derive (ADR-0004)"
-            )
     # Historical factor diagnostics are advisory and belong to the read
     # receipt (load_with_receipt, MCP, serve), not to every adjusted load.
-    # The window can also sit entirely inside a suspension whose last factor
-    # was published earlier, so carry before declaring the table empty.
-    factors = _with_carried_suspension_factors(
-        bars, factors, config, start, revision=revision, read_context=read_context
-    )
-    if factors.is_empty():
-        out = bars.with_columns(
-            *[pl.col(c).alias(f"adj_{c}") for c in PRICE_COLS if c in bars.columns],
-            pl.lit(False).alias("adj_is_exact"),
+    spec = core_spec(dataset)
+    try:
+        return core_adjust.apply(
+            bars,
+            market_adjustment(),
+            adjust,
+            prices=spec.prices,
+            time=spec.time or "trade_date",
+            start=start,
+            end=end,
+            read=read,
+            strict=strict_adj,
         )
-        if strict_adj:
-            raise MissingAdjustmentError(
-                "adj_factors dataset is empty; cannot compute exact adjusted prices"
-            )
-        logger.warning("adj_factors missing; adj_is_exact=False for all rows")
-        return out
-
-    if adjust == "qfq":
-        anchors = _hfq_anchor_factors(factors, bars, end)
-        factors = factors.join(anchors, on="symbol", how="left")
-        factors = factors.with_columns(
-            (pl.col("factor") / pl.col("hfq_anchor")).alias("factor")
-        ).drop("hfq_anchor")
-    elif adjust not in ("hfq", "total_return"):
-        raise ReaderError(f"unsupported adjust type {adjust!r}")
-
-    joined = bars.join(
-        factors.with_columns(pl.col("trade_date").cast(bars.schema["trade_date"])),
-        on=["symbol", "trade_date"],
-        how="left",
-    )
-    if adjust == "total_return":
-        joined = _with_distribution_multiplier(
-            joined, config, start, end, read_context=read_context
-        )
-    joined = joined.with_columns(pl.col("factor").is_not_null().alias("adj_is_exact"))
-    inexact = joined.filter(~pl.col("adj_is_exact")).height
-    if inexact:
-        msg = f"{inexact} bar row(s) missing adj_factors for adjust={adjust!r}"
-        if strict_adj:
-            raise MissingAdjustmentError(msg)
-        logger.warning("%s; using factor=1.0 with adj_is_exact=False", msg)
-    joined = joined.with_columns(pl.col("factor").fill_null(1.0))
-    adj_exprs = [
-        (pl.col(c) * pl.col("factor")).alias(f"adj_{c}") for c in PRICE_COLS if c in joined.columns
-    ]
-    return joined.with_columns(adj_exprs).drop("factor")
+    except core_adjust.AdjustmentMissing as exc:
+        raise MissingAdjustmentError(str(exc)) from None
+    except (AdjustmentUnavailable, ValueError) as exc:
+        raise ReaderError(str(exc)) from None
 
 
 def _apply_pit_filters(
@@ -1066,22 +711,64 @@ def _apply_pit_filters(
         df = df.filter(pl.col("item_code").is_in(items))
     if df.is_empty():
         return df
+    # Several sources' copies of one announced version are not vintages: keep
+    # the one the dataset's canonical rule picks among the rows visible on
+    # as_of (evidence class, then the later observation, then source priority).
+    df = pit_canonical_rows(df, dataset, history=all_vintages)
     if all_vintages or df.is_empty():
         return df
 
     # announce_date is in the PK, so a restated fact keeps both its original and
     # its revised row. Filtering alone would return every vintage announced on or
     # before as_of and silently double-count the fact; collapse to the one that
-    # was current on that date.
-    key = [c for c in PRIMARY_KEYS.get(dataset, []) if c != "announce_date"]
-    if not key or not all(c in df.columns for c in key):
+    # was current on that date: the latest announcement.
+    spec = core_spec(dataset)
+    if not spec.fact or not all(c in df.columns for c in spec.fact):
         return df
-    order = [column for column in ("announce_date", "observed_at", "fetched_at") if column in df]
-    if order:
-        df = df.sort(order)
-    return df.group_by(key, maintain_order=True).last()
+    return core_latest(df.lazy(), spec, "announce_date").collect()
 
 
+def read_dependencies(
+    dataset: str,
+    config: Config,
+    *,
+    adjust: str | None = None,
+    scope: Scope | None = None,
+    include_otc: bool = False,
+) -> set[str]:
+    """Every dataset a :func:`load` of *dataset* with these options reads.
+
+    The market's interfaces say what adjustment and scoping read, so a receipt
+    pins the same set the read uses.
+    """
+    dependencies = {dataset}
+    spec = DATASETS.get(dataset)
+    if spec is not None and spec.read.read_also is not None:
+        dependencies.add(spec.read.read_also.dataset)
+    if adjust and dataset in ADJUSTABLE_DATASETS:
+        dependencies.update(market_adjustment().inputs(adjust))
+    dependencies.update(
+        market_read_scope().inputs(dataset, scope, include_otc, LakeRead(config, None))
+    )
+    return dependencies
+
+
+def _one_snapshot(read):
+    """Run *read* against one catalog snapshot.
+
+    A single read asks for the latest snapshot about two dozen times, each a
+    catalog query; pinned, it asks once and every part of the read agrees.
+    """
+
+    @functools.wraps(read)
+    def pinned(*args, **kwargs):
+        with pinned_snapshots():
+            return read(*args, **kwargs)
+
+    return pinned
+
+
+@_one_snapshot
 def load(
     dataset: str,
     *,
@@ -1090,15 +777,14 @@ def load(
     adjust: AdjustType | None = None,
     universe: UniverseType | None = None,
     profile: UniverseProfileLike | None = None,
-    universe_profile: UniverseProfileLike | None = None,
     as_of: str | date | None = None,
     items: list[str] | None = None,
-    symbols: list[str] | None = None,
+    symbols: str | Sequence[str] | None = None,
     strict_adj: bool = False,
     strict_universe: bool = False,
     all_vintages: bool = False,
     pit_mode: PitMode | None = None,
-    config: Config | None = None,
+    config: Config | str | Path | None = None,
     data_root: str | Path | None = None,
     revision: RevisionSelection | None = None,
     revision_map: Mapping[str, RevisionRef] | None = None,
@@ -1116,7 +802,7 @@ def load(
         ``qfq`` or ``hfq`` — joins stored ``hfq`` ``adj_factors`` and adds
         ``adj_open`` … ``adj_close`` plus ``adj_is_exact``. ``qfq`` is derived
         at query time as ``hfq_factor / hfq_anchor`` (anchor = latest bar date
-        in scope); only ``hfq`` is persisted (ADR-0004).
+        in scope); only ``hfq`` is persisted.
         ``total_return`` (``daily_bars`` only) — hfq plus fund cash
         distributions reinvested at the close before each ex-date. A stock's
         hfq already reinvests dividends, so stocks read the same as ``hfq``;
@@ -1130,12 +816,13 @@ def load(
         under different trading rules, and are left out unless this is
         ``True``. Shanghai and Shenzhen rows are never affected.
     universe:
-        ``all_a`` — drop unlisted/delisted rows per day via ``instruments``, and
-        drop ST/suspended rows when ``trading_status`` has data for that day.
-        ``all_a_sh_sz`` applies the same rules to the explicitly named
-        Shanghai/Shenzhen subset and excludes North Exchange symbols; use it
-        only when that scope is intentional and record the exclusion in the
-        research manifest.
+        ``all_a_sh_sz`` — drop unlisted/delisted rows per day via
+        ``instruments``, and drop ST/suspended rows when ``trading_status`` has
+        data for that day, over the explicitly named Shanghai/Shenzhen subset;
+        North Exchange symbols are excluded. Use it only when that scope is
+        intentional and record the exclusion in the research manifest. For all
+        three exchanges pass ``profile="legacy_all_a"`` (the former
+        ``universe="all_a"``, removed in 0.25.0) or a versioned profile.
         CDRs (SH 689xxx, e.g. 689009.SH) are excluded: they are depositary
         receipts with no adj-factor source coverage; query them via ``symbols=``
         without a universe if needed. Only valid for ``daily_bars``; passing it
@@ -1145,13 +832,12 @@ def load(
         requested window has complete ``trading_status`` rows and a versioned
         historical ST evidence receipt. Dates before that evidence coverage
         are not filtered in permissive mode; strict research reads fail closed.
-    profile / universe_profile:
+    profile:
         Explicit versioned :class:`cnequity.domain.UniverseProfile` name (or
         object). Profiles bind exchange/board, CDR/ETF, ST/suspension,
         delisting and PIT-evidence rules and persist a stable ``scope_hash``.
         A strict profile enables strict evidence checks even when
-        ``strict_universe`` is omitted. ``universe_profile`` is a deprecated
-        second spelling (removed in 0.25.0); pass ``profile``.
+        ``strict_universe`` is omitted.
     as_of:
         Point-in-time date for ``financial_statement_items``. Keeps only facts
         announced on or before this date, and — because a restatement stores a
@@ -1177,14 +863,18 @@ def load(
         Choose strict explicitly when the research needs evidence the lake
         held on that date, and record the mode in research manifests.
     symbols:
-        Restrict to these symbols when the dataset has a ``symbol`` column.
+        Restrict to these symbols when the dataset has a ``symbol`` column: one
+        or a list. ``600519`` and ``sh600519`` are read as ``600519.SH``; in
+        ``index_bars`` a bare code is an index. Anything else without an exchange
+        suffix raises ``ReaderError``.
     strict_universe:
         If true, a supported ``universe`` raises when instruments, daily
         trading-status coverage, or versioned historical ST evidence is missing
         for the requested scope. Use it for research reads; the default remains
         permissive for exploratory queries.
     config, data_root:
-        Lake location; when omitted, ``CNE_CONFIG``, then ``configs/cnequity.toml``
+        Lake location: a loaded ``Config`` or the path of a config file for
+        *config*, the lake folder for *data_root*. When omitted, ``CNE_CONFIG``, then ``configs/cnequity.toml``
         under the working directory, then the per-user config.
         Raises ``ReaderError`` if config or dataset parquet files are missing.
     revision:
@@ -1198,198 +888,169 @@ def load(
         configuration and software versions are not pinned by this map.
     """
     cfg = resolve_config(config=config, data_root=data_root)
-    revision_selection = _merge_revision_selection(revision, revision_map)
-    effective_universe, resolved_profile, effective_strict_universe = _resolve_reader_scope(
-        universe=universe,
-        profile=profile,
-        universe_profile=universe_profile,
-        strict_universe=strict_universe,
-    )
-    if dataset not in CURATED_DATASETS | DERIVED_DATASETS:
-        raise ReaderError(f"unknown dataset {dataset!r}")
-    effective_pit_mode: PitMode = "best_effort" if pit_mode is None else pit_mode
-    if effective_pit_mode not in ("strict", "best_effort"):
-        raise ReaderError(f"unsupported pit_mode {pit_mode!r}; use 'strict' or 'best_effort'")
+    with read_scope(config=cfg):
+        revision_selection = _merge_revision_selection(revision, revision_map)
+        read_scope_rules = market_read_scope()
+        scope = read_scope_rules.resolve(universe, profile, strict_universe)
+        if dataset not in CURATED_DATASETS | DERIVED_DATASETS:
+            raise ReaderError(f"unknown dataset {dataset!r}")
+        symbols = _requested_symbols(dataset, symbols)
+        effective_pit_mode: PitMode = "best_effort" if pit_mode is None else pit_mode
+        if effective_pit_mode not in ("strict", "best_effort"):
+            raise ReaderError(f"unsupported pit_mode {pit_mode!r}; use 'strict' or 'best_effort'")
 
-    spec = DATASETS[dataset]
-    if (effective_universe or resolved_profile) and not spec.universe_filter:
-        supported = ", ".join(n for n, s in DATASETS.items() if s.universe_filter)
-        raise ReaderError(
-            f"universe filter applies to {supported} only; it is not supported for {dataset}"
-        )
-    if adjust and dataset == "index_bars":
-        raise ReaderError(
-            "adjustment applies to per-share prices only; index_bars levels are not adjustable"
-        )
-    if adjust == "total_return" and not spec.total_return:
-        supported = ", ".join(n for n, s in DATASETS.items() if s.total_return)
-        raise ReaderError(f"adjust='total_return' applies to {supported} only")
-
-    start_d = _parse_date(start)
-    end_d = _parse_date(end)
-    as_of_d = _parse_date(as_of)
-
-    dependencies = {dataset}
-    if dataset == "flash_news_wire":
-        dependencies.add("news_headlines")
-    if adjust and dataset in ADJUSTABLE_DATASETS:
-        dependencies.add("adj_factors")
-    if adjust == "total_return":
-        # Fund distributions and which securities are funds are read as well.
-        dependencies.update({"corporate_actions", "instruments"})
-    if effective_universe:
-        dependencies.update({"instruments", "trading_status", "trading_calendar"})
-    if dataset in OTC_SCOPED_DATASETS and not include_otc and _has_listing_dates(cfg):
-        # Which Beijing rows are NEEQ quotes is read from listing dates.
-        dependencies.add("instruments")
-    selected_revisions = {
-        name: (
-            _revision_for_dataset(revision_selection, name, fallback_primary=name == dataset)
-            if name == dataset or isinstance(revision_selection, Mapping)
-            else None
-        )
-        for name in dependencies
-    }
-    read_context = ReadContext.capture(cfg, dependencies, selected_revisions)
-    from cnequity.storage.research_inputs import validate_research_policies
-
-    validate_research_policies(
-        cfg,
-        dependencies,
-        resolved_profile.name
-        if resolved_profile
-        else f"legacy_{effective_universe}"
-        if effective_universe
-        else None,
-    )
-
-    if dataset in PIT_DATASETS:
-        if as_of_d is None:
-            raise ReaderError(f"{dataset} requires as_of= for point-in-time queries")
-        # Every later step scales with what is scanned: an unwindowed read of
-        # one financial_statement_items quarter held 5.9 GB for 161k rows.
-        scan_start, scan_end = pit_scan_window(
-            dataset, start_d, end_d, as_of_d, all_vintages=all_vintages
-        )
-        df = _read_dataset(
-            cfg,
-            dataset,
-            start=scan_start,
-            end=scan_end,
-            symbols=symbols,
-            revision=_revision_for_dataset(revision_selection, dataset),
-            read_context=read_context,
-        )
-        df = _apply_pit_filters(
-            df,
-            dataset,
-            as_of=as_of_d,
-            items=items,
-            all_vintages=all_vintages,
-            pit_mode=effective_pit_mode,
-        )
-        df = _apply_pit_date_range(df, dataset, start_d, end_d)
-        df = _apply_symbol_filter(df, symbols)
-        # The rest of the key breaks ties. Several top holders share one
-        # announce_date and symbol, and their order otherwise followed the scan.
-        leading = ("announce_date", "symbol", "report_period", "item_code")
-        tie_break = [c for c in (*PRIMARY_KEYS.get(dataset, []), "revision_id") if c not in leading]
-        sort_cols = [c for c in (*leading, *tie_break) if c in df.columns]
-        return df.sort(sort_cols) if sort_cols else df
-
-    if dataset == "flash_news_wire":
-        from cnequity.adapters.eastmoney.news_wire import flash_rows_from_news
-
-        frames: list[pl.DataFrame] = []
-        if dataset_has_parquet(read_context.roots["news_headlines"]):
-            headlines = _read_dataset(
-                cfg, "news_headlines", start=start_d, end=end_d, read_context=read_context
-            )
-            if not headlines.is_empty():
-                frames.append(flash_rows_from_news(headlines))
-        if dataset_has_parquet(read_context.roots[dataset]):
-            frames.append(
-                _read_dataset(cfg, dataset, start=start_d, end=end_d, read_context=read_context)
-            )
-        if not frames:
+        spec = DATASETS[dataset]
+        if scope is not None and not spec.read.universe_filter:
+            supported = ", ".join(n for n, s in DATASETS.items() if s.read.universe_filter)
             raise ReaderError(
-                "flash_news_wire has no legacy revision or news_headlines canonical data"
+                f"universe filter applies to {supported} only; it is not supported for {dataset}"
             )
-        df = dedupe_by_primary_key(pl.concat(frames, how="diagonal_relaxed"), dataset)
-    else:
-        df = _read_dataset(
-            cfg,
-            dataset,
-            start=start_d,
-            end=end_d,
-            symbols=symbols,
-            universe=effective_universe,
-            strict_universe=effective_strict_universe,
-            revision=_revision_for_dataset(revision_selection, dataset),
-            read_context=read_context,
-            include_otc=include_otc,
+        if adjust and spec.read.adjust_refusal:
+            raise ReaderError(spec.read.adjust_refusal)
+        if adjust == "total_return" and not spec.read.total_return:
+            supported = ", ".join(n for n, s in DATASETS.items() if s.read.total_return)
+            raise ReaderError(f"adjust='total_return' applies to {supported} only")
+
+        start_d = _parse_date(start)
+        end_d = _parse_date(end)
+        as_of_d = _parse_date(as_of)
+
+        dependencies = read_dependencies(
+            dataset, cfg, adjust=adjust, scope=scope, include_otc=include_otc
         )
-    if resolved_profile is not None and dataset == "daily_bars":
-        _require_profile_delisting_evidence(cfg, df, resolved_profile, read_context)
-
-    if dataset == "index_constituents" and as_of_d is not None:
-        from cnequity.domain.membership import index_members_as_of
-
-        df = index_members_as_of(df, as_of_d)
-
-    # Intraday datasets join on (symbol, trade_date) like the daily bars do: a
-    # corporate action applies to a whole session, so every bar in a day shares
-    # that day's factor. Intraday prices are stored unadjusted for the same
-    # reason daily ones are — the factor series can be recomputed, a price
-    # written adjusted cannot be undone.
-    if adjust and dataset in ADJUSTABLE_DATASETS:
-        df = _apply_adjustment(
-            df,
-            cfg,
-            adjust,
-            start_d,
-            end_d,
-            strict_adj=strict_adj,
-            read_context=read_context,
-            # A scalar revision belongs to the primary dataset.  Adjustment
-            # factors have their own revision sequence; absent an explicit
-            # map, use their current committed generation for backwards
-            # compatibility instead of interpreting (say) daily revision 7 as
-            # factor revision 7.  Research callers can pin both explicitly.
-            revision=(
-                _revision_for_dataset(
-                    revision_selection,
-                    "adj_factors",
-                    fallback_primary=False,
-                )
-                if isinstance(revision_selection, Mapping)
+        selected_revisions = {
+            name: (
+                _revision_for_dataset(revision_selection, name, fallback_primary=name == dataset)
+                if name == dataset or isinstance(revision_selection, Mapping)
                 else None
-            ),
-        )
+            )
+            for name in dependencies
+        }
+        read_context = ReadContext.capture(cfg, dependencies, selected_revisions)
+        from cnequity.storage.research_inputs import validate_research_policies
 
-    # Intraday rows sort by symbol then timestamp: trade_date alone would leave
-    # a session's 240 bars in whatever order the pages arrived, and grouping by
-    # symbol first is what every resampling consumer wants.
-    #
-    # Transaction records need `tick_seq` rather than the timestamp, because
-    # the timestamp has no seconds: sorting a session by `trade_time` leaves
-    # the twenty records sharing a minute in file order, which is the one thing
-    # this dataset exists to preserve.
-    if "tick_seq" in df.columns:
-        order = ("symbol", "trade_date", "tick_seq")
-    elif "bar_time" in df.columns:
-        order = ("symbol", "bar_time")
-    else:
-        order = (DATE_COLUMNS.get(dataset), "symbol")
-    sort_cols = [c for c in order if c and c in df.columns]
-    if sort_cols:
-        # The rest of the key breaks ties, so the order does not depend on
-        # which files the rows came from or how they were scanned.
-        sort_cols += [
-            c for c in PRIMARY_KEYS.get(dataset, []) if c in df.columns and c not in sort_cols
-        ]
-        df = df.sort(sort_cols, nulls_last=True)
-    return df
+        validate_research_policies(cfg, dependencies, scope.name if scope else None)
+
+        if dataset in PIT_DATASETS:
+            if as_of_d is None:
+                raise ReaderError(f"{dataset} requires as_of= for point-in-time queries")
+            # Every later step scales with what is scanned: an unwindowed read of
+            # one financial_statement_items quarter held 5.9 GB for 161k rows.
+            scan_start, scan_end = pit_scan_window(
+                dataset, start_d, end_d, as_of_d, all_vintages=all_vintages
+            )
+            df = _read_dataset(
+                cfg,
+                dataset,
+                start=scan_start,
+                end=scan_end,
+                symbols=symbols,
+                items=items,
+                revision=_revision_for_dataset(revision_selection, dataset),
+                read_context=read_context,
+            )
+            df = _apply_pit_filters(
+                df,
+                dataset,
+                as_of=as_of_d,
+                items=items,
+                all_vintages=all_vintages,
+                pit_mode=effective_pit_mode,
+            )
+            df = _apply_pit_date_range(df, dataset, start_d, end_d)
+            df = _apply_symbol_filter(df, symbols)
+            # The rest of the key breaks ties. Several top holders share one
+            # announce_date and symbol, and their order otherwise followed the scan.
+            leading = ("announce_date", "symbol", "report_period", "item_code")
+            tie_break = [
+                c for c in (*PRIMARY_KEYS.get(dataset, []), "revision_id") if c not in leading
+            ]
+            sort_cols = [c for c in (*leading, *tie_break) if c in df.columns]
+            return df.sort(sort_cols) if sort_cols else df
+
+        if (also := spec.read.read_also) is not None:
+            frames: list[pl.DataFrame] = []
+            if has_dataset(cfg, also.dataset, context=read_context):
+                other = _read_dataset(
+                    cfg, also.dataset, start=start_d, end=end_d, read_context=read_context
+                )
+                if not other.is_empty():
+                    frames.append(also.rows(other))
+            if has_dataset(cfg, dataset, context=read_context):
+                frames.append(
+                    _read_dataset(cfg, dataset, start=start_d, end=end_d, read_context=read_context)
+                )
+            if not frames:
+                raise ReaderError(
+                    f"{dataset} has no legacy revision or {also.dataset} canonical data"
+                )
+            df = dedupe_by_primary_key(pl.concat(frames, how="diagonal_relaxed"), dataset)
+        else:
+            df = _read_dataset(
+                cfg,
+                dataset,
+                start=start_d,
+                end=end_d,
+                symbols=symbols,
+                scope=scope,
+                revision=_revision_for_dataset(revision_selection, dataset),
+                read_context=read_context,
+                include_otc=include_otc,
+            )
+        # load() refused a scope above unless the dataset takes a universe filter.
+        if scope is not None:
+            read_scope_rules.verify(df, dataset, scope, LakeRead(cfg, read_context))
+
+        if spec.read.as_of_rows is not None and as_of_d is not None:
+            df = spec.read.as_of_rows(df, as_of_d)
+
+        # Intraday datasets join on (symbol, trade_date) like the daily bars do: a
+        # corporate action applies to a whole session, so every bar in a day shares
+        # that day's factor. Intraday prices are stored unadjusted for the same
+        # reason daily ones are — the factor series can be recomputed, a price
+        # written adjusted cannot be undone.
+        if adjust and dataset in ADJUSTABLE_DATASETS:
+            df = _apply_adjustment(
+                dataset,
+                df,
+                adjust,
+                start_d,
+                end_d,
+                _market_read(cfg, read_context, revision_selection),
+                strict_adj=strict_adj,
+            )
+
+        # Intraday rows sort by symbol then timestamp: trade_date alone would leave
+        # a session's 240 bars in whatever order the pages arrived, and grouping by
+        # symbol first is what every resampling consumer wants.
+        #
+        # Transaction records need `tick_seq` rather than the timestamp, because
+        # the timestamp has no seconds: sorting a session by `trade_time` leaves
+        # the twenty records sharing a minute in file order, which is the one thing
+        # this dataset exists to preserve.
+        if "tick_seq" in df.columns:
+            order = ("symbol", "trade_date", "tick_seq")
+        elif "bar_time" in df.columns:
+            order = ("symbol", "bar_time")
+        else:
+            order = (DATE_COLUMNS.get(dataset), "symbol")
+        sort_cols = [c for c in order if c and c in df.columns]
+        if sort_cols:
+            # The rest of the key breaks ties, so the order does not depend on
+            # which files the rows came from or how they were scanned.
+            sort_cols += [
+                c for c in PRIMARY_KEYS.get(dataset, []) if c in df.columns and c not in sort_cols
+            ]
+            df = df.sort(sort_cols, nulls_last=True)
+        return df
+
+
+def read_scope(*, config: Config | None = None, data_root: str | Path | None = None):
+    """Protect a lazy query from retention through its final collection."""
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core.lock import lake_read
+
+    return lake_read(lake_root(resolve_config(config=config, data_root=data_root)))
 
 
 def scan(
@@ -1397,7 +1058,7 @@ def scan(
     *,
     start: str | date | None = None,
     end: str | date | None = None,
-    symbols: list[str] | None = None,
+    symbols: str | Sequence[str] | None = None,
     config: Config | None = None,
     data_root: str | Path | None = None,
     revision: RevisionSelection | None = None,
@@ -1407,29 +1068,25 @@ def scan(
 
     Raw scan for heavy pipelines — no adjustment/universe/PIT semantics
     (use ``load`` for those); date window and symbol filters push down to
-    the partition scan.
+    the partition scan. Use :func:`read_scope` around both plan construction
+    and collection when retention may run concurrently.
     """
     cfg = resolve_config(config=config, data_root=data_root)
     revision_selection = _merge_revision_selection(revision, revision_map)
     if dataset not in CURATED_DATASETS | DERIVED_DATASETS:
         raise ReaderError(f"unknown dataset {dataset!r}")
-    root = _dataset_root(cfg, dataset)
-    if not dataset_has_parquet(
-        root,
-        dataset=dataset,
-        meta_root=cfg.meta_root,
-        revision=_revision_for_dataset(revision_selection, dataset),
-    ):
-        raise ReaderError(_missing_dataset_message(dataset, root, cfg))
-    return scan_parquet_root(
-        root,
+    symbols = _requested_symbols(dataset, symbols)
+    pinned = _revision_for_dataset(revision_selection, dataset)
+    if not has_dataset(cfg, dataset, revision=pinned):
+        raise ReaderError(_missing_dataset_message(dataset, _dataset_root(cfg, dataset), cfg))
+    return scan_dataset(
+        cfg,
+        dataset,
+        revision=pinned,
         partition_col=DATE_COLUMNS.get(dataset) or partition_col_for_dataset(dataset),
         start=_parse_date(start),
         end=_parse_date(end),
         symbols=symbols,
-        dataset=dataset,
-        meta_root=cfg.meta_root,
-        revision=_revision_for_dataset(revision_selection, dataset),
     )
 
 
@@ -1440,11 +1097,47 @@ def dataset_schema(dataset: str) -> dict[str, pl.DataType]:
     return dict(DATASET_SCHEMAS[dataset])
 
 
-def _payload_date(payload: dict, field: str) -> date | None:
-    value = payload.get(field)
-    return date.fromisoformat(str(value)) if value else None
+def _revision_identity(cfg, dataset: str) -> dict:
+    """A dataset's current revision as the catalog records it (``dataset_state``)."""
+    from cnequity.query.state import dataset_state
+
+    try:
+        state = dataset_state(dataset, config=cfg)
+    except (OSError, ValueError):
+        state = None
+    return {
+        "revision": None if state is None else state.revision,
+        "revision_id": None if state is None else state.revision_id,
+        "schema_version": None if state is None else state.schema_version,
+        "contract_fingerprint": None if state is None else state.contract_fingerprint,
+    }
 
 
+def freshness_date(config: Config, dataset: str) -> date | None:
+    """The date ``list_datasets`` judges a watermarked dataset's freshness by.
+
+    Its watermark, else the end of its published coverage: the ``watermark``
+    or ``coverage_end`` of its ``list_datasets`` row, computed without the
+    rest of the inventory. A watermark that cannot be read falls back to the
+    coverage, as it does there.
+    """
+    from cnequity.quality.verify import covered_through
+
+    try:
+        mark = covered_through(config, dataset)
+    except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
+        logger.warning("coverage of %s is unreadable: %s", dataset, exc)
+        mark = None
+    if mark is not None:
+        return mark
+    try:
+        return _catalog_coverage_bounds(config, dataset)[1]
+    except (OSError, pl.exceptions.PolarsError, ValueError) as exc:
+        logger.warning("catalog coverage unavailable for %s: %s", dataset, exc)
+        return None
+
+
+@_one_snapshot
 def list_datasets(
     *,
     config: Config | None = None,
@@ -1461,34 +1154,37 @@ def list_datasets(
     ever reach (None = no source-imposed limit).
     """
     from cnequity.domain.datasets import history_mode_for, is_dataset_enabled
-    from cnequity.storage.state import StateStore
 
     cfg = resolve_config(config=config, data_root=data_root)
-    state = StateStore(cfg.meta_root)
+    cached = _cached_inventory(cfg)
+    if cached is not None:
+        return cached.clone()
+    from cnequity.quality.verify import covered_through
+
+    lost = _known_lost(cfg)
     rows = []
     for name, spec in sorted(DATASETS.items()):
-        # One damaged state file must not take the whole catalog down. Its
+        # One unreadable dataset must not take the whole catalog down. Its
         # watermark is unknown, not absent, so say so rather than show null.
         state_error = watermark = snapshot_date = None
         try:
-            state_payload = state.get_payload(name)
             if spec.watermark:
-                watermark = _payload_date(state_payload, "last_success_trade_date")
+                watermark = covered_through(cfg, name)
             elif spec.fetch_semantics == "snapshot":
-                snapshot_date = _payload_date(state_payload, "last_snapshot_date")
-        except (OSError, ValueError) as exc:
-            logger.warning("state for %s is unreadable: %s", name, exc)
-            state_payload, state_error = {}, f"{type(exc).__name__}: {exc}"
-        root = logical_root(cfg, spec)
-        has_data = dataset_has_parquet(
-            root,
-            dataset=name,
-            meta_root=cfg.meta_root,
-        )
+                snapshot_date = covered_through(cfg, name)
+        except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
+            logger.warning("coverage of %s is unreadable: %s", name, exc)
+            state_error = f"{type(exc).__name__}: {exc}"
+        # `load` reads both tables of a `read_also` dataset, so both count here.
+        also = spec.read.read_also
+        stored = [n for n in (name, also and also.dataset) if n and has_dataset(cfg, n)]
+        has_data = bool(stored)
         first_part = last_part = None
         if has_data and spec.partition_col:
             try:
-                first_part, last_part = _catalog_coverage_bounds(cfg, name)
+                bounds = [_catalog_coverage_bounds(cfg, part) for part in stored]
+                first_part = min((first for first, _ in bounds if first), default=None)
+                last_part = max((last for _, last in bounds if last), default=None)
             except (OSError, pl.exceptions.PolarsError, ValueError) as exc:
                 # The quality audit owns the detailed unreadable-file finding.
                 # Keep the catalog endpoint usable and avoid presenting a
@@ -1506,7 +1202,7 @@ def list_datasets(
                 "date_col": spec.query_date_col,
                 "fetch_semantics": spec.fetch_semantics,
                 "history_mode": history_mode_for(spec),
-                "backfill_source": spec.backfill_source,
+                "backfill_source": spec.sources.backfill_source,
                 "pit_quality": spec.pit_quality,
                 "pit_storage_columns": list(PIT_STORAGE_COLUMNS) if spec.pit else [],
                 # None = unbounded. A number means the source itself serves only
@@ -1524,11 +1220,143 @@ def list_datasets(
                 # observed so stale scheduling can recover a missed day
                 # without pretending that a future event is historical data.
                 "snapshot_date": snapshot_date,
-                "revision": state_payload.get("revision"),
-                "revision_id": state_payload.get("revision_id"),
-                "schema_version": state_payload.get("schema_version"),
-                "contract_fingerprint": state_payload.get("contract_fingerprint"),
+                **_revision_identity(cfg, name),
                 "state_error": state_error,
+                # Cells recorded as no longer to be had (`cne repair mark-lost`),
+                # with why: a known hole, not one a backfill will fill.
+                "known_lost": lost.get(name),
             }
         )
-    return pl.DataFrame(rows)
+    frame = pl.DataFrame(rows)
+    _store_inventory(cfg, frame)
+    return frame
+
+
+#: Inventory kept for the catalog snapshot and the config flags that change it.
+_INVENTORY: dict[tuple, pl.DataFrame] = {}
+_INVENTORY_VERSION = 3
+
+
+def _inventory_flags(cfg) -> tuple:
+    from cnequity.domain.datasets import is_dataset_enabled
+
+    return tuple((name, is_dataset_enabled(name, cfg)) for name in sorted(DATASETS))
+
+
+def _inventory_identity(cfg):
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core.catalog import CATALOG_FILE
+    from equitylake_core.records import catalog_stamp
+
+    root = lake_root(cfg)
+    if not (root / CATALOG_FILE).is_file():
+        return None, None, None
+    stamp = catalog_stamp(root)
+    try:
+        info = (root / CATALOG_FILE).stat()
+    except OSError:
+        return None, None, None
+    ident = (1, stamp, info.st_dev, info.st_ino)
+    return root, stamp, ident
+
+
+def _cached_inventory(cfg) -> pl.DataFrame | None:
+    from equitylake_core import snapshot_store
+
+    flags = _inventory_flags(cfg)
+    root, snapshot, ident = _inventory_identity(cfg)
+    if root is None or snapshot is None:
+        return None
+    memory = (str(root), snapshot, flags, _INVENTORY_VERSION)
+    hit = _INVENTORY.get(memory)
+    if hit is not None:
+        return hit
+    stored = snapshot_store.load(root, "list_datasets", ident)
+    if snapshot_store.is_miss(stored):
+        return None
+    try:
+        version, stored_flags, frame = stored
+    except (TypeError, ValueError):
+        return None
+    if (
+        version != _INVENTORY_VERSION
+        or stored_flags != flags
+        or not isinstance(frame, pl.DataFrame)
+    ):
+        return None
+    _INVENTORY[memory] = frame
+    return frame
+
+
+def _store_inventory(cfg, frame: pl.DataFrame) -> None:
+    from equitylake_core import snapshot_store
+
+    flags = _inventory_flags(cfg)
+    root, snapshot, ident = _inventory_identity(cfg)
+    if root is None or snapshot is None:
+        return
+    if len(_INVENTORY) > 8:
+        _INVENTORY.clear()
+    _INVENTORY[(str(root), snapshot, flags, _INVENTORY_VERSION)] = frame
+    snapshot_store.save(root, "list_datasets", ident, (_INVENTORY_VERSION, flags, frame))
+
+
+def _known_lost(cfg) -> dict[str, str]:
+    """Per dataset, its lost cells as one line per reason; ``{}`` when unreadable."""
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core import coverage as cov
+    from equitylake_core.catalog import CATALOG_FILE
+    from equitylake_core.catalog_cache import reading
+
+    root = lake_root(cfg)
+    if not (root / CATALOG_FILE).is_file():
+        return {}
+    try:
+        with reading(root) as catalog:
+            cache_key = (str(root), catalog.snapshot())
+            cached = _LOST.get(cache_key)
+            if cached is not None:
+                return dict(cached)
+            stored = _load_lost(root, cache_key)
+            if stored is not None:
+                _LOST[cache_key] = stored
+                return dict(stored)
+            found = cov.lost_summary(catalog)
+    except Exception as exc:  # noqa: BLE001 — an inventory column, not the inventory
+        logger.warning("lost cells unreadable: %s", exc)
+        return {}
+    lines: dict[str, list[str]] = {}
+    for row in found.iter_rows(named=True):
+        lines.setdefault(row["dataset"], []).append(
+            f"{row['first']}..{row['last']} ({row['cells']} cells): {row['reason'] or '?'}"
+        )
+    result = {name: "; ".join(items) for name, items in lines.items()}
+    if len(_LOST) > 8:
+        _LOST.clear()
+    _LOST[cache_key] = result
+    _save_lost(root, cache_key, result)
+    return dict(result)
+
+
+_LOST: dict[tuple, dict[str, str]] = {}
+
+
+def _load_lost(root, cache_key: tuple) -> dict[str, str] | None:
+    from equitylake_core import snapshot_store
+
+    stored = snapshot_store.load_any(root, "lost_summary")
+    if (
+        snapshot_store.is_miss(stored)
+        or not isinstance(stored, dict)
+        or stored.get("version") != 1
+        or stored.get("key") != cache_key
+        or not isinstance(stored.get("items"), dict)
+    ):
+        return None
+    return {str(name): str(text) for name, text in stored["items"].items()}
+
+
+def _save_lost(root, cache_key: tuple, items: dict[str, str]) -> None:
+    from equitylake_core import snapshot_store
+
+    snapshot_store.save_any(root, "lost_summary", {"version": 1, "key": cache_key, "items": items})

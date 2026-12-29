@@ -6,6 +6,7 @@ from datetime import date
 
 import polars as pl
 import pytest
+from tests.catalog_seed import compact_into_lake
 
 from cnequity.config import Config
 from cnequity.domain.schemas import validate_dataframe, with_provenance
@@ -14,6 +15,8 @@ from cnequity.quality.derivative_checks import (
     derivative_tip_scope,
     exchange_session_gaps,
 )
+from cnequity.query import catalog_read
+from cnequity.storage.lake_write import LakeWrite
 from cnequity.storage.parquet import StagingWriter, compact_dataset
 
 
@@ -46,21 +49,18 @@ def _bar(symbol: str, day: date) -> dict:
     }
 
 
-def _write(cfg: Config, dataset: str, rows: list[dict], granularity="month") -> None:
+def _stage(cfg: Config, dataset: str, rows: list[dict], granularity="month") -> dict:
     frame = with_provenance(
         pl.DataFrame(rows, infer_schema_length=None), source="futures_exchange", data_version="v1"
     )
     frame = validate_dataframe(frame, dataset)
     StagingWriter(cfg.staging_root).write_batch(dataset, "r1", "b0", frame)
     partition = None if dataset.endswith("_contracts") else "trade_date"
-    compact_dataset(
-        cfg.staging_root,
-        cfg.curated_root,
-        dataset,
-        "r1",
-        partition_col=partition,
-        granularity=granularity if partition else None,
-    )
+    return {"partition_col": partition, "granularity": granularity if partition else None}
+
+
+def _write(cfg: Config, dataset: str, rows: list[dict], granularity="month") -> None:
+    compact_into_lake(cfg, dataset, "r1", **_stage(cfg, dataset, rows, granularity))
 
 
 def test_a_live_contract_missing_from_the_tip_is_incomplete(cfg):
@@ -135,6 +135,26 @@ def test_an_exchange_hole_inside_its_span_is_reported(cfg):
     checks = [f["check"] for f in derivative_findings(cfg)]
     assert "futures_exchange_session_gap" in checks
     assert "derivative_contracts_missing" in checks
+
+
+def test_a_session_recorded_lost_is_reported_with_its_reason_not_as_a_gap(cfg):
+    from cnequity.storage.derivative_evidence import receipt_path
+    from equitylake_core.files import write_json_atomic
+
+    _write(
+        cfg,
+        "futures_bars",
+        [_bar("IF2610.CFE", date(2026, 9, d)) for d in (21, 23, 24)],
+    )
+    path = receipt_path(cfg, "futures_bars", date(2026, 9, 22), "CFE")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(path, {"state": "lost", "note": "no source has it"})
+    findings = {f["check"]: f for f in derivative_findings(cfg)}
+    assert "futures_exchange_session_gap" not in findings
+    lost = findings["futures_exchange_sessions_lost"]
+    assert lost["severity"] == "info"
+    assert lost["sample_dates"] == ["2026-09-22"]
+    assert "no source has it" in lost["message"]
 
 
 def test_a_session_the_exchange_never_published_is_not_a_gap(cfg):
@@ -236,7 +256,6 @@ def test_exchange_missing_for_multiple_sessions_is_visible(cfg):
 
 
 def test_unpublished_mutable_rows_do_not_change_coverage_evidence(cfg):
-    from cnequity.storage.revisions import RevisionStore
 
     rows = [
         _bar("IF2610.CFE", date(2026, 9, 23)),
@@ -244,8 +263,24 @@ def test_unpublished_mutable_rows_do_not_change_coverage_evidence(cfg):
         _bar("IF2610.CFE", date(2026, 9, 24)),
     ]
     _write(cfg, "futures_bars", rows)
-    RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root).ensure_current("futures_bars")
-    _write(cfg, "futures_bars", [_bar("IF2611.CFE", date(2026, 9, 24))])
+    # A run merges the missing row into its checkout but never publishes it.
+    kwargs = _stage(cfg, "futures_bars", [_bar("IF2611.CFE", date(2026, 9, 24))])
+    staged = StagingWriter(cfg.staging_root).list_run_files("futures_bars", "r1")
+    catalog_read.close(cfg)
+    with LakeWrite(cfg, "unpublished") as write:
+        checkout = write.checkout_staged("futures_bars", staged)
+        written = compact_dataset(
+            cfg.staging_root,
+            cfg.curated_root,
+            "futures_bars",
+            "r1",
+            base_root=checkout.root,
+            staging_files=staged,
+            out_root=checkout.layer_root,
+            **kwargs,
+        )
+        assert written and checkout.changed()
+        assert derivative_tip_scope(cfg, "futures_bars")["missing"] == ["IF2611.CFE"]
     assert derivative_tip_scope(cfg, "futures_bars")["missing"] == ["IF2611.CFE"]
 
 
@@ -377,3 +412,22 @@ def test_a_vendor_route_is_a_stated_limitation_not_a_failure(cfg):
 
     assert report["state"] == "complete"
     assert report["unverifiable_exchanges"] == ["DCE"]
+
+
+def test_only_a_product_the_spec_table_has_never_met_is_unknown(cfg, monkeypatch):
+    from cnequity.quality import derivative_checks as module
+
+    contracts = pl.DataFrame(
+        {
+            "exchange": ["DCE", "SHF", "XYZ"],
+            "product": ["FB", "CU", "NEW"],
+            "multiplier": [None, 5.0, None],
+        }
+    ).lazy()
+    monkeypatch.setattr(
+        module,
+        "_scan",
+        lambda config, dataset: contracts if dataset == "futures_contracts" else None,
+    )
+    findings = module._unknown_product_findings(cfg)
+    assert [f["products"] for f in findings] == [["XYZ:NEW"]]

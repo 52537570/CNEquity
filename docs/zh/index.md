@@ -1,181 +1,322 @@
 ---
-title: CNEquity 文档
-description: 开源 A 股数据湖 CNEquity 文档：从安装、第一条查询到日更、量化回测研究、MCP 接入和排障。
+title: CNEquity · 中国 A股本地数据湖
+description: 开源 A股本地数据湖，面向量化研究与回测：免注册、免 Token，一条命令把沪深京行情、复权因子、财报、公告、资金面、指数行业、宏观与期货期权数据建在本地 Parquet，用 Python、SQL 和 AI（MCP）查询。
 hide:
   - navigation
   - toc
 ---
 
-<div class="cne-home">
-  <section class="cne-hero">
-    <div>
-      <p class="cne-eyebrow"><span></span>本地研究数据湖</p>
-      <h1>可日更、可溯源<br><em>研究数据</em></h1>
-      <p class="cne-lead">行情、财报、公司事件和资金流写入自己的 Parquet 文件。Python、DuckDB、Polars 和只读 MCP 读同一份数据；本机面板可以查看、日更和备份。</p>
-      <div class="cne-actions">
-        <a class="cne-button cne-button--primary" href="getting-started/quickstart/">快速开始</a>
-        <a class="cne-button cne-button--secondary" href="datasets/catalog/">数据集目录</a>
-      </div>
-      <ul class="cne-proof">
-        <li><strong>可续跑</strong><span>中断后重跑同一条命令</span></li>
-        <li><strong>可溯源</strong><span>行上有来源、版本和抓取时间</span></li>
-        <li><strong>留在本机</strong><span>开放文件，面板和只读 MCP</span></li>
-      </ul>
-    </div>
-    <div class="cne-console">
-      <div class="cne-console__top">
-        <span class="cne-console__lights" aria-hidden="true"><i></i><i></i><i></i></span>
-        <span>终端</span>
-        <span class="cne-console__live"><i></i>第一条命令</span>
-      </div>
-      <div class="cne-console__body">
-        <p class="cne-console__comment"># 在准备长期存放数据的目录里</p>
-        <p><b>$</b>pip install cnequity</p>
-        <p><b>$</b>cne init</p>
-        <p><b>$</b>cne check</p>
-        <p class="cne-console__comment"># 读一只股票的日线</p>
-        <p><b>&gt;&gt;&gt;</b>from cnequity.query import load</p>
-        <p><b>&gt;&gt;&gt;</b>load("daily_bars", symbols=["600519.SH"])</p>
-        <p class="cne-console__done"><span>✓</span>中断后重跑 cne init，已成功的批次会保留</p>
-      </div>
-    </div>
-  </section>
+<div class="cne-home" markdown>
 
-  <section class="cne-metrics" aria-label="覆盖范围">
-    <div><strong>86</strong><span>登记数据集，78 个采集 + 8 个派生</span></div>
-    <div><strong>沪深京</strong><span>股票、指数、ETF / LOF，可选商品期货与期权</span></div>
-    <div><strong>Parquet</strong><span>开放文件；Python、DuckDB、Polars 和只读 MCP 读同一份</span></div>
-    <a href="datasets/catalog/">看完整目录 →</a>
-  </section>
+<section class="cne-hero" markdown>
 
-  <section class="cne-section">
-    <div class="cne-coverage">
-      <div class="cne-section__heading">
-        <p class="cne-kicker">从这里进入</p>
-        <h2>按你要做的事</h2>
-        <p>每条路径都落到一份文档。安装包只含程序，数据在初始化时写到本机。</p>
-      </div>
-      <div class="cne-coverage__grid">
-        <a href="getting-started/quickstart/">
-          <span>01 · 开始</span>
-          <strong>建立可日更的湖</strong>
-          <small>安装、初始化、续跑。全市场第一次可能要数小时。</small>
-        </a>
-        <a href="getting-started/quickstart/#browser">
-          <span>02 · 面板</span>
-          <strong>在浏览器里查看和操作</strong>
-          <small>覆盖、日更、定时任务和备份。只浏览时用 --read-only。</small>
-        </a>
-        <a href="datasets/catalog/">
-          <span>03 · 数据</span>
-          <strong>查有哪些数据、能补多远</strong>
-          <small>目录、来源限制、字段和单位。注册不等于已经采集。</small>
-        </a>
-        <a href="datasets/query-guide/">
-          <span>04 · 研究</span>
-          <strong>复权、历史股票池、财报</strong>
-          <small>查询口径、研究示例和 Python API。严格 PIT 要显式打开。</small>
-        </a>
-        <a href="reference/cli/">
-          <span>05 · 接口</span>
-          <strong>命令、Python 和 MCP</strong>
-          <small>按任务查 CLI。MCP 只读，不触发采集或清理。</small>
-        </a>
-        <a href="operations/troubleshooting/">
-          <span>06 · 排障</span>
-          <strong>失败、限流、数据缺口</strong>
-          <small>先看 run 和日志，再按受影响的范围续跑。</small>
-        </a>
-      </div>
-    </div>
-  </section>
+<span class="cne-eyebrow">开源 · Apache-2.0 · 免注册、免 Token</span>
 
-  <section class="cne-section">
-    <div class="cne-section__heading cne-section__heading--row">
-      <h2>从安装到每天更新</h2>
-      <p>在准备长期存放数据的目录里执行。已有配置会直接沿用。</p>
-    </div>
-    <ol class="cne-steps">
-      <li>
-        <span>01</span>
-        <h3>初始化</h3>
-        <p>生成配置，下载沪深京全市场近 3 年主干，审计后发布。</p>
-        <pre><code>pip install cnequity
-cne init</code></pre>
-        <a href="getting-started/initialization/">范围、磁盘和续跑</a>
-      </li>
-      <li>
-        <span>02</span>
-        <h3>读出结果</h3>
-        <p>同一份已发布数据，可以用 Python 或 SQL 读取。</p>
-        <pre><code>from cnequity.query import load
-load("daily_bars", symbols=["600519.SH"])</code></pre>
-        <a href="datasets/query-guide/">复权、股票池和 PIT</a>
-      </li>
-      <li>
-        <span>03</span>
-        <h3>保持更新</h3>
-        <p>每天跑一次。交易日更新行情，周末仍更新公告和资讯。</p>
-        <pre><code>cne run daily
-cne check</code></pre>
-        <a href="operations/runbook/">调度、面板和失败后续</a>
-      </li>
-    </ol>
-  </section>
+<h1>CNEquity<br><span class="cne-accent">中国 A股本地数据湖</span></h1>
 
-  <section class="cne-section">
-    <div class="cne-principles">
-      <div class="cne-section__heading">
-        <p class="cne-kicker">使用前</p>
-        <h2>先分清四件事</h2>
-        <p>这四条决定查询结果能不能直接拿去研究。</p>
-      </div>
-      <div class="cne-principle-list">
-        <article>
-          <span>01</span>
-          <div>
-            <h3>注册不等于已采集</h3>
-            <p>目前登记 86 个数据集（78 个 curated + 8 个 derived），其中有可选和占位入口。安装不会附带行情。</p>
-            <a href="datasets/catalog/">看数据集目录</a>
-          </div>
-        </article>
-        <article>
-          <span>02</span>
-          <div>
-            <h3>新鲜不等于完整</h3>
-            <p>fresh 只说明已落盘的日期够新。历史缺口、ST、退市证据和 PIT 质量要分开核验。</p>
-            <a href="operations/runbook/">用 cne check 验收</a>
-          </div>
-        </article>
-        <article>
-          <span>03</span>
-          <div>
-            <h3>交易日不等于自然日</h3>
-            <p>日更组在交易日运行。公告和资讯每天都会跑，包括周末。每天调度一次即可。</p>
-            <a href="operations/runbook/#web-schedule">定时任务</a>
-          </div>
-        </article>
-        <article>
-          <span>04</span>
-          <div>
-            <h3>回填不等于严格 PIT</h3>
-            <p>今天补进来的财报，不能证明过去那个调仓日已经看过这一版。研究时显式使用 pit_mode="strict"。</p>
-            <a href="recipes/pit-rebalance/">PIT 示例</a>
-          </div>
-        </article>
-      </div>
-    </div>
-  </section>
+<p class="cne-lead">一条命令，把沪深京 A股数据建成你自己的本地数据湖，面向量化研究与回测：每天续上、可以复现，Python、SQL 和 AI 都能直接查。</p>
 
-  <section class="cne-cta">
-    <div>
-      <p class="cne-kicker">下一步</p>
-      <h2>从快速开始拿到第一条结果</h2>
-    </div>
-    <div class="cne-actions">
-      <a class="cne-button cne-button--primary" href="getting-started/quickstart/">快速开始</a>
-      <a class="cne-button cne-button--ghost" href="changelog/">更新日志</a>
-    </div>
-  </section>
-  <p class="cne-fine">文档随 main 分支更新；还没发布到 PyPI 的改动列在<a href="changelog/">更新日志</a>顶部标为「未发布」的版本下。用 <code>cne --version</code> 核对本机版本。代码 Apache-2.0，数据受各上游条款约束，见<a href="legal-and-data-sources/">许可与来源</a>。方向和边界见<a href="architecture/overview/">产品设计</a>。常见问题：<a href="guides/free-a-share-data/">免费获取 A 股历史数据</a>、<a href="guides/avoid-look-ahead-bias/">回测避免未来函数</a>、<a href="guides/ai-query-a-shares/">用 AI 查 A 股</a>、<a href="architecture/comparison/">与 AKShare、Tushare、Baostock 对比</a>。问题请到 <a href="https://github.com/rootSunc/CNEquity/issues">Issues</a> 反馈。</p>
+<div class="cne-actions" markdown>
+
+[快速开始 :material-arrow-right:](getting-started/quickstart.md){ .md-button .md-button--primary }
+[:fontawesome-brands-github: GitHub](https://github.com/rootSunc/CNEquity){ .md-button }
+<span class="cne-install">`pip install cnequity`</span>
+
+</div>
+
+<p class="cne-search-hint">按 <kbd>/</kbd> 搜索全站，例如「北向」「复权」「PIT」「限流」。</p>
+
+<div class="cne-hero-figure" markdown>
+
+![CNEquity 开源 A股本地数据湖：公开数据源经 cne sync 只补缺口、校验后原子发布，沪深京行情、复权因子、财报、公告、资金面、指数行业、宏观与期货期权数据增量写入本地 Parquet，用 Python、SQL、MCP 和浏览器控制台查询](assets/readme-hero.light.zh.svg#only-light)
+![CNEquity 开源 A股本地数据湖：公开数据源经 cne sync 只补缺口、校验后原子发布，沪深京行情、复权因子、财报、公告、资金面、指数行业、宏观与期货期权数据增量写入本地 Parquet，用 Python、SQL、MCP 和浏览器控制台查询](assets/readme-hero.dark.zh.svg#only-dark)
+
+</div>
+
+</section>
+
+<div class="cne-stats">
+  <div><b>88</b><span>个数据集，L0–L9 十层</span></div>
+  <div><b>3</b><span>个交易所：沪、深、京</span></div>
+  <div><b>0</b><span>注册、Token 与付费</span></div>
+  <div><b>4</b><span>种查法：Python · SQL · MCP · 浏览器</span></div>
+</div>
+
+<div class="cne-section" markdown>
+
+<div class="cne-head" markdown>
+<span class="cne-kicker">上手</span>
+
+## 一分钟跑起来 {#get-started}
+
+需要 Python 3.11+，支持 macOS / Linux / Windows。先用 demo 试，再建正式湖。
+</div>
+
+=== "① 一分钟试用"
+
+    用真实来源抓 5 只股票最近 30 个交易日，建在独立目录里，不影响以后的正式湖。
+
+    ```bash
+    pip install cnequity
+    cne init --profile demo    # 约 1 分钟
+    cne serve                  # 自动在浏览器里打开控制台
+    ```
+
+=== "② 接给 AI"
+
+    把湖以只读方式接给 Claude、ChatGPT、Cursor 等 MCP 客户端，然后直接提问。各家写法见 [MCP 接入](query/mcp.md)。
+
+    ```bash
+    # 打印接入配置，路径已填好；也可以换成 codex、cursor、claude-desktop、vscode 等
+    cne mcp --print-config claude-code
+    ```
+
+    ![在 AI 助手里通过 cne mcp 只读查询本地 A股数据湖：resolve_symbol 解析宁德时代为 300750.SZ，run_sql 查询 daily_bars](assets/readme-mcp-chat.light.zh.svg#only-light)
+    ![在 AI 助手里通过 cne mcp 只读查询本地 A股数据湖：resolve_symbol 解析宁德时代为 300750.SZ，run_sql 查询 daily_bars](assets/readme-mcp-chat.dark.zh.svg#only-dark)
+
+=== "③ 建正式湖"
+
+    沪深京全市场、最近 3 年（`--profile full` 回填到 2016 年）。中断后重跑同一条命令即可续上，之后每天 `cne sync`，或交给 `cne schedule install`。
+
+    ```bash
+    cne init     # 首次可能要数小时
+    cne check    # 检查数据是否完整、可用
+    cne sync     # 之后每天一次
+    ```
+
+=== "离线体验"
+
+    不联网、不需要任何凭证，生成合成样例湖并执行第一条查询，用来验证安装。
+
+    ```bash
+    python -m pip install cnequity
+    cne init --profile sample
+    cne query --sql "SELECT symbol, trade_date, close, source FROM daily_bars ORDER BY trade_date DESC LIMIT 5"
+    ```
+
+</div>
+
+<div class="cne-section" markdown>
+
+<div class="cne-head" markdown>
+<span class="cne-kicker">为什么</span>
+
+## 建一个湖，而不是每次调接口 {#why}
+
+循环调接口、处理限流和断点、补退市股、对齐复权、提防未来函数，这些每个量化研究者都在重写的东西，CNEquity 一次做好。
+</div>
+
+<div class="cne-split" markdown>
+<div markdown>
+
+<span class="cne-tag">断点续跑</span>
+
+### 断了能接着跑，写一半不留坏数据
+
+覆盖台账记下每个分区抓到了哪里，`cne sync` 只补缺口。网络中断、限流或 Ctrl-C 之后，重跑同一条命令即可续上；每批校验通过才原子发布，读到的永远是完整快照。
+
+[覆盖与规划 :material-arrow-right:](architecture/overview.md#coverage)
+
+</div>
+<div markdown>
+
+![断点续跑示意：第一次运行网络中断，再次运行只补没抓完的分区，全部校验通过后原子发布](assets/site-resume.light.zh.svg#only-light)
+![断点续跑示意：第一次运行网络中断，再次运行只补没抓完的分区，全部校验通过后原子发布](assets/site-resume.dark.zh.svg#only-dark)
+
+</div>
+</div>
+
+<div class="cne-split cne-flip" markdown>
+<div markdown>
+
+<span class="cne-tag">回测口径</span>
+
+### 回测不踩坑：PIT、退市股、复权都内置
+
+财报按披露日严格 PIT，调仓日只看得到当时已披露的值；版本化历史股票池保留后来退市的股票，漏掉它们会让 2016–2025 年的等权收益高估 6–7 个百分点；复权因子和价格一起落盘，一个参数切换口径。
+
+[查询口径 :material-arrow-right:](query/guide.md#pit) · [研究示例 :material-arrow-right:](query/examples.md)
+
+</div>
+<div markdown>
+
+![A股回测如何避免未来函数与幸存者偏差：财报按披露日 PIT 对齐，历史股票池保留之后退市的股票](assets/site-pit.light.zh.svg#only-light)
+![A股回测如何避免未来函数与幸存者偏差：财报按披露日 PIT 对齐，历史股票池保留之后退市的股票](assets/site-pit.dark.zh.svg#only-dark)
+
+</div>
+</div>
+
+<div class="cne-split" markdown>
+<div markdown>
+
+<span class="cne-tag">溯源与复现</span>
+
+### 每一行都能追溯，回测可以原样重跑
+
+每行带 `source`、`data_version`、`fetched_at`。每次发布是一个修订，固定修订读取并留下读取凭证，几个月后仍能在同一批数据上复现结果。
+
+[修订与复现 :material-arrow-right:](architecture/overview.md#revisions)
+
+</div>
+<div markdown>
+
+![行级溯源与复现示意：每行带来源、数据版本和采集时间，固定修订读取并生成读取凭证](assets/site-provenance.light.zh.svg#only-light)
+![行级溯源与复现示意：每行带来源、数据版本和采集时间，固定修订读取并生成读取凭证](assets/site-provenance.dark.zh.svg#only-dark)
+
+</div>
+</div>
+
+</div>
+
+<div class="cne-section" markdown>
+
+<div class="cne-head" markdown>
+<span class="cne-kicker">数据</span>
+
+## 89 个数据集，按研究用途分层 {#coverage}
+
+分钟线、分笔、期货期权和尽力而为数据集默认关闭，需要时在配置中打开。点层次跳到[数据集目录](datasets/catalog.md)对应位置。
+</div>
+
+| 层次 | 研究用途 | 数据集 | 主要数据集 |
+|---|---|---|---|
+| [L0](datasets/catalog.md#l0-基础参考) | 基础参考 | <span class="cne-bar" style="--n:8"></span>8 | `instruments` `trading_calendar` `trading_status` `name_history` |
+| [L1](datasets/catalog.md#l1-行情) | 行情 | <span class="cne-bar" style="--n:13"></span>13 | `daily_bars` `adj_factors` `index_bars` `minute_bars` `delisting_events` |
+| [L2](datasets/catalog.md#l2-公司事件) | 公司事件 | <span class="cne-bar" style="--n:9"></span>9 | `corporate_actions` `announcement_index` `earnings_forecasts` `holder_trades` |
+| [L3](datasets/catalog.md#l3-基本面) | 基本面 | <span class="cne-bar" style="--n:9"></span>9 | `financial_statement_items` `valuation_metrics` `share_structure` `top_holders` |
+| [L4](datasets/catalog.md#l4-资金面) | 资金面 | <span class="cne-bar" style="--n:18"></span>18 | `northbound_holdings` `margin_trading` `dragon_tiger` `block_trades` `fund_flow` |
+| [L5](datasets/catalog.md#l5-结构行业) | 结构行业 | <span class="cne-bar" style="--n:4"></span>4 | `index_constituents` `industry_members` `sector_members` |
+| [L6](datasets/catalog.md#l6-宏观) | 宏观 | <span class="cne-bar" style="--n:2"></span>2 | `macro_indicators` `market_breadth` |
+| [L7](datasets/catalog.md#l7-舆情--轮动) | 舆情与轮动 | <span class="cne-bar" style="--n:13"></span>13 | `news_headlines` `investor_qa` `popularity_ranks` `sector_bars` |
+| [L8](datasets/catalog.md#l8-风险合规) | 风险合规 | <span class="cne-bar" style="--n:3"></span>3 | `pledge_stats` `share_unlock_schedule` `regulatory_events` |
+| [L9](datasets/catalog.md#l9-衍生品) | 衍生品 | <span class="cne-bar" style="--n:8"></span>8 | `futures_bars` `option_bars` `futures_continuous` `option_greeks` |
+
+#### 常见研究写法 {#recipes}
+
+=== "复权日线"
+
+    ```python
+    from cnequity.query import load
+
+    bars = load("daily_bars", symbols=["600519.SH"],
+                start="2024-01-01", end="2024-12-31",
+                adjust="hfq", strict_adj=True)   # 前复权用 "qfq"
+    ```
+
+=== "PIT 财报"
+
+    ```python
+    facts = load("financial_statement_items", symbols=["000001.SZ"],
+                 items=["revenue"], as_of="2026-05-07",
+                 pit_mode="strict")   # 只返回当天湖里已观察到的版本
+    ```
+
+=== "历史股票池"
+
+    ```python
+    bars = load("daily_bars", start="2018-01-01", end="2018-12-31",
+                profile="cn_a_sh_sz_research_v1")   # 保留当时在市、后来退市的股票
+    ```
+
+=== "SQL / 导出"
+
+    ```bash
+    cne query --sql "SELECT * FROM daily_bars_hfq(DATE '2024-01-01', DATE '2024-06-30', symbols := ['600519.SH'])"
+    cne storage export daily_bars --out ./parquet-export
+    ```
+
+更多写法见[查询指南](query/guide.md)和 [Python API](query/python-api.md)。
+
+??? note "和 AKShare、Tushare、Baostock 有什么区别？"
+
+    它们是取数接口，适合即取即用；CNEquity 是数据湖，适合持续积累、反复查询（取舍见[整体设计](architecture/overview.md#scope)）。
+
+    | | AKShare | Tushare Pro | Baostock | CNEquity |
+    |---|---|---|---|---|
+    | 账号与 Token | 不需要 | 注册 + Token，按积分开放 | 匿名登录 | 不需要 |
+    | 落盘与增量续跑 | 自己做 | 自己做 | 自己做 | 内置 |
+    | 退市股与 PIT 财报 | 取决于接口 | 取决于接口 | 部分提供 | 内置 |
+    | 行级溯源与版本复现 | 无 | 无 | 无 | 有 |
+    | 给 AI 用 | 自己封装 | 自己封装 | 自己封装 | `cne mcp` |
+    | 实时 / 盘中行情 | 有 | 部分接口有 | 无 | 实时快照、五档、分时与逐笔 |
+    | 第一次拿到数据 | 一行代码 | 注册后一行代码 | 登录后一行代码 | 实时行情和未复权日线一行代码；其余先建湖，demo 约 1 分钟 |
+
+</div>
+
+<div class="cne-section" markdown>
+
+<div class="cne-head" markdown>
+<span class="cne-kicker">帮助</span>
+
+## 找文档，或者先看常见问题 {#navigation}
+</div>
+
+<div class="cne-two" markdown>
+<div markdown>
+
+### 我想… {#by-question}
+
+| | |
+|---|---|
+| 安装、跑通第一条查询 | [快速开始](getting-started/quickstart.md) |
+| 选采集范围、换数据目录 | [采集范围](getting-started/quickstart.md#init-scope) · [配置](getting-started/configuration.md#lake-and-resources) |
+| 在小内存、小磁盘机器上跑 | [资源配置建议](getting-started/configuration.md#small-machines) |
+| 查数据在哪个数据集 | [数据集目录](datasets/catalog.md) |
+| 查字段含义和单位 | [字段与单位](datasets/schema.md) · [财报科目](datasets/financial-items.md) |
+| 接给 AI 助手 | [MCP 接入](query/mcp.md) |
+| 每天自动更新 | [日常更新](operations/runbook.md) |
+| 采集失败、限流、有缺口 | [故障排查](operations/troubleshooting.md) |
+| 升级到新版本 | [安装与升级](getting-started/installation.md) |
+| 知道命令会不会联网、写哪里 | [命令与副作用](operations/cli-surface.md) |
+| 了解设计和取舍 | [整体设计](architecture/overview.md) |
+
+</div>
+<div markdown>
+
+### 常见问题 {#faq}
+
+??? question "能拿到实时行情吗？"
+
+    能。`cne.quote("600519")` 查现在的价格，`cne.market(board="star", sort="pct_change")` 看板块排行，`cne.watch()` 盯盘；命令行用 `cne quote`，AI 用 MCP 工具 `get_quote`。行情当场从腾讯、新浪、通达信取，不写入湖，不建湖也能用。`cne.bars("600519", start="2024-01-01")` 在没有湖时当场取未复权日线。`cne.intraday()` 和 `cne.ticks()` 看当天的分时和逐笔；历史分钟线和分笔是可选的数据集。详见[实时行情](query/realtime.md)。
+
+??? question "需要注册账号或 Token 吗？"
+
+    不需要。基础采集只用公开数据源；Tushare 等付费源只在你开启时用于回填历史。
+
+??? question "数据放在哪？占多大空间？"
+
+    放在你配置的本地数据目录，用 `cne config create --data-root /path/to/lake` 指定，`cne config path` 查看生效的配置。`cne storage usage` 显示占用；机器较小时先看[资源配置建议](getting-started/configuration.md#small-machines)。
+
+??? question "能直接做回测或下单吗？"
+
+    不能，项目只负责数据。`load()` 返回的数据表和 `cne storage export` 导出的 Parquet 可以接进任何回测框架。
+
+??? question "采集失败或被限流怎么办？"
+
+    重跑同一条命令即可续上，已完成的分区不会重复下载。`cne check` 和 `cne status --datasets` 显示缺口，按报错定位见[故障排查](operations/troubleshooting.md)。
+
+??? question "怎么升级？"
+
+    `pip install -U cnequity`，再运行 `cne upgrade` 预览、加 `--apply` 执行。从 0.24.0 及更早版本升级，先备份并阅读[升级到 0.25.0](getting-started/upgrade-0.25.md)。
+
+??? question "数据可以商用吗？"
+
+    代码采用 Apache-2.0；数据另受[上游许可](legal-and-data-sources.md)约束，仓库不附带数据湖。
+
+</div>
+</div>
+
+</div>
+
+<div class="cne-cta" markdown>
+
+**一分钟，在你自己的电脑上建第一个 A股数据湖。**
+
+[快速开始 :material-arrow-right:](getting-started/quickstart.md){ .md-button .md-button--primary }
+[:fontawesome-brands-github: 在 GitHub 上 Star](https://github.com/rootSunc/CNEquity){ .md-button }
+
+<p class="cne-fine">代码采用 Apache-2.0，数据另受上游许可约束 · <a href="https://github.com/rootSunc/CNEquity/releases">发布记录</a></p>
+
+</div>
+
 </div>

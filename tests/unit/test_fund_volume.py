@@ -3,8 +3,10 @@ from datetime import date, datetime, timezone
 
 import polars as pl
 import pytest
+from tests.catalog_seed import commit_tree, revision_rows
 
-from cnequity.adapters.exchange.fund_volume import (
+from cnequity.config import Config
+from cnequity.datasets.daily_bars.fund_volume import (
     PARAMS,
     PEER_URL,
     SZ_URL_ROOT,
@@ -13,13 +15,12 @@ from cnequity.adapters.exchange.fund_volume import (
     fund_peer_params,
     parse_sse_fund_dayk,
 )
-from cnequity.config import Config
 from cnequity.domain.schemas import DATASET_SCHEMAS
 from cnequity.query import load
-from cnequity.storage.atomic import write_json_atomic
 from cnequity.storage.raw_archive import RawPayloadArchive
 from cnequity.storage.repairs.fund_volume import repair_fund_volume
 from cnequity.storage.revisions import RevisionStore
+from equitylake_core.files import write_json_atomic
 
 DAY = date(2017, 4, 6)
 SYMBOL = "511950.SH"
@@ -84,7 +85,7 @@ def test_invalid_identity_quantity_and_turnover_fail(change):
     ],
 )
 def test_offline_repair_is_retained_idempotent_and_requires_same_prices(
-    tmp_path, mismatch, wrong_market, symbol, payload, amount, peer, accepted
+    tmp_path, mismatch, wrong_market, symbol, payload, amount, peer, accepted, settle
 ):
     cfg = Config(data_root=tmp_path)
     now = datetime(2026, 10, 13, tzinfo=timezone.utc)
@@ -117,14 +118,15 @@ def test_offline_repair_is_retained_idempotent_and_requires_same_prices(
         root.mkdir(parents=True)
         path = root / "part-merged.parquet"
         pl.DataFrame(rows, schema=DATASET_SCHEMAS[dataset]).write_parquet(path)
-        store.commit(
+        commit_tree(
+            store,
             dataset,
             run_id="seed",
             changed_files=[path],
             schema_version=1,
             contract_fingerprint="fixture",
         )
-    old = store.current_root("daily_bars")
+    old = store.revision_id("daily_bars")
     archive = RawPayloadArchive(cfg.meta_root, enabled=True, datasets=["daily_bars"])
     receipt = archive.archive(
         "daily_bars",
@@ -171,6 +173,7 @@ def test_offline_repair_is_retained_idempotent_and_requires_same_prices(
                 cfg.meta_root / f"source_cache/fund_volume/{symbol}-peer.json",
                 peer_receipt.to_dict(),
             )
+    settle(cfg)
     report = repair_fund_volume(cfg, apply=True)
     repaired = accepted and not mismatch and not wrong_market
     assert report["applied"] is repaired
@@ -183,5 +186,5 @@ def test_offline_repair_is_retained_idempotent_and_requires_same_prices(
         if peer == "raw_only":
             assert (cfg.meta_root / f"source_cache/fund_volume/{symbol}-peer.json").exists()
             assert len(report["source_receipts"]) == 2
-    assert list(old.rglob("*.parquet"))
+    assert revision_rows(cfg, "daily_bars", old).height == 1
     assert not repair_fund_volume(cfg, apply=True)["applied"]

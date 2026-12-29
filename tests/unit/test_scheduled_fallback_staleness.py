@@ -9,7 +9,7 @@ from cnequity.quality.freshness import is_stale
 
 
 def _with_groups(config, steps):
-    config.schedule_groups = {"capital": ScheduleGroup(at="16:30", steps=list(steps))}
+    config.schedule_groups = {"capital": ScheduleGroup(steps=list(steps))}
     return config
 
 
@@ -36,7 +36,7 @@ def test_a_weekend_is_not_a_missed_session(config):
 def test_the_gate_skips_a_dataset_the_config_removed_on_purpose(config):
     from dataclasses import replace
 
-    from cnequity.cli.quality_cmds import _gates_on_dataset
+    from cnequity.services.readiness import _gates_on_dataset
 
     _with_groups(config, ["fund_flow_ths", "compact"])
     assert _gates_on_dataset(config, "fund_flow", {"capital"})  # unknown owner still gates

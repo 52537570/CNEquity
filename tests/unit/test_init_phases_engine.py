@@ -101,11 +101,20 @@ def test_init_manifest_final_status_reflects_failed_phase(cfg, monkeypatch):
 def test_init_persists_new_instrument_dates_without_changing_step_context(cfg, monkeypatch):
     init_data_layout(cfg)
     from cnequity.orchestrator import engine as eng_mod
+    from cnequity.orchestrator import init_phases as init_phases_mod
+    from cnequity.orchestrator.init_order import InitUnit
     from cnequity.orchestrator.registry import StepEntry
 
-    # Exercise a consumer in the same phase, where step context is shared.
+    # Exercise a consumer in the same call, where step context is shared.
     cfg.init_phases = ["phase1_reference"]
-    monkeypatch.setitem(eng_mod.INIT_PHASE_STEPS, "phase1_reference", ["instruments", "daily_bars"])
+    monkeypatch.setitem(
+        init_phases_mod.INIT_PHASE_STEPS, "phase1_reference", ["instruments", "daily_bars"]
+    )
+    monkeypatch.setattr(
+        eng_mod,
+        "init_units",
+        lambda phases: [InitUnit(("instruments", "daily_bars"), True, "phase1_reference")],
+    )
     listed = date(2024, 6, 28)
     new = [{"symbol": "000001.SZ", "list_date": listed, "delist_date": None}]
     observed = []
@@ -206,6 +215,31 @@ def test_interrupt_closes_active_init_batch_and_can_resume_immediately(cfg, monk
     assert attempts == 2
 
 
+@pytest.mark.parametrize("status", ["running", "queued"])
+def test_a_killed_init_resumes_at_once(cfg, monkeypatch, status):
+    """SIGKILL, a closed terminal or a power cut writes nothing on the way out.
+
+    The batch stays active with a fresh heartbeat. Resume holds the run lock,
+    so no process can still own that batch; it used to wait out
+    ``batch_stale_seconds`` and report the phase incomplete for an hour.
+    """
+    init_data_layout(cfg)
+    phases = ["phase1_reference", "phase4_finalize"]
+    cfg.init_phases = phases
+    manifest = Manifest(cfg.manifest_path)
+    run_id = manifest.start_run("init", {"phases": phases, "trade_date": "2024-06-28"})
+    manifest.start_batch(run_id, "orphan", "instruments", "instruments")
+    with manifest._connect() as conn:
+        conn.execute("UPDATE ingestion_batches SET status = ?", (status,))
+    calls = _steps_failing(monkeypatch, "nothing")
+
+    result = JobEngine(cfg).run_init_phases(date(2024, 6, 28), resume=True, resume_run_id=run_id)
+
+    assert "instruments" in calls
+    assert "compact" in calls
+    assert result["status"] == "success"
+
+
 def _failed_init(cfg, phases, step):
     init_data_layout(cfg)
     cfg.init_phases = phases
@@ -299,11 +333,14 @@ def test_a_first_build_still_stops_when_daily_bars_fail(cfg, monkeypatch):
 def test_resume_does_not_finish_the_parent_before_remaining_phases(cfg, monkeypatch):
     init_data_layout(cfg)
     from cnequity.orchestrator import engine as eng_mod
+    from cnequity.orchestrator import init_phases as init_phases_mod
     from cnequity.orchestrator.registry import StepEntry
 
     cfg.init_phases = ["phase1_reference", "phase3_index_and_status"]
-    monkeypatch.setitem(eng_mod.INIT_PHASE_STEPS, "phase1_reference", ["instruments"])
-    monkeypatch.setitem(eng_mod.INIT_PHASE_STEPS, "phase3_index_and_status", ["trading_status"])
+    monkeypatch.setitem(init_phases_mod.INIT_PHASE_STEPS, "phase1_reference", ["instruments"])
+    monkeypatch.setitem(
+        init_phases_mod.INIT_PHASE_STEPS, "phase3_index_and_status", ["trading_status"]
+    )
     engine = JobEngine(cfg)
     manifest = engine.manifest
     run_id = manifest.start_run("init", {"phases": cfg.init_phases, "trade_date": "2024-06-28"})
@@ -488,12 +525,12 @@ def test_a_live_init_is_still_refused(tmp_path, monkeypatch):
 
     from cnequity.cli import setup_cmds
     from cnequity.cli._root import cli
-    from cnequity.orchestrator.run_lock import INIT_JOB_LOCK, lock_path
+    from equitylake_core.runs import lock_path
 
     cfg_path = _write_config(tmp_path)
     cfg = Config(data_root=tmp_path / "data")
     init_data_layout(cfg)
-    Manifest(cfg.manifest_path).start_run(
+    run_id = Manifest(cfg.manifest_path).start_run(
         "init", {"phases": ["phase1_reference"], "trade_date": "2026-09-16"}
     )
 
@@ -510,8 +547,8 @@ def test_a_live_init_is_still_refused(tmp_path, monkeypatch):
             "-c",
             "import time\n"
             "from pathlib import Path\n"
-            "from cnequity.orchestrator.run_lock import run_lock\n"
-            f"with run_lock(Path({str(cfg.meta_root)!r}), {INIT_JOB_LOCK!r}, blocking=False):\n"
+            "from equitylake_core.runs import run_lock\n"
+            f"with run_lock(Path({str(cfg.meta_root)!r}), {run_id!r}, blocking=False):\n"
             "    print('held', flush=True)\n"
             "    time.sleep(30)\n",
         ],
@@ -521,7 +558,7 @@ def test_a_live_init_is_still_refused(tmp_path, monkeypatch):
     try:
         assert holder.stdout.readline().strip() == "held"
         deadline = time.monotonic() + 10
-        while not lock_path(cfg.meta_root, INIT_JOB_LOCK).exists():
+        while not lock_path(cfg.meta_root, run_id).exists():
             assert time.monotonic() < deadline
             time.sleep(0.05)
         result = CliRunner().invoke(cli, ["init", "--config", str(cfg_path)])
@@ -533,28 +570,16 @@ def test_a_live_init_is_still_refused(tmp_path, monkeypatch):
     assert "已经有一个 init 在跑" in result.output
 
 
-def test_retry_does_not_advance_an_init_past_an_unresolved_phase(cfg, monkeypatch):
-    """`cne init` has refused to cross an unresolved phase boundary since it
-    learned to resume. `cne run retry --run-id <init run>` reached the same
-    run through a different door and used only the dependency graph, which is
-    a weaker claim: nothing declares that index_bars needs corporate_actions,
-    so retry advanced past a phase resume would have stopped at."""
+def test_retry_does_not_advance_an_init_past_an_unresolved_unit(cfg, monkeypatch):
+    """`cne init` resuming and `cne run retry --run-id <init run>` share one
+    rule: never-started steps of a later unit wait while an earlier unit is
+    unresolved, since each reads what the ones before it published."""
     init_data_layout(cfg)
-    cfg.init_phases = ["phase2a_corporate_actions", "phase3_index_and_status"]
-
-    from cnequity.orchestrator import engine as eng_mod
-    from cnequity.orchestrator.registry import StepEntry
-
-    ran: list[str] = []
-
-    def _get_step(name: str):
-        def _fn(config, trade_date, run_id, context):
-            ran.append(name)
-            return {"rows_read": 1, "rows_written": 1}
-
-        return StepEntry(fn=_fn, group="test", requires_workers=False)
-
-    monkeypatch.setattr(eng_mod, "get_step", _get_step)
+    cfg.init_phases = [
+        "phase2c_daily_bars_backfill",
+        "phase2a_corporate_actions",
+        "phase3_index_and_status",
+    ]
 
     engine = JobEngine(cfg)
     manifest = engine.manifest
@@ -562,21 +587,21 @@ def test_retry_does_not_advance_an_init_past_an_unresolved_phase(cfg, monkeypatc
         "init",
         {"trade_date": "2024-06-28", "phases": cfg.init_phases},
     )
-    # Phase 2a started and is still owed; phase 3 never started at all.
+    # The bars started and are still owed; nothing after them started at all.
     manifest.queue_batches(
         run_id,
-        "corporate_actions",
-        "corporate_actions",
-        [("ca-0", ["600519.SH"], "2024-06-28", "2024-06-28")],
+        "daily_bars",
+        "daily_bars",
+        [("db-0", ["600519.SH"], "2024-06-28", "2024-06-28")],
     )
 
     missing = engine._missing_init_steps(run_id)
-    assert "index_bars" not in missing, "a later phase must wait for an unresolved earlier one"
+    assert missing == [], "a later unit must wait for an unresolved earlier one"
 
     # The run is still not successful, and the gate says why using the whole
-    # remainder rather than the phase-ordered slice.
+    # remainder rather than the ordered slice.
     _, unresolved = engine._gate_on_missing_steps(run_id, "success")
-    assert "index_bars" in unresolved
+    assert {"corporate_actions", "index_bars", "trading_status"} <= set(unresolved)
 
 
 def test_a_fully_successful_phase_does_not_block_the_next_one(cfg, monkeypatch):
@@ -665,10 +690,8 @@ def test_a_recorded_init_keeps_its_own_phase_order(cfg):
     assert engine._init_phases_list(run_id) == list(LEGACY_DEFAULT_INIT_PHASES)
 
 
-def test_retry_starts_bars_the_phase_order_runs_before_corporate_actions(cfg):
-    """daily_bars declares corporate_actions for daily-wave ordering. In an init
-    that schedules the sweep later, honoring that edge on retry would leave
-    bars waiting for a phase that only starts after them."""
+def test_retry_starts_bars_without_waiting_for_corporate_actions(cfg):
+    """daily_bars does not read corporate actions, so neither phase order gates it on them."""
     from cnequity.orchestrator.init_phases import (
         DEFAULT_INIT_PHASES,
         LEGACY_DEFAULT_INIT_PHASES,
@@ -678,24 +701,19 @@ def test_retry_starts_bars_the_phase_order_runs_before_corporate_actions(cfg):
     init_data_layout(cfg)
     engine = JobEngine(cfg)
     manifest = engine.manifest
-    phases = list(DEFAULT_INIT_PHASES)
-    run_id = manifest.start_run("init", {"phases": phases, "trade_date": "2024-06-28"})
+    run_id = manifest.start_run(
+        "init", {"phases": list(DEFAULT_INIT_PHASES), "trade_date": "2024-06-28"}
+    )
     for step in ("instruments", "trading_calendar"):
         manifest.start_batch(run_id, f"b-{step}", step, step)
         manifest.finish_batch(run_id, f"b-{step}", "success", rows_read=1, rows_written=1)
 
     assert engine._missing_init_steps(run_id) == ["daily_bars"]
-    ready, blocked = engine._split_runnable_missing(
-        run_id, ["daily_bars"], in_run=set(expected_steps(phases)), init_phases=phases
-    )
-    assert (ready, blocked) == (["daily_bars"], [])
-
-    # The legacy order still runs the sweep first, so the edge still gates.
-    legacy = list(LEGACY_DEFAULT_INIT_PHASES)
-    ready, blocked = engine._split_runnable_missing(
-        run_id, ["daily_bars"], in_run=set(expected_steps(legacy)), init_phases=legacy
-    )
-    assert (ready, blocked) == ([], ["daily_bars"])
+    for phases in (DEFAULT_INIT_PHASES, LEGACY_DEFAULT_INIT_PHASES):
+        ready, blocked = engine._split_runnable_missing(
+            run_id, ["daily_bars"], in_run=set(expected_steps(list(phases)))
+        )
+        assert (ready, blocked) == (["daily_bars"], [])
 
 
 @pytest.mark.parametrize(
@@ -803,3 +821,170 @@ def test_an_init_that_stops_early_also_stops_the_prefetch(cfg, monkeypatch):
     assert result["status"] == "failed"
     assert "compact" not in calls
     assert stopped == [True]
+
+
+def test_a_step_stopped_before_its_first_batch_runs_again_on_resume(cfg, monkeypatch):
+    """Ctrl-C a few seconds into daily_bars leaves an outcome and no batch.
+
+    The retry has no batch to run, so the resume has to run the step itself;
+    it used to report the phase "still incomplete after retry" and stop, on
+    every later `cne init`.
+    """
+    init_data_layout(cfg)
+    phases = ["phase2c_daily_bars_backfill", "phase4_finalize"]
+    cfg.init_phases = phases
+    manifest = Manifest(cfg.manifest_path)
+    run_id = manifest.start_run("init", {"phases": phases, "trade_date": "2024-06-28"})
+    manifest.mutate_run_metadata(
+        run_id,
+        lambda meta: meta.setdefault("step_outcomes", {}).update(
+            {
+                "daily_bars": {
+                    "execution_status": "interrupted",
+                    "reason_code": "interrupted",
+                    "status": "failed",
+                }
+            }
+        ),
+    )
+    manifest.finish_run(run_id, "failed", error_message="interrupted by operator")
+    calls = _steps_failing(monkeypatch, "nothing")
+
+    result = JobEngine(cfg).run_init_phases(date(2024, 6, 28), resume=True, resume_run_id=run_id)
+
+    assert "daily_bars" in calls
+    assert "compact" in calls
+    assert result["status"] == "success"
+
+
+def test_whether_a_failure_stops_init_is_the_steps_own_rule():
+    from cnequity.orchestrator.init_phases import INIT_PHASE_STEPS, blocks_init
+
+    assert not blocks_init("phase2a_corporate_actions", [])
+    assert not blocks_init("phase3_index_and_status", ["index_bars", "trading_status"])
+    assert blocks_init("phase4_finalize", [])
+    assert not blocks_init("phase4_finalize", ["audit", "derive_adj_factors"])
+    assert blocks_init("phase5_derive_and_publish", ["compact"])
+    # The same step judges the same way in any phase that holds it.
+    for phase, steps in INIT_PHASE_STEPS.items():
+        for step in steps:
+            assert blocks_init(phase, [step]) == blocks_init("any", [step])
+
+
+def test_the_factor_prefetch_follows_the_steps_not_the_phase_names(cfg, monkeypatch):
+    import cnequity.derive.adj_factors as adj
+    from cnequity.orchestrator.init_warmup import with_factor_prefetch
+
+    calls: list[str] = []
+
+    class Fake:
+        def __init__(self, *_a):
+            pass
+
+        def start(self):
+            calls.append("start")
+            return self
+
+        def stop(self):
+            calls.append("stop")
+
+    monkeypatch.setattr(adj, "BackgroundFactorPrefetch", Fake)
+    order = ["instruments", "corporate_actions", "daily_bars", "compact", "derive_adj_factors"]
+    for step in with_factor_prefetch(cfg, order, date(2024, 6, 28), steps_of=lambda s: [s]):
+        calls.append(step)
+    assert calls == [
+        "instruments",
+        "start",
+        "corporate_actions",
+        "daily_bars",
+        "compact",
+        "stop",
+        "derive_adj_factors",
+    ]
+
+
+def test_init_runs_its_steps_in_dependency_order():
+    from cnequity.orchestrator.init_order import init_units
+    from cnequity.orchestrator.init_phases import DEFAULT_INIT_PHASES, LEGACY_DEFAULT_INIT_PHASES
+
+    # The phase list chooses the steps; its order no longer matters.
+    for phases in (DEFAULT_INIT_PHASES, LEGACY_DEFAULT_INIT_PHASES):
+        assert [unit.steps for unit in init_units(list(phases))] == [
+            ("instruments", "trading_calendar"),
+            # What a first build cannot do without runs before what it may leave owed.
+            ("daily_bars",),
+            ("corporate_actions", "index_bars", "trading_status"),
+            ("compact", "derive_adj_factors", "derive_industry_index", "audit"),
+            # Reads the committed bars, so after compact, with a compact of its own.
+            ("trading_status_derive", "compact"),
+        ]
+
+
+def test_resume_runs_what_is_owed_in_dependency_order(cfg, monkeypatch):
+    from cnequity.orchestrator import engine as eng_mod
+    from cnequity.orchestrator.init_phases import LEGACY_DEFAULT_INIT_PHASES
+    from cnequity.orchestrator.registry import StepEntry
+
+    init_data_layout(cfg)
+    calls: list[str] = []
+
+    def _get_step(name: str):
+        def _fn(config, trade_date, run_id, context):
+            calls.append(name)
+            return {"rows_read": 1, "rows_written": 1}
+
+        return StepEntry(fn=_fn, group="test", requires_workers=False)
+
+    monkeypatch.setattr(eng_mod, "get_step", _get_step)
+    engine = JobEngine(cfg)
+    manifest = engine.manifest
+    # A run started under the old order: corporate actions before the bars.
+    phases = list(LEGACY_DEFAULT_INIT_PHASES)
+    run_id = manifest.start_run("init", {"phases": phases, "trade_date": "2024-06-28"})
+    for step in ("instruments", "trading_calendar"):
+        manifest.start_batch(run_id, f"b-{step}", step, step)
+        manifest.finish_batch(run_id, f"b-{step}", "success", rows_read=1, rows_written=1)
+    manifest.finish_run(run_id, "failed", error_message="interrupted")
+
+    result = engine.resume_init(date(2024, 6, 28), run_id=run_id)
+
+    assert result["status"] == "success"
+    assert calls.index("daily_bars") < calls.index("corporate_actions")
+    assert calls[-2:] == ["trading_status_derive", "compact"]
+    assert calls.count("compact") == 2
+
+
+def test_init_skips_a_fetch_the_planner_says_owes_nothing(cfg, monkeypatch):
+    from cnequity.orchestrator import engine as eng_mod
+    from cnequity.orchestrator.init_phases import DEFAULT_INIT_PHASES
+    from cnequity.orchestrator.registry import StepEntry, get_step
+
+    init_data_layout(cfg)
+    cfg.init_phases = list(DEFAULT_INIT_PHASES)
+    calls: list[str] = []
+    asked: list[tuple[str, ...]] = []
+
+    def _get_step(name: str):
+        def _fn(config, trade_date, run_id, context):
+            calls.append(name)
+            return {"rows_read": 1, "rows_written": 1}
+
+        real = get_step(name)
+        return StepEntry(fn=_fn, group=real.group, requires_workers=False, outputs=real.outputs)
+
+    def _nothing_owed(config, steps, start, end):
+        asked.append(steps)
+        return {"corporate_actions"} & set(steps)
+
+    monkeypatch.setattr(eng_mod, "get_step", _get_step)
+    monkeypatch.setattr(eng_mod, "nothing_owed", _nothing_owed)
+    result = JobEngine(cfg).run_init_phases(date(2024, 6, 28))
+
+    assert "corporate_actions" not in calls
+    assert "index_bars" in calls
+    # Only fetch units are planned; finalize and reconstruction always run.
+    assert all("compact" not in steps for steps in asked)
+    assert result["status"] == "success"
+    assert result["owed_steps"] == []
+    meta = JobEngine(cfg).manifest.get_run_metadata(result["run_id"])
+    assert meta["current_phase_status"]["phase2a_corporate_actions"] == "success"

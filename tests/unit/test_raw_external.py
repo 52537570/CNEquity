@@ -101,7 +101,7 @@ def test_corruption_does_not_fall_back_to_another_copy(tmp_path):
 
 
 def test_read_retries_a_verified_location_change_during_open(tmp_path, monkeypatch):
-    from cnequity.storage import raw_archive
+    from equitylake_core import raw_store
 
     archive = RawPayloadArchive(tmp_path / "lake/meta")
     record = capture(archive)
@@ -111,14 +111,14 @@ def test_read_retries_a_verified_location_change_during_open(tmp_path, monkeypat
     local = archive.meta_root / record.payload_path
     target = root / record.payload_path
     target.parent.mkdir(parents=True)
-    verify = raw_archive._verify_stored_payload
+    verify = raw_store._verify_stored_payload
 
     def moved_while_opening(path, *args, **kwargs):
         if path == local:
             local.rename(target)
         return verify(path, *args, **kwargs)
 
-    monkeypatch.setattr(raw_archive, "_verify_stored_payload", moved_while_opening)
+    monkeypatch.setattr(raw_store, "_verify_stored_payload", moved_while_opening)
     assert archive.read(record) == PDF
 
 
@@ -167,15 +167,23 @@ def test_snapshot_materializes_external_payloads_without_machine_paths(tmp_path)
     archive, root = external(tmp_path)
     record = capture(archive)
     config = Config(data_root=archive.meta_root.parent)
-    part = config.curated_root / DATASET
-    part.mkdir(parents=True)
-    pl.DataFrame(
-        {
-            "symbol": ["600000.SH"],
-            "report_period": [date(2025, 12, 31)],
-            "announce_date": [date(2026, 10, 1)],
-        }
-    ).write_parquet(part / "part.parquet")
+    from tests.catalog_seed import publish_rows
+
+    from cnequity.domain.schemas import DATASET_SCHEMAS
+    from cnequity.query import catalog_read
+
+    schema = DATASET_SCHEMAS[DATASET]
+    row = {
+        "symbol": "600000.SH",
+        "report_period": "2025-12-31",
+        "announce_date": date(2026, 10, 1),
+        "source": "test",
+        "data_version": "v1",
+        "fetched_at": datetime(2026, 10, 1, tzinfo=timezone.utc),
+    }
+    frame = pl.DataFrame([{name: row.get(name) for name in schema}], schema=schema)
+    publish_rows(config, DATASET, frame)
+    catalog_read.close_all()
     StateStore(config.meta_root).set_date(DATASET, date(2025, 12, 31))
     store = SnapshotStore(config, tmp_path / "snapshots")
     store.create("external", [DATASET])

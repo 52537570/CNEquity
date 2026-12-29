@@ -29,7 +29,10 @@ import polars as pl
 
 from cnequity.config import Config
 from cnequity.domain.canonical import dedupe_by_primary_key
-from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+from cnequity.query.parquet_scan import (
+    has_dataset,
+    scan_dataset,
+)
 
 _SAMPLE = 8
 
@@ -46,6 +49,11 @@ MONTHLY_STALE_DAYS: dict[str, int] = {
     "social_financing": 75,
     "lpr_1y": 45,
     "lpr_5y": 45,
+    # 外汇储备 lands about the 7th of the next month; 新增贷款 with M2, mid-month.
+    "fx_reserves": 45,
+    "gold_reserves": 45,
+    "rmb_loans_new": 75,
+    "household_deposits": 75,
 }
 
 # A restatement past this is worth a look rather than routine revision noise.
@@ -53,11 +61,10 @@ REVISION_MATERIAL_RELATIVE = 0.05
 
 
 def _latest_obs(config: Config, trade_date: date) -> dict[str, date]:
-    root = config.curated_root / "macro_indicators"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "macro_indicators"):
         return {}
     out = (
-        scan_parquet_root(root, partition_col="obs_date", end=trade_date)
+        scan_dataset(config, "macro_indicators", partition_col="obs_date", end=trade_date)
         .group_by("indicator_id")
         .agg(pl.col("obs_date").max().alias("latest"))
         .collect(engine="streaming")
@@ -110,13 +117,12 @@ def macro_revision_findings(
     """
     if incoming.is_empty() or "indicator_id" not in incoming.columns:
         return []
-    root = config.curated_root / "macro_indicators"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "macro_indicators"):
         return []
 
-    existing = scan_parquet_root(root, partition_col="obs_date", end=trade_date).collect(
-        engine="streaming"
-    )
+    existing = scan_dataset(
+        config, "macro_indicators", partition_col="obs_date", end=trade_date
+    ).collect(engine="streaming")
     if existing.is_empty():
         return []
 
@@ -161,7 +167,7 @@ def macro_revision_findings(
                 f"{len(revised)} published value(s) changed since the last fetch "
                 f"({len(material)} by more than "
                 f"{REVISION_MATERIAL_RELATIVE:.0%}): {sample}. "
-                "curated keeps the newest value; this is the only record that the "
+                "The lake keeps the newest value; this is the only record that the "
                 "earlier one existed"
             ),
             "trade_date": trade_date.isoformat(),

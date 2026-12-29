@@ -103,8 +103,11 @@ class Chain:
             result["complete_symbols"] = self.complete
             return result
 
-        def dayk(config, run_id, *, missing, start, end):
-            self.calls.append({"stage": "exchange_dayk", "missing": _keys(missing)})
+        def dayk(config, run_id, *, missing, start, end, primary_answered=frozenset()):
+            call = {"stage": "exchange_dayk", "missing": _keys(missing)}
+            if primary_answered:
+                call["primary_answered"] = sorted(primary_answered)
+            self.calls.append(call)
             return self._result("exchange_dayk", self._fill("exchange_dayk"), "empty_symbols")
 
         def sina(config, symbols, start, end, run_id, *, batch_prefix):
@@ -133,7 +136,6 @@ class Chain:
         monkeypatch.setattr(bars.gapfill, "_gapfill_complete_symbols_via_exchange", exchange)
         monkeypatch.setattr(bars.gapfill, "_gapfill_fund_keys_via_exchange_dayk", dayk)
         monkeypatch.setattr(bars.sina_bars, "fetch_bars_via_sina", sina)
-        monkeypatch.setattr("cnequity.adapters.eastmoney.bars.fetch_daily_bars", eastmoney)
         monkeypatch.setattr(bars.gapfill, "_gapfill_missing_keys_via_ths", ths)
         monkeypatch.setattr(bars.gapfill, "_gapfill_missing_keys_via_baostock", baostock)
         monkeypatch.setattr(bars.gapfill, "_learn_suspensions_from_baostock", suspensions)
@@ -173,17 +175,18 @@ SCENARIOS = {
             "exchange": [(A, D1), (A, D2)],
             "exchange_dayk": [(B, D1)],
             "sina": [(B, D2)],
-            "eastmoney": [(C, D1)],
-            "ths": [],
+            "ths": [(C, D1)],
             "baostock": [(C, D2)],
         },
         complete=[A],
     ),
-    # Partial mode skips Sina; EastMoney is switched off; THS and baostock finish.
+    # Partial mode skips Sina; THS and baostock finish. EastMoney (push2) is not
+    # in the chain, switched on or off.
     "partial_mode_eastmoney_off": dict(
         plan={"ths": [(A, D1), (A, D2), (B, D1)], "baostock": [(B, D2), (C, D1), (C, D2)]},
         require_complete=False,
         eastmoney=False,
+        primary_answered=[A, B],
     ),
     # Nothing fills; two sources say C is empty, so only C is certified no-data.
     "nothing_fills_two_empty_sources": dict(
@@ -212,6 +215,7 @@ def _run(tmp_path, monkeypatch, name: str) -> dict:
         start=D1,
         end=D2,
         require_complete=scenario.get("require_complete", True),
+        primary_answered=frozenset(scenario.get("primary_answered", ())),
     )
     return json.loads(json.dumps({"calls": chain.calls, "result": result}, default=str))
 
@@ -225,7 +229,11 @@ def test_the_chain_asks_the_same_sources_in_the_same_order(tmp_path, monkeypatch
 def test_every_chain_source_is_one_the_registry_declares():
     """A4: the spec's sources and the code's chain agree by test, not by comment."""
     spec = DATASETS["daily_bars"]
-    declared = {spec.primary_source, spec.backup_source, *spec.supplementary_sources}
+    declared = {
+        spec.sources.primary_source,
+        spec.sources.backup_source,
+        *spec.sources.supplementary_sources,
+    }
     used = {stage.source for stage in bars.MULTIDAY_GAPFILL_CHAIN}
     assert used <= declared, sorted(used - declared)
 

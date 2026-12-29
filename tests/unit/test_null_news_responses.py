@@ -5,7 +5,8 @@ from datetime import date, datetime
 import httpx
 import pytest
 
-from cnequity.adapters.eastmoney import news_feed, rotation, stock_news
+from cnequity.datasets.news_headlines import wire
+from cnequity.datasets.stock_news import eastmoney as stock_news
 
 
 def _client(payloads):
@@ -28,22 +29,33 @@ def _client(payloads):
     return Client
 
 
-@pytest.mark.parametrize("data", [None, {}, {"fastNewsList": None}])
-@pytest.mark.parametrize("incremental", [False, True])
-def test_null_later_page_fails_the_news_walk(monkeypatch, data, incremental):
+def _sina(monkeypatch, payloads):
+    import json
+
+    pages = iter(payloads)
+    real = wire._source
+
+    class Fetch:
+        def fetch(self, request):
+            return json.dumps(next(pages)).encode()
+
+    monkeypatch.setattr(wire, "_source", lambda name, config: (Fetch(), *real(name, config)[1:]))
+
+
+@pytest.mark.parametrize("feed", [None, {}, {"list": None}])
+def test_null_later_page_fails_the_news_walk(monkeypatch, feed):
     first = {
-        "data": {
-            "fastNewsList": [{"code": "n1", "title": "news", "showTime": "2026-10-09 16:00:00"}],
-            "sortEnd": "next",
+        "result": {
+            "data": {
+                "feed": {
+                    "list": [{"id": 1, "rich_text": "n", "create_time": "2026-10-09 16:00:00"}]
+                }
+            }
         }
     }
-    adapter = news_feed if incremental else rotation
-    monkeypatch.setattr(adapter, "EastMoneyClient", _client([first, {"data": data}]))
-    with pytest.raises(RuntimeError, match="response (data|rows)"):
-        if incremental:
-            adapter.fetch_news_since(datetime(2026, 10, 9, tzinfo=news_feed.CST))
-        else:
-            adapter.fetch_news_headlines(date(2026, 10, 9))
+    _sina(monkeypatch, [first, {"result": {"data": {"feed": feed}}}])
+    with pytest.raises(RuntimeError, match="feed.list is not a list"):
+        wire.fetch_news_since("sina", datetime(2026, 10, 9, tzinfo=wire.CST))
 
 
 @pytest.mark.parametrize("data", [None, {}, {"list": None}])
@@ -63,9 +75,7 @@ def test_stock_news_null_later_page_reports_error(data):
 
 
 def test_valid_empty_news_list_is_not_a_source_error(monkeypatch):
-    monkeypatch.setattr(
-        news_feed, "EastMoneyClient", _client([{"data": {"fastNewsList": [], "sortEnd": ""}}])
-    )
-    frame, reached = news_feed.fetch_news_since(datetime(2026, 10, 9, tzinfo=news_feed.CST))
+    _sina(monkeypatch, [{"result": {"data": {"feed": {"list": []}}}}])
+    frame, reached = wire.fetch_news_since("sina", datetime(2026, 10, 9, tzinfo=wire.CST))
     assert frame.is_empty()
     assert not reached

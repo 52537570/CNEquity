@@ -33,33 +33,41 @@ _RANKS: dict[str, int] = {
     "cnequity.i18n": 0,
     "cnequity.sqlite_readonly": 0,
     "cnequity._lazy": 0,
-    "cnequity.file_lock": 0,
-    "cnequity.file_replace": 0,
-    "cnequity.fd_limit": 0,
     "cnequity.keep_awake": 0,
-    "cnequity.windows_process": 0,
     "cnequity.terminal_log": 0,
     "cnequity.progress": 0,
     "cnequity.run_scope": 0,
     # Registry, schemas, contracts, reference data: pure policy.
     "cnequity.domain": 10,
+    # The core's callbacks: progress, redaction, the request meter and source
+    # families. Each callback imports its module on first call.
+    "cnequity._core_hooks": 10,
+    # Named ingestion jobs and their busy messages (a core hook); the lock
+    # itself is equitylake_core.runs.
+    "cnequity.orchestrator.run_lock": 10,
+    # The run table's SQL: no first-party imports, read by every layer.
+    "cnequity.orchestrator.run_table": 10,
     "cnequity.config": 20,
     "cnequity.compliance": 20,
-    # Write primitives every layer persists through: atomic replace and the
-    # raw-response archive. They import only root utilities, so adapters may
-    # use them; ranked here, the test keeps them from growing lake knowledge.
-    "cnequity.storage.atomic": 25,
+    # The last verdict on each paid source's key: a JSON beside the lake's
+    # metadata, read by the schedule policy; imports only config.
+    "cnequity.storage.key_checks": 25,
     # Outcome vocabulary (error types, reason codes) adapters raise and steps
-    # report; no first-party imports. The run lock wraps file_lock only.
+    # report; no first-party imports.
     "cnequity.orchestrator.outcomes": 25,
-    "cnequity.orchestrator.run_lock": 25,
+    # How a run ended, read from its receipts; imports only outcomes.
+    "cnequity.orchestrator.verdict": 25,
     # Per-step resource accounting; no first-party imports.
     "cnequity.diagnostics.metrics": 25,
     # Which init phase a step belongs to; imports only outcomes.
     "cnequity.orchestrator.init_phases": 30,
     "cnequity.storage.raw_archive": 25,
+    "cnequity.storage.raw_pack": 25,
     # Vendor clients.
-    "cnequity.adapters": 30,
+    # Stage 4: vendors and datasets on the core source protocol, the same
+    # height as the adapters they replace.
+    "cnequity.sources": 30,
+    "cnequity.datasets": 30,
     # The step SPI every step and helper is written against.
     "cnequity.orchestrator.registry": 35,
     "cnequity.orchestrator.source_gaps": 35,
@@ -79,6 +87,9 @@ _RANKS: dict[str, int] = {
     "cnequity.query.catalog_read": 40,
     "cnequity.query.calendar": 40,
     "cnequity.query": 50,
+    # Realtime quotes: the vendors' quote sources, and the lake reads that fill
+    # in names and limits. Nothing writes; the entry points call it.
+    "cnequity.realtime": 55,
     "cnequity.quality": 60,
     "cnequity.derive": 60,
     # Offline repairs and the migrations that replay them: each publishes
@@ -93,6 +104,8 @@ _RANKS: dict[str, int] = {
     "cnequity.research": 90,
     "cnequity.diagnostics": 90,
     # Entry points.
+    # One verdict per question, rendered by the CLI, console and MCP.
+    "cnequity.services": 95,
     "cnequity.cli": 100,
     # The job runner, operations catalog and scheduler. They run CLI commands in
     # process, so they sit beside the CLI; the dashboard (serve) calls them.

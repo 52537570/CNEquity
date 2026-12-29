@@ -5,22 +5,16 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
-import time
 from contextlib import closing
 
-from cnequity.adapters.eastmoney import host_guard, news_pause
 from cnequity.diagnostics.source_health import PROBES
 from cnequity.domain.datasets import DATASETS
-from cnequity.domain.http_policy import cooldown_status, source_family
-from cnequity.domain.rate_limit import (
-    DEFAULT_SOURCE_CONCURRENCY,
-    DEFAULT_SOURCE_INTERVALS,
-    DEFAULT_UNKNOWN_SOURCE_INTERVAL_SECONDS,
-    _policy_day,
-    _read_json,
-    _safe_source_name,
-)
+from cnequity.domain.source_defaults import DEFAULT_SOURCE_CONCURRENCY, DEFAULT_SOURCE_INTERVALS
+from cnequity.domain.source_routes import source_family, source_route_enabled
+from cnequity.sources import eastmoney_host_guard as host_guard
 from cnequity.sqlite_readonly import connect_readonly
+from equitylake_core.http_policy import cooldown_status
+from equitylake_core.rate_limit import DEFAULT_UNKNOWN_SOURCE_INTERVAL_SECONDS, todays_state
 
 
 def effective_source_policy(config, source: str, aliases: set[str] | None = None) -> dict:
@@ -57,14 +51,10 @@ def effective_source_policy(config, source: str, aliases: set[str] | None = None
     else:
         configured_cap = DEFAULT_SOURCE_CONCURRENCY.get(family, int(config.workers))
     if family == "baostock":
-        from cnequity.adapters.baostock.access import MAX_CONCURRENT_CONNECTIONS
+        from cnequity.sources.baostock.access import MAX_CONCURRENT_CONNECTIONS
 
         configured_cap = min(int(configured_cap), MAX_CONCURRENT_CONNECTIONS)
-    day = _policy_day(time.time())
-    concurrency = _read_json(
-        config.rate_limit_root / f"concurrency-{_safe_source_name(family)}.json"
-    )
-    saved_cap = concurrency.get("limit") if concurrency.get("policy_day") == day else None
+    saved_cap = todays_state(config.rate_limit_root, family, "concurrency").get("limit")
     effective_cap = (
         min(configured_cap, saved_cap)
         if type(saved_cap) is int and saved_cap > 0
@@ -87,8 +77,7 @@ def effective_source_policy(config, source: str, aliases: set[str] | None = None
             configured = intervals.get(family)
         if configured is None:
             configured = DEFAULT_UNKNOWN_SOURCE_INTERVAL_SECONDS
-        saved = _read_json(config.rate_limit_root / f"{_safe_source_name(name)}.json")
-        saved_interval = saved.get("min_interval") if saved.get("policy_day") == day else None
+        saved_interval = todays_state(config.rate_limit_root, name).get("min_interval")
         effective = (
             max(configured or 0.0, saved_interval)
             if type(saved_interval) in (int, float)
@@ -106,8 +95,8 @@ def effective_source_policy(config, source: str, aliases: set[str] | None = None
 
 def _metered_attempts_today(config, family: str) -> dict:
     """Read admitted request scopes without mistaking policy refusals for sends."""
-    payload = _read_json(config.rate_limit_root / f"meter-{_safe_source_name(family)}.json")
-    if payload.get("policy_day") != _policy_day(time.time()):
+    payload = todays_state(config.rate_limit_root, family, "meter")
+    if not payload:
         return {"count": 0, "aliases": {}}
     aliases = payload.get("aliases")
     aliases = (
@@ -120,8 +109,8 @@ def _metered_attempts_today(config, family: str) -> dict:
 
 def _wire_responses_today(config, family: str) -> dict:
     """Read response receipts; the body size is decoded application bytes."""
-    payload = _read_json(config.rate_limit_root / f"wire-{_safe_source_name(family)}.json")
-    if payload.get("policy_day") != _policy_day(time.time()):
+    payload = todays_state(config.rate_limit_root, family, "wire")
+    if not payload:
         return {"responses": 0, "body_bytes": 0, "statuses": {}, "endpoints": {}}
     return {
         "responses": payload.get("responses", 0),
@@ -132,15 +121,15 @@ def _wire_responses_today(config, family: str) -> dict:
 
 
 def _cache_reuse_today(config, family: str) -> dict:
-    payload = _read_json(config.rate_limit_root / f"reuse-{_safe_source_name(family)}.json")
-    if payload.get("policy_day") != _policy_day(time.time()):
+    payload = todays_state(config.rate_limit_root, family, "reuse")
+    if not payload:
         return {"hits": 0, "caches": {}}
     return {"hits": payload.get("hits", 0), "caches": payload.get("caches", {})}
 
 
 def _request_events_today(config, family: str) -> dict:
-    payload = _read_json(config.rate_limit_root / f"events-{_safe_source_name(family)}.json")
-    if payload.get("policy_day") != _policy_day(time.time()):
+    payload = todays_state(config.rate_limit_root, family, "events")
+    if not payload:
         return {"retry": 0, "fallback": 0}
     return {"retry": payload.get("retry", 0), "fallback": payload.get("fallback", 0)}
 
@@ -152,7 +141,7 @@ def _latest_run_metrics(config) -> dict | None:
     try:
         with closing(connect_readonly(path)) as conn:
             row = conn.execute(
-                "SELECT run_id, metadata_json FROM ingestion_runs ORDER BY started_at DESC LIMIT 1"
+                "SELECT run_id, metadata_json FROM runs ORDER BY started_at DESC LIMIT 1"
             ).fetchone()
         if row is None:
             return None
@@ -181,7 +170,7 @@ def build_source_limits(config) -> dict:
         | set(config.http_workers)
         | set(config.source_workers)
     )
-    names.update({"tdx_protocol", "eastmoney_push2", "eastmoney_dc"})
+    names.update({"tdx_protocol", "eastmoney_dc"})
     # Futures files pace and meter per exchange host, not under the generic
     # config lane. Include those effective lanes so a one-file check is visible
     # in `sources limits` instead of disappearing from the request accounting.
@@ -194,11 +183,11 @@ def build_source_limits(config) -> dict:
         names.update(
             name
             for name in (
-                spec.primary_source,
-                spec.backup_source,
-                spec.backfill_source,
-                *spec.supplementary_sources,
-                *spec.repair_sources,
+                spec.sources.primary_source,
+                spec.sources.backup_source,
+                spec.sources.backfill_source,
+                *spec.sources.supplementary_sources,
+                *spec.sources.repair_sources,
             )
             if name
         )
@@ -207,15 +196,8 @@ def build_source_limits(config) -> dict:
     for family in families:
         aliases = sorted(name for name in names if source_family(name) == family)
         sources[family] = {
-            "enabled": any(config.sources.get(name, True) for name in aliases)
-            and config.sources.get(family, True)
-            and (not family.startswith("eastmoney") or config.sources.get("eastmoney", True))
-            and (
-                not family.startswith("futures_exchange_")
-                or config.sources.get("futures_exchange", True)
-            )
-            and (family != "tdx_protocol" or config.tdx_enabled),
-            "alias_enabled": {name: config.sources.get(name, True) for name in aliases},
+            "enabled": any(source_route_enabled(config, name) for name in aliases),
+            "alias_enabled": {name: source_route_enabled(config, name) for name in aliases},
             **effective_source_policy(config, family, set(aliases)),
             **cooldown_status(config.rate_limit_root, family),
             "metered_attempts_today": _metered_attempts_today(config, family),
@@ -224,24 +206,26 @@ def build_source_limits(config) -> dict:
             "request_events_today": _request_events_today(config, family),
         }
     outstanding = {}
+    from cnequity.domain.market_time import shanghai_today
+    from cnequity.quality.planned_coverage import gap_keys
+
     for dataset in DATASETS:
-        state = _read_json(config.meta_root / "state" / f"{dataset}.json")
-        rows = state.get("outstanding_keys")
-        if isinstance(rows, list) and rows:
+        try:
+            keys = gap_keys(config, dataset, shanghai_today())
+        except Exception:  # noqa: BLE001 — a planner that cannot plan owes nothing here
+            keys = []
+        if keys:
             outstanding[dataset] = {
-                "keys": len(rows),
+                "keys": len(keys),
                 "repair_command": f"cne backfill {dataset} --outstanding",
             }
     guard = host_guard.status(config)
-    from cnequity.adapters.baostock.access import status as baostock_status
+    from cnequity.sources.baostock.access import status as baostock_status
 
     return {
         "rate_limit_root": str(config.rate_limit_root),
         "sources": sources,
-        "eastmoney": {
-            **{name: guard[name] for name in ("vendor", "push2", "datacenter")},
-            "news": news_pause.status(config),
-        },
+        "eastmoney": {name: guard[name] for name in ("vendor", "datacenter")},
         "baostock": baostock_status(config),
         "latest_run_metrics": _latest_run_metrics(config),
         "outstanding": outstanding,

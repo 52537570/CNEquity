@@ -49,12 +49,14 @@ def dataset_state(
     # StateStore is a writer-oriented helper: its constructor creates
     # meta/state and get_payload creates a lock file. Dataset identity is a
     # public read API and must also work on a read-only mounted snapshot.
-    from cnequity.storage.revisions import RevisionStore
+    from cnequity.storage.read_context import revision_store
 
-    store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root, create=False)
-    if store.pointer_path(dataset).exists():
+    store = revision_store(cfg)
+    if store.current_pointer(dataset) is not None:
         receipt = store.latest(dataset)
         if receipt is not None:
+            # A revision the lake catalog records has no receipt file.
+            relative = f"revisions/{dataset}/{receipt.revision:08d}-{receipt.revision_id}.json"
             return DatasetState(
                 dataset=dataset,
                 revision=receipt.revision,
@@ -64,9 +66,7 @@ def dataset_state(
                 schema_version=receipt.schema_version,
                 contract_fingerprint=receipt.contract_fingerprint,
                 content_digest=receipt.content_digest,
-                revision_receipt=(
-                    f"revisions/{dataset}/{receipt.revision:08d}-{receipt.revision_id}.json"
-                ),
+                revision_receipt=relative if (cfg.meta_root / relative).is_file() else None,
                 changed_partitions=receipt.changed_partitions,
                 updated_at=receipt.committed_at,
             )
@@ -142,6 +142,28 @@ def dataset_revisions(
     )
 
 
+def attempted_datasets(config: Config) -> frozenset[str]:
+    """Datasets some run of this lake has tried to build; a skip does not count.
+
+    A dataset with no published data and no attempt is one whose schedule
+    group has not run here yet, not one that failed: a lake just out of
+    ``cne init`` holds the market pack and nothing else.
+    """
+    path = config.manifest_path
+    if not path.exists():
+        return frozenset()
+    with closing(connect_readonly(path)) as connection:
+        try:
+            rows = connection.execute(
+                "SELECT DISTINCT dataset FROM dataset_results WHERE status != 'skipped'"
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc):
+                return frozenset()
+            raise
+    return frozenset(row[0] for row in rows)
+
+
 def dataset_attempt(
     dataset: str,
     *,
@@ -172,12 +194,12 @@ def dataset_attempt(
                 SELECT r.run_id, r.started_at, r.finished_at, r.status AS run_status,
                        d.stage, d.status, d.error_code, d.error_message
                 FROM dataset_results d
-                JOIN ingestion_runs r ON r.run_id = d.run_id
+                JOIN runs r ON r.run_id = d.run_id
                 WHERE d.dataset = ?
                 ORDER BY r.started_at DESC, r.run_id DESC,
                     CASE d.status
                         WHEN 'failed' THEN 5 WHEN 'blocked' THEN 4
-                        WHEN 'degraded' THEN 3 WHEN 'warning' THEN 2
+                        WHEN 'degraded' THEN 3
                         WHEN 'success' THEN 1 ELSE 0
                     END DESC
                 LIMIT 1

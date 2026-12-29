@@ -12,11 +12,8 @@ from cnequity.storage.revisions import (
     RevisionConsistencyError,
     RevisionStore,
     committed_revision,
-    resolve_committed_root,
 )
 from cnequity.storage.snapshots import (
-    DeltaChange,
-    DeltaVerification,
     SnapshotStore,
     SnapshotVerification,
 )
@@ -29,12 +26,9 @@ __all__ = [
     "DatasetRevision",
     "RevisionStore",
     "RevisionConsistencyError",
-    "resolve_committed_root",
     "committed_revision",
     "SnapshotStore",
     "SnapshotVerification",
-    "DeltaChange",
-    "DeltaVerification",
     "StateStore",
     "RawArchiveError",
     "RawPayloadArchive",

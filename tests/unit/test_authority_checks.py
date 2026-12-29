@@ -59,7 +59,7 @@ def _lake(tmp_path, *, pmi: float | None = None, status: dict[str, str] | None =
 
 def _publish(monkeypatch, value: float, obs: date = OBS):
     """Stand in for the NBS release; the check imports the adapter lazily."""
-    import cnequity.adapters.nbs.pmi_release as nbs
+    import cnequity.datasets.macro_indicators.nbs_pmi as nbs
 
     monkeypatch.setattr(
         nbs,
@@ -101,7 +101,7 @@ def test_missing_curated_month_is_left_to_the_staleness_check(monkeypatch, tmp_p
 
 
 def test_unreachable_publisher_is_silent(monkeypatch, tmp_path):
-    import cnequity.adapters.nbs.pmi_release as nbs
+    import cnequity.datasets.macro_indicators.nbs_pmi as nbs
 
     monkeypatch.setattr(nbs, "fetch_latest_pmi", lambda **_kw: None)
     assert ac.macro_pmi_vs_nbs(_lake(tmp_path, pmi=49.2), TD) == []
@@ -111,7 +111,7 @@ def test_pmi_check_is_off_without_the_source_flag(monkeypatch, tmp_path):
     def _boom(**_kw):
         raise AssertionError("must not reach the network when [sources.nbs] is absent")
 
-    import cnequity.adapters.nbs.pmi_release as nbs
+    import cnequity.datasets.macro_indicators.nbs_pmi as nbs
 
     monkeypatch.setattr(nbs, "fetch_latest_pmi", _boom)
     cfg = _lake(tmp_path, pmi=49.2)
@@ -123,7 +123,7 @@ def test_pmi_check_is_off_without_the_source_flag(monkeypatch, tmp_path):
 
 
 def _exchange(monkeypatch, names: dict[str, str]):
-    import cnequity.adapters.exchange.st_lists as ex
+    import cnequity.datasets.trading_status.exchange_names as ex
 
     monkeypatch.setattr(
         ex,
@@ -152,13 +152,13 @@ def test_st_exchange_check_reads_only_the_audit_day(monkeypatch, tmp_path):
     _exchange(monkeypatch, names)
 
     requested: dict[str, object] = {}
-    original = ac.scan_parquet_root
+    original = ac.scan_dataset
 
     def bounded_scan(*args, **kwargs):
         requested.update(kwargs)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(ac, "scan_parquet_root", bounded_scan)
+    monkeypatch.setattr(ac, "scan_dataset", bounded_scan)
 
     assert ac.st_labels_vs_exchange(cfg, TD) == []
     assert requested["start"] == TD
@@ -214,8 +214,103 @@ def test_small_disagreement_is_tolerated_as_naming_lag(monkeypatch, tmp_path):
     assert ac.st_labels_vs_exchange(_lake(tmp_path, status=status), TD) == []
 
 
+def _board_snapshot(cfg, flags: dict[str, bool]):
+    from cnequity.storage.source_snapshots import SnapshotStore
+
+    n = len(flags)
+    SnapshotStore(cfg.meta_root).write(
+        "trading_status",
+        pl.DataFrame(
+            {
+                "symbol": list(flags),
+                "trade_date": [TD] * n,
+                "is_trading": [True] * n,
+                "status": ["normal"] * n,
+                "risk_warning": list(flags.values()),
+                "source": ["exchange"] * n,
+                "data_version": ["v1"] * n,
+                "fetched_at": [datetime.now(timezone.utc)] * n,
+            }
+        ),
+        source="exchange",
+        data_version="v1",
+        run_id="run-1",
+        trade_date=TD,
+    )
+
+
+def _no_download(monkeypatch):
+    import cnequity.datasets.trading_status.exchange_names as ex
+
+    def boom(**_kw):
+        raise AssertionError("the exchanges were asked although the run already read the boards")
+
+    monkeypatch.setattr(ex, "fetch_exchange_names_with_status", boom)
+
+
+def test_the_sessions_board_snapshot_answers_without_a_download(monkeypatch, tmp_path):
+    syms = [f"{600000 + i:06d}.SH" for i in range(25)] + [f"{1 + i:06d}.SZ" for i in range(25)]
+    cfg = _lake(tmp_path, status={s: "normal" for s in syms})
+    # Ten designated by the boards, none labelled; a fund row is not a stock.
+    _board_snapshot(cfg, {**{s: i < 10 for i, s in enumerate(syms)}, "510300.SH": False})
+    _no_download(monkeypatch)
+
+    findings = ac.st_labels_vs_exchange(cfg, TD)
+
+    assert findings[0]["designated_not_labeled"] == 10
+    assert findings[0]["shared_universe"] == 50
+
+
+def test_a_board_snapshot_of_one_exchange_falls_back_to_the_listings(monkeypatch, tmp_path):
+    syms, names = _universe(50, st_designated=10)
+    cfg = _lake(tmp_path, status={s: "normal" for s in syms})
+    # Shanghai only: it cannot say Shenzhen agrees, so the listings are read.
+    _board_snapshot(cfg, {s: False for s in syms})
+    _exchange(monkeypatch, names)
+
+    assert ac.st_labels_vs_exchange(cfg, TD)[0]["designated_not_labeled"] == 10
+
+
+def _unlabel(cfg, symbols: list[str]):
+    path = next((cfg.curated_root / "trading_status").rglob("*.parquet"))
+    pl.read_parquet(path).with_columns(
+        pl.when(pl.col("symbol").is_in(symbols))
+        .then(None)
+        .otherwise(pl.col("status") == "st")
+        .alias("risk_warning"),
+        pl.lit("normal").alias("status"),
+    ).write_parquet(path)
+
+
+def test_an_unknown_label_is_a_gap_not_a_wrong_label(monkeypatch, tmp_path):
+    """An init during market hours left Shanghai's labels null for the last session,
+    and `cne check` called all 80 of its ST names mislabeled."""
+    syms, names = _universe(50, st_designated=10)
+    _exchange(monkeypatch, names)
+    cfg = _lake(tmp_path, status={s: "normal" for s in syms})
+    _unlabel(cfg, syms)
+
+    [finding] = ac.st_labels_vs_exchange(cfg, TD)
+
+    assert (finding["check"], finding["severity"]) == ("st_labels_unknown", "warning")
+    assert finding["designated_unlabeled"] == 10
+
+
+def test_a_wrong_label_is_still_an_error_beside_unknown_ones(monkeypatch, tmp_path):
+    syms, names = _universe(50, st_designated=20)
+    _exchange(monkeypatch, names)
+    cfg = _lake(tmp_path, status={s: "normal" for s in syms})
+    _unlabel(cfg, syms[:10])
+
+    findings = {f["check"]: f for f in ac.st_labels_vs_exchange(cfg, TD)}
+
+    assert findings["st_labels_vs_exchange"]["severity"] == "error"
+    assert findings["st_labels_vs_exchange"]["designated_not_labeled"] == 10
+    assert findings["st_labels_unknown"]["designated_unlabeled"] == 10
+
+
 def test_unreachable_exchanges_are_silent(monkeypatch, tmp_path):
-    import cnequity.adapters.exchange.st_lists as ex
+    import cnequity.datasets.trading_status.exchange_names as ex
 
     monkeypatch.setattr(
         ex,
@@ -229,7 +324,7 @@ def test_unreachable_exchanges_are_silent(monkeypatch, tmp_path):
 
 def test_partial_exchange_snapshot_is_not_reported_as_agreed(monkeypatch, tmp_path):
     syms, names = _universe(50, st_designated=10)
-    import cnequity.adapters.exchange.st_lists as ex
+    import cnequity.datasets.trading_status.exchange_names as ex
 
     monkeypatch.setattr(
         ex,
@@ -241,7 +336,7 @@ def test_partial_exchange_snapshot_is_not_reported_as_agreed(monkeypatch, tmp_pa
 
 
 def test_st_check_is_off_without_the_source_flag(monkeypatch, tmp_path):
-    import cnequity.adapters.exchange.st_lists as ex
+    import cnequity.datasets.trading_status.exchange_names as ex
 
     def _boom(**_kw):
         raise AssertionError("must not reach the network when [sources.exchange] is absent")
@@ -278,7 +373,7 @@ def test_a_clean_run_still_leaves_evidence(monkeypatch, tmp_path):
 
 
 def test_a_failing_publisher_does_not_break_the_run(monkeypatch, tmp_path):
-    import cnequity.adapters.nbs.pmi_release as nbs
+    import cnequity.datasets.macro_indicators.nbs_pmi as nbs
 
     def _boom(**_kw):
         raise RuntimeError("site down")
@@ -356,7 +451,7 @@ def _bars_lake(tmp_path, rows: list[dict]) -> Config:
 
 
 def _publish_quotes(monkeypatch, rows: list[dict], *, covered=("sse", "szse")):
-    import cnequity.adapters.exchange.daily_quotes as dq
+    import cnequity.datasets.daily_bars.exchange as dq
 
     quotes = dq._finish(
         [
@@ -476,7 +571,7 @@ def test_bars_check_is_off_without_the_source_flag(monkeypatch, tmp_path):
 
 
 def test_an_unreachable_exchange_is_not_a_disagreement(monkeypatch, tmp_path):
-    import cnequity.adapters.exchange.daily_quotes as dq
+    import cnequity.datasets.daily_bars.exchange as dq
 
     rows = [{"symbol": "600000.SH", "close": 9.0}]
     monkeypatch.setattr(

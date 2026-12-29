@@ -38,7 +38,7 @@ def _calendar(tmp_path, last_trading_day: date) -> Config:
 
 
 def test_silent_while_inside_the_holiday_table(tmp_path):
-    from cnequity.adapters.calendar.exchange_calendar import calendar_seed_end
+    from cnequity.datasets.trading_calendar.exchange_calendar import calendar_seed_end
 
     inside = calendar_seed_end()
     assert trading_calendar_horizon_findings(_calendar(tmp_path, inside), date(2026, 8, 7)) == []
@@ -55,7 +55,7 @@ def test_sessions_after_the_last_holiday_are_not_beyond_the_table(tmp_path):
 
 
 def test_fires_once_the_calendar_outruns_the_table(tmp_path):
-    from cnequity.adapters.calendar.exchange_calendar import calendar_seed_end
+    from cnequity.datasets.trading_calendar.exchange_calendar import calendar_seed_end
 
     table_end = calendar_seed_end()
     beyond = table_end + timedelta(days=90)
@@ -70,16 +70,13 @@ def test_fires_once_the_calendar_outruns_the_table(tmp_path):
 def test_holidays_past_the_table_really_are_marked_as_sessions():
     """The failure the check exists to catch, demonstrated rather than asserted
     in prose: 2028-01-26 is 春节 and the builder calls it a trading day."""
-    from cnequity.adapters.calendar.exchange_calendar import (
-        build_trading_calendar,
-        ensure_seed_csv,
-    )
+    from cnequity.datasets.trading_calendar.exchange_calendar import build_trading_calendar
     from cnequity.domain.holidays_cn import CLOSED_DATES
 
     spring_festival = date(2028, 1, 26)
     assert spring_festival > date.fromisoformat(max(CLOSED_DATES))
     with pytest.raises(RuntimeError, match="holiday seed ends"):
-        build_trading_calendar(spring_festival, spring_festival, seed_path=ensure_seed_csv())
+        build_trading_calendar(spring_festival, spring_festival)
 
 
 def test_earliest_bar_date_considers_index_bars_too(tmp_path):
@@ -115,7 +112,7 @@ def test_the_calendar_step_stops_at_the_holiday_table_instead_of_failing(tmp_pat
     """A year ahead crossed the table's end on 2027-01-01; from that day the
     step raised, and phase 1 of every `cne init` with it."""
     import cnequity.steps.reference as reference
-    from cnequity.adapters.calendar.exchange_calendar import calendar_seed_end
+    from cnequity.datasets.trading_calendar.exchange_calendar import calendar_seed_end
     from cnequity.storage.layout import init_data_layout
 
     cfg = Config(data_root=tmp_path / "lake")

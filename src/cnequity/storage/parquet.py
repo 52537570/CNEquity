@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import logging
 import re
@@ -11,10 +12,8 @@ from uuid import uuid4
 
 import polars as pl
 
-from cnequity.domain.action_evidence import clear_invalid_payment_evidence
-from cnequity.domain.canonical import dedupe_by_primary_key
+from cnequity.domain.canonical import dedupe_by_primary_key, merge_group
 from cnequity.domain.datasets import PIT_DATASET_NAMES, granularity_for_dataset
-from cnequity.domain.partitions import Granularity, partition_value_expr
 from cnequity.domain.pit import (
     PIT_STORAGE_COLUMNS,
     normalize_pit_storage_columns,
@@ -28,91 +27,12 @@ from cnequity.domain.schemas import (
     sanitize_dataset_rows,
     validate_dataframe,
 )
-from cnequity.storage.atomic import write_json_atomic, write_parquet_atomic
 from cnequity.storage.changes import summarize_changes
-from cnequity.storage.revisions import sha256_file
+from cnequity.storage.revisions import refuse_lake_folder_write, sha256_file
+from equitylake_core.files import write_json_atomic, write_parquet_atomic
+from equitylake_core.partitions import Granularity, partition_value_expr
 
 logger = logging.getLogger(__name__)
-
-
-def _guard_staged_status(curated_root: Path, rows: pl.DataFrame) -> pl.DataFrame:
-    """Keep an old successful staging batch from resurrecting invalid statuses."""
-    from cnequity.domain.trading_status import (
-        DELISTED_SOURCE,
-        impossible_delistings,
-        split_before_listing,
-    )
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
-
-    instruments = curated_root / "instruments"
-    if rows.is_empty() or not dataset_has_parquet(instruments):
-        return rows
-    spans = scan_parquet_root(instruments, hive=False).collect()
-    for column in ("list_date", "delist_date"):
-        if column not in spans.columns:
-            spans = spans.with_columns(pl.lit(None, dtype=pl.Date).alias(column))
-    spans = dedupe_by_primary_key(spans, "instruments").select("symbol", "list_date", "delist_date")
-    impossible = impossible_delistings(spans)
-    flagged = rows.join(spans.select("symbol", "delist_date"), on="symbol", how="left")
-    invalid = (pl.col("source") == DELISTED_SOURCE) & (
-        pl.col("delist_date").is_null()
-        | (pl.col("trade_date") < pl.col("delist_date"))
-        | pl.col("symbol").is_in(sorted(impossible))
-    )
-    kept = flagged.filter(~invalid).drop("delist_date")
-    candidates = kept.join(spans.select("symbol", "list_date"), on="symbol").filter(
-        pl.col("trade_date") < pl.col("list_date")
-    )
-    late = kept.join(spans.select("symbol", "delist_date"), on="symbol").filter(
-        pl.col("is_trading") & (pl.col("trade_date") > pl.col("delist_date"))
-    )
-    if not candidates.is_empty() or not late.is_empty():
-        affected = sorted(set(candidates["symbol"]) | set(late["symbol"]))
-        bars = curated_root / "daily_bars"
-        if dataset_has_parquet(bars):
-            first = (
-                scan_parquet_root(
-                    bars,
-                    partition_col="trade_date",
-                    traded_only=True,
-                    symbols=affected,
-                )
-                .group_by("symbol")
-                .agg(
-                    pl.col("trade_date").min().alias("first_traded"),
-                    pl.col("trade_date").max().alias("last_traded"),
-                )
-                .collect()
-            )
-            spans = spans.join(first, on="symbol", how="left")
-        else:
-            spans = spans.with_columns(
-                pl.lit(None, dtype=pl.Date).alias("first_traded"),
-                pl.lit(None, dtype=pl.Date).alias("last_traded"),
-            )
-        kept, _ = split_before_listing(kept, spans)
-        retired = spans.filter(
-            pl.col("delist_date").is_not_null()
-            & ~pl.col("symbol").is_in(sorted(impossible))
-            & (pl.col("last_traded").is_null() | (pl.col("last_traded") <= pl.col("delist_date")))
-        ).select("symbol", pl.col("delist_date").alias("_delist"))
-        kept = (
-            kept.join(retired, on="symbol", how="left")
-            .filter(
-                ~(
-                    pl.col("is_trading").fill_null(False)
-                    & pl.col("_delist").is_not_null()
-                    & (pl.col("trade_date") > pl.col("_delist"))
-                )
-            )
-            .drop("_delist")
-        )
-    if kept.height < rows.height:
-        logger.warning(
-            "trading_status: dropped %d staged row(s) outside the listed life",
-            rows.height - kept.height,
-        )
-    return kept
 
 
 def _dedupe_storage(frame: pl.DataFrame, dataset: str) -> pl.DataFrame:
@@ -308,6 +228,9 @@ class StagingWriter:
         ]
 
     def list_run_files(self, dataset: str, run_id: str) -> list[Path]:
+        from cnequity.read_trace import note
+
+        note(dataset)
         run_dir = self.staging_root / dataset / f"run_id={run_id}"
         if not run_dir.exists():
             return []
@@ -315,7 +238,10 @@ class StagingWriter:
 
 
 class CuratedWriter:
+    """Writes partitions below *curated_root*: a checkout's layer, never a lake's own folder."""
+
     def __init__(self, curated_root: Path):
+        refuse_lake_folder_write(curated_root)
         self.curated_root = curated_root
 
     def partition_path(self, dataset: str, partition_col: str, partition_value: str) -> Path:
@@ -355,6 +281,11 @@ MAX_PARTITION_FILES = 8
 #: a key column, so that an update rewrites one bucket rather than, say, a
 #: whole 14M-row day of ticks. Partitions below it stay one file.
 BUCKET_ROWS = 200_000
+#: ...unless its file would be smaller than this: rewriting it whole costs less
+#: than reading eight files. A year of trading_status is 1.6M rows in 0.1 MB,
+#: where the smallest bucketed partition holds 2 MB (2026-12-08).
+BUCKET_MIN_BYTES = 1 << 20
+_SIZE_SAMPLE_ROWS = 50_000
 _BUCKET_FILE = re.compile(r"^part-b(\d{3})-of-(\d{3})\.parquet$")
 
 
@@ -381,6 +312,14 @@ def bucket_column(frame: pl.DataFrame, dataset: str) -> str | None:
     return None
 
 
+def _estimated_bytes(frame: pl.DataFrame) -> float:
+    """The compressed size of *frame* as one file, from a contiguous sample of its rows."""
+    sample = frame.slice(max(0, (frame.height - _SIZE_SAMPLE_ROWS) // 2), _SIZE_SAMPLE_ROWS)
+    buffer = io.BytesIO()
+    sample.write_parquet(buffer, compression="zstd")
+    return buffer.tell() * frame.height / max(sample.height, 1)
+
+
 def _bucket_count(rows: int) -> int:
     count = 1
     while rows / count > BUCKET_ROWS:
@@ -401,6 +340,19 @@ def _with_bucket_ids(frame: pl.DataFrame, column: str, count: int) -> pl.DataFra
     return frame.join(mapping, on=column, how="left", nulls_equal=True, maintain_order="left")
 
 
+def key_ordered(frame: pl.DataFrame, dataset: str) -> pl.DataFrame:
+    """*frame* in primary-key order, rows of one key staying in the order they came.
+
+    A partition file is a data file of the lake as it is written, so the
+    order that lets a scan filtered on the leading key skip row groups is
+    given here, once, rather than by rewriting the file on publish.
+    """
+    keys = [key for key in PRIMARY_KEYS.get(dataset, []) if key in frame.columns]
+    if not keys or len(keys) != len(PRIMARY_KEYS.get(dataset, [])) or frame.height < 2:
+        return frame
+    return frame.sort(keys, maintain_order=True)
+
+
 def emit_partition(
     merged: pl.DataFrame,
     dataset: str,
@@ -418,12 +370,17 @@ def emit_partition(
     partition each row goes to its bucket unless that bucket exists and was
     not loaded, in which case it joins one new appended file instead.
     """
+    refuse_lake_folder_write(out_dir)
+    merged = key_ordered(merged, dataset)
     names = {path.name for path in affected}
     buckets = {parsed: path for path in existing if (parsed := parse_bucket(path.name)) is not None}
     counts = {count for _, count in buckets}
     whole = not existing or merged_name in names or len(affected) == len(existing)
     column = bucket_column(merged, dataset)
-    bucketed = column is not None and (bool(buckets) or (whole and merged.height > BUCKET_ROWS))
+    bucketed = column is not None and (
+        bool(buckets)
+        or (whole and merged.height > BUCKET_ROWS and _estimated_bytes(merged) >= BUCKET_MIN_BYTES)
+    )
     written: list[Path] = []
     if not bucketed:
         if whole:
@@ -474,12 +431,11 @@ def merge_group_keys(dataset: str) -> list[str]:
     """Columns whose equal values must share a file for dedupe to be correct.
 
     Usually the primary key: storage dedupe never compares rows of different
-    keys, and PIT vintages share their business key. ``index_constituents``
-    picks one source per index book, so a whole (index, date) book is one group.
+    keys, and PIT vintages share their business key. A dataset whose merge
+    judges rows of different keys together declares a wider ``merge_group``
+    (one index book, one corporate event).
     """
-    if dataset == "index_constituents":
-        return ["index_symbol", "as_of_date"]
-    return list(PRIMARY_KEYS.get(dataset, []))
+    return merge_group(dataset)
 
 
 def _row_count(path: Path) -> int:
@@ -538,6 +494,7 @@ def write_partition_rows(
     same file names. *load* reads and normalizes one stored file, *dedupe*
     applies storage dedupe, *finish* runs after dedupe on what is written.
     """
+    refuse_lake_folder_write(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     existing = (
         sorted(read_dir.rglob("*.parquet")) if read_dir is not None and read_dir.exists() else []
@@ -674,22 +631,18 @@ def _partition_values(df: pl.DataFrame, partition_col: str, granularity: Granula
     return df.select(partition_value_expr(pl.col(partition_col), granularity)).to_series()
 
 
-def _clear_invalid_payments(curated_root: Path, frame: pl.DataFrame) -> pl.DataFrame:
-    # A payment before the ex-date is a source typo, not a fact, so a new row
-    # never stores one.  Only staged rows are cleaned: rewriting the committed
-    # side here would hide the change from the diff below and a stored typo
-    # would never be republished without it.
-    return clear_invalid_payment_evidence(frame)
+@dataclass(frozen=True)
+class StagedRows:
+    """A dataset's own cleaning of a run's staged rows before the merge.
 
+    ``clean(curated_root, frame) -> frame`` runs before the primary-key dedupe;
+    a frame it leaves empty publishes nothing. It must be row-local or keyed on
+    the primary key unless ``whole_run``: partition-wise compact applies it per
+    partition otherwise.
+    """
 
-#: Dataset-specific cleaning of a run's staged rows, applied before the
-#: primary-key dedupe of ``compact_dataset``. ``(curated_root, frame) -> frame``.
-#: Every entry must be row-local or keyed on the primary key unless the dataset
-#: is in ``_WHOLE_RUN_DATASETS``: partition-wise compact applies it per partition.
-_STAGED_ROW_HOOKS: dict[str, Callable[[Path, pl.DataFrame], pl.DataFrame]] = {
-    "trading_status": _guard_staged_status,
-    "corporate_actions": _clear_invalid_payments,
-}
+    clean: Callable[[Path, pl.DataFrame], pl.DataFrame]
+    whole_run: bool = False
 
 
 #: Staged bytes of one dataset in one run at or above which compact merges one
@@ -698,12 +651,10 @@ _STAGED_ROW_HOOKS: dict[str, Callable[[Path, pl.DataFrame], pl.DataFrame]] = {
 #: ``None`` disables partition-wise merging.
 STREAMING_COMPACT_MIN_BYTES: int | None = 256 * 1024 * 1024
 
-# Datasets whose pre-merge step needs the whole run at once: trading_status's
-# staging guard reloads ``instruments`` on every call and is applied once.
-_WHOLE_RUN_DATASETS = frozenset({"trading_status"})
 
-
-def _partitionwise_eligible(dataset: str, partition_col: str | None) -> bool:
+def _partitionwise_eligible(
+    dataset: str, partition_col: str | None, staged_rows: StagedRows | None = None
+) -> bool:
     """Whether merging per partition is provably the same as merging the run.
 
     Every pre-merge step is row-local or keyed on the primary key, so it may
@@ -713,37 +664,9 @@ def _partitionwise_eligible(dataset: str, partition_col: str | None) -> bool:
     ``announce_date``), a re-dated row must still collapse across partitions,
     which only a whole-run merge does.
     """
-    if partition_col is None or dataset in _WHOLE_RUN_DATASETS:
+    if partition_col is None or (staged_rows is not None and staged_rows.whole_run):
         return False
     return partition_col in PRIMARY_KEYS.get(dataset, [])
-
-
-def resolve_merge_base(base_root: Path | None, dataset: str) -> Path | None:
-    """The directory to merge against for the published revision *base_root* names.
-
-    A revision only the lake catalog holds names a generation path that is
-    never created. Merging against nothing would publish the staged rows
-    alone and drop the rest of each partition, so such a base resolves to the
-    working tree, but only when the store verified the tree at exactly that
-    revision and nothing changed it since; otherwise the merge is refused.
-    """
-    if base_root is None or Path(base_root).exists():
-        return base_root
-    from cnequity.query.parquet_scan import dataset_has_parquet
-
-    base = Path(base_root)
-    if not dataset_has_parquet(base, committed=False):
-        return base_root
-    from cnequity.storage.revisions import RevisionStore
-
-    meta = base.parents[3]  # <meta>/revisions/data/<dataset>/<revision id>
-    store = RevisionStore(meta, meta.parent / "curated", meta.parent / "derived", create=False)
-    if store._tree_matches(dataset, base.name):
-        return store._layer_root(dataset) / dataset
-    raise RuntimeError(
-        f"{dataset}: the merge base is a catalog revision and the working tree is not "
-        "verified at it; call materialize_current before merging"
-    )
 
 
 def compact_dataset(
@@ -758,32 +681,37 @@ def compact_dataset(
     change_log: list[dict] | None = None,
     staging_files: list[Path] | None = None,
     partitionwise_min_bytes: int | None = -1,
-    out_root: Path | None = None,
+    *,
+    out_root: Path,
+    staged_rows: StagedRows | None = None,
 ) -> int:
     """Merge staging batches into curated partitions, dedupe by PK.
 
     *curated_root* is the lake the staged rows are checked against; the merged
-    partitions are written below *out_root* (a run's checkout) when given.
+    partitions are written below *out_root*, a run's checkout
+    (``Checkout.layer_root``), which the run then publishes. *base_root* is
+    the checkout's own copy of what is published (``Checkout.root``), or
+    ``None`` when nothing is.
 
     Granularity decides how many dates share one partition directory; it comes
     from the dataset's registry entry unless overridden. See
-    ``domain/partitions.py`` for why it is not always a day.
+    ``equitylake_core.partitions`` for why it is not always a day.
 
     A large run is merged one partition at a time (``STREAMING_COMPACT_MIN_BYTES``;
     *partitionwise_min_bytes* overrides it, ``None`` disables it). The rows
     written are the same either way; only the order of ``change_log`` entries
     can differ (partition order instead of first appearance).
+
+    *staged_rows* is the dataset's own cleaning of the staged rows, if any
+    (``storage/staged_rows.staged_rows_for``).
     """
     if granularity is None:
         granularity = granularity_for_dataset(dataset)
     staging = StagingWriter(staging_root)
-    curated = CuratedWriter(out_root if out_root is not None else curated_root)
-    # ``base_root`` is the immutable committed generation selected before the
-    # write.  It is optional for backwards compatibility with direct callers;
-    # finalize passes it so a retry after a crash cannot merge from a half-
-    # rewritten mutable compatibility directory.
-    base_root = resolve_merge_base(base_root, dataset)
-    read_root = Path(base_root) if base_root is not None else curated_root / dataset
+    curated = CuratedWriter(out_root)
+    # ``base_root`` is the checkout's copy of what is published, so a retry
+    # after a crash never merges from a half-written output.
+    read_root = Path(base_root) if base_root is not None else Path(out_root) / dataset
     files = staging.list_run_files(dataset, run_id) if staging_files is None else staging_files
     if not files:
         return 0
@@ -805,13 +733,11 @@ def compact_dataset(
         # (e.g. fetched_at str → timestamp) must be normalized before concat.
         return sanitize_dataset_rows(validate_dataframe(pl.read_parquet(path), dataset), dataset)
 
-    staged_rows_hook = _STAGED_ROW_HOOKS.get(dataset)
-
     def _prepare(frame: pl.DataFrame) -> pl.DataFrame:
         """Clean, deduplicate and complete the staged rows before the merge."""
-        if staged_rows_hook is not None:
-            frame = staged_rows_hook(curated_root, frame)
-            if frame.is_empty() and dataset == "trading_status":
+        if staged_rows is not None:
+            frame = staged_rows.clean(curated_root, frame)
+            if frame.is_empty():
                 return frame
         if pk:
             frame = _dedupe_storage(frame, dataset)
@@ -856,7 +782,7 @@ def compact_dataset(
     )
     if (
         threshold is not None
-        and _partitionwise_eligible(dataset, partition_col)
+        and _partitionwise_eligible(dataset, partition_col, staged_rows)
         and sum(Path(f).stat().st_size for f in files) >= threshold
         and all(partition_col in pl.read_parquet_schema(f) for f in files)
     ):
@@ -873,7 +799,7 @@ def compact_dataset(
 
     combined = pl.concat([_read_staged(f) for f in files], how="diagonal_relaxed")
     combined = _prepare(combined)
-    if combined.is_empty() and dataset == "trading_status":
+    if combined.is_empty() and staged_rows is not None:
         return 0
 
     if partition_col not in combined.columns:

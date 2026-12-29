@@ -7,8 +7,10 @@ date it describes (``field_date``), the earliest date it could have been known
 (``pit_quality``). A missing value says why it is missing instead of being
 silently absent.
 
-Each source dataset is read once for the whole batch and joined as-of per
-symbol, so asking for more dates costs a join, not another read.
+Each source dataset is read for the whole batch and joined as-of per symbol, so
+asking for more dates costs a join, not another read. ``trading_status`` has a
+row per symbol and session, so it is read from shortly before the first date;
+only symbols with nothing visible there are read in full.
 
 Fields
 ------
@@ -63,6 +65,8 @@ from typing import Literal
 import polars as pl
 
 from cnequity.config import Config
+from cnequity.domain.market_time import SHANGHAI_ZONE
+from equitylake_core.catalog import pinned_snapshots
 
 SHARE_FIELDS = {
     "shares.total": "total_shares",
@@ -79,6 +83,9 @@ STALE_DAYS = {
     "fsi": 550,
     "industry": 45,
 }
+#: How far before the first date ``trading_status`` is read at first. Longer than
+#: any market holiday, so only symbols without recent rows need their full history.
+_STATUS_WINDOW = timedelta(days=30)
 #: First-hand sources first; the rest are recovered after the fact.
 _SOURCE_RANK = {"eastmoney": 0, "cninfo_original": 1, "cninfo": 1, "exchange": 1, "ths_official": 2}
 _RECONSTRUCTED = "backfill|reconstruct|snapshot|derived|cached"
@@ -143,17 +150,24 @@ def _observed_day(frame: pl.DataFrame) -> pl.Expr:
     cols = [pl.col(c) for c in ("observed_at", "fetched_at") if c in frame.columns]
     if not cols:
         return pl.lit(None, dtype=pl.Date).alias("_observed")
-    stamp = pl.coalesce(cols).dt.convert_time_zone("Asia/Shanghai")
+    stamp = pl.coalesce(cols).dt.convert_time_zone(SHANGHAI_ZONE)
     return stamp.dt.date().alias("_observed")
 
 
-def _first_hand() -> pl.Expr:
-    return ~pl.col("source").fill_null("").str.to_lowercase().str.contains(_RECONSTRUCTED)
+def _first_hand(frame: pl.DataFrame) -> pl.Expr:
+    by_source = ~pl.col("source").fill_null("").str.to_lowercase().str.contains(_RECONSTRUCTED)
+    if "evidence" not in frame.columns:
+        return by_source
+    # financial_statement_items schema v2 states its own evidence.
+    from cnequity.domain.financial_statements import INEXACT_EVIDENCE
+
+    evidence = pl.col("evidence").cast(pl.Int8, strict=False)
+    return pl.when(evidence.is_not_null()).then(evidence > INEXACT_EVIDENCE).otherwise(by_source)
 
 
 def _day(column: str) -> pl.Expr:
     """A timestamp column as its Shanghai date, null-safe."""
-    return pl.col(column).dt.convert_time_zone("Asia/Shanghai").dt.date()
+    return pl.col(column).dt.convert_time_zone(SHANGHAI_ZONE).dt.date()
 
 
 def _published_day(frame: pl.DataFrame, cutoff: time | None) -> pl.Expr:
@@ -164,7 +178,7 @@ def _published_day(frame: pl.DataFrame, cutoff: time | None) -> pl.Expr:
     """
     if "available_at" not in frame.columns:
         return pl.lit(None, dtype=pl.Date).alias("_published")
-    local = pl.col("available_at").dt.convert_time_zone("Asia/Shanghai")
+    local = pl.col("available_at").dt.convert_time_zone(SHANGHAI_ZONE)
     day = local.dt.date()
     if cutoff is None:
         return day.alias("_published")
@@ -184,8 +198,11 @@ def _candidates(
     config: Config,
     fields: Sequence[str],
     symbols: list[str],
+    first: date,
     last: date,
     *,
+    alive: set[str],
+    mode: ProfileMode,
     cutoff: time | None,
     read_kwargs: dict,
     canonical: bool,
@@ -193,16 +210,19 @@ def _candidates(
     """``[symbol, field, visible_from, field_date, value_num, value_str, label, source, _observed, _first_hand, _rank]``."""
     from cnequity.query.reader import ReaderError, load
 
-    wanted = set(symbols)
-    if canonical:
-        from cnequity.domain.security_identifiers import identifier_aliases
+    def spellings(names: Iterable[str]) -> list[str]:
+        wanted = set(names)
+        if canonical:
+            from cnequity.domain.security_identifiers import identifier_aliases
 
-        for symbol in symbols:
-            wanted |= identifier_aliases(symbol)
+            wanted = wanted.union(*(identifier_aliases(name) for name in wanted))
+        return sorted(wanted)
 
-    def read(dataset: str, **kwargs) -> pl.DataFrame:
+    everyone = spellings(symbols)
+
+    def read(dataset: str, names: list[str] = everyone, **kwargs) -> pl.DataFrame:
         try:
-            frame = load(dataset, config=config, symbols=sorted(wanted), **read_kwargs, **kwargs)
+            frame = load(dataset, config=config, symbols=names, **read_kwargs, **kwargs)
         except ReaderError:
             return pl.DataFrame()
         if canonical and not frame.is_empty():
@@ -216,6 +236,36 @@ def _candidates(
             )
         return frame
 
+    def read_status() -> pl.DataFrame:
+        """``trading_status`` rows that give the same profile as the full history.
+
+        The latest visible session wins, so once a symbol has a row visible on
+        *first* inside the window, no earlier row can be its answer.
+        """
+        recent = read("trading_status", start=first - _STATUS_WINDOW, end=last)
+        settled: set[str] = set()
+        if not recent.is_empty():
+            visible = pl.col("trade_date") <= first
+            if mode == "strict":
+                visible &= _first_hand(recent) & (_observed_day(recent) <= first)
+            settled = set(recent.filter(visible).get_column("symbol"))
+        if not settled:
+            return read("trading_status", end=last)
+        # Outside its listed life a symbol reports only that, whatever its rows say.
+        rest = (alive - settled) & set(symbols)
+        if not rest:
+            return recent
+        older = read("trading_status", spellings(rest), end=last)
+        if older.is_empty():
+            return recent
+        return pl.concat(
+            [
+                recent.filter(~pl.col("symbol").is_in(rest)),
+                older.filter(pl.col("symbol").is_in(rest)),
+            ],
+            how="diagonal_relaxed",
+        )
+
     parts: list[pl.DataFrame] = []
     common = ["symbol", "field", "visible_from", "field_date", "value_num", "value_str", "label"]
 
@@ -224,7 +274,7 @@ def _candidates(
             return
         frame = frame.with_columns(
             pl.col("source").fill_null(""),
-            _first_hand().alias("_first_hand"),
+            _first_hand(frame).alias("_first_hand"),
             pl.col("source")
             .fill_null("")
             .replace_strict(_SOURCE_RANK, default=9, return_dtype=pl.Int8)
@@ -308,6 +358,7 @@ def _candidates(
                     pl.col("report_period").alias("value_str"),
                     pl.lit(None, dtype=pl.Utf8).alias("label"),
                     "source",
+                    *(["evidence"] if "evidence" in fsi.columns else []),
                     _observed_day(fsi),
                     "_published",
                 ).filter(pl.col("value_num").is_not_null())
@@ -339,7 +390,7 @@ def _candidates(
 
     status = [f for f in fields if f in STATUS_FIELDS]
     if status:
-        ts = read("trading_status", end=last)
+        ts = read_status()
         if not ts.is_empty():
             from cnequity.domain.trading_status import risk_warning_value_expr
 
@@ -516,16 +567,21 @@ def load_profile(
     grid = pl.DataFrame({"symbol": symbols}).join(
         pl.DataFrame({"as_of": dates}, schema={"as_of": pl.Date}), how="cross"
     )
-    life = _listed(cfg, grid, read_kwargs)
-    cand = _candidates(
-        cfg,
-        [f for f in fields if f != "listed"],
-        symbols,
-        dates[-1],
-        cutoff=cutoff,
-        read_kwargs=read_kwargs,
-        canonical=canonical,
-    )
+    # One catalog snapshot, so two reads of a dataset cannot straddle a commit.
+    with pinned_snapshots():
+        life = _listed(cfg, grid, read_kwargs)
+        cand = _candidates(
+            cfg,
+            [f for f in fields if f != "listed"],
+            symbols,
+            dates[0],
+            dates[-1],
+            alive=set(life.filter(pl.col("_life").is_null()).get_column("symbol")),
+            mode=pit_mode,
+            cutoff=cutoff,
+            read_kwargs=read_kwargs,
+            canonical=canonical,
+        )
     out: list[pl.DataFrame] = []
     for field in fields:
         if field == "listed":

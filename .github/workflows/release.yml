@@ -1,21 +1,25 @@
+# Publish a tag that is already on main.
+#
+# Either tag requires a successful CI push run, on dev or main, for the same
+# source tree (scripts/dev/ci_evidence.py): commits are re-dated before main,
+# so the tagged SHA is usually not the one CI ran on. This workflow checks
+# what a green checkout does not: the tag matches the package version, the
+# dataset contract is the one being shipped, a clean install of the built
+# wheel can open the offline sample, and that install has no known vulnerable
+# dependency. PyPI and the GitHub Release are created only for a stable
+# vMAJOR.MINOR.PATCH tag.
+#
+# A core tag (core-vX.Y.Z) publishes equitylake-core on its own, before
+# cnequity's pin moves to that version on main. Push only the tag: the commit
+# may sit ahead of origin/main, but it must fast-forward main.
+
 name: Release
 
 on:
   push:
     tags:
       - "v*.*.*"
-  pull_request:
-    paths:
-      - "pyproject.toml"
-      - "README.pypi.md"
-      - "CHANGELOG.md"
-      - "src/**"
-      - "contracts/**"
-      - "sources/SOURCES.yml"
-      - "scripts/dev/fresh_lake_e2e.py"
-      - "scripts/dev/check_release_contract.py"
-      - "tests/**"
-      - ".github/workflows/release.yml"
+      - "core-v*.*.*"
   workflow_dispatch:
 
 permissions:
@@ -26,56 +30,140 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
+  verify-core:
+    if: startsWith(github.ref, 'refs/tags/core-v')
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
-      - name: Install build tools
-        run: python -m pip install --upgrade pip build twine
-      - name: Install project and test tooling
-        run: pip install -e . --group dev
-      - name: Prepare release evidence directory
-        run: mkdir -p evidence
-      - name: Validate the versioned dataset contract
+
+      - name: Verify tag matches the engine version
+        env:
+          TAG_VERSION: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          package_version=$(python - <<'PY'
+          [[ "$TAG_VERSION" =~ ^core-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "only stable core-vMAJOR.MINOR.PATCH tags may publish the engine" >&2
+            exit 1
+          }
+          core_version=$(python - <<'PY'
           import tomllib
-          with open("pyproject.toml", "rb") as fh:
+          with open("src/equitylake_core/pyproject.toml", "rb") as fh:
               print(tomllib.load(fh)["project"]["version"])
           PY
           )
-          contract="contracts/v${package_version}.json"
-          test -f "$contract" || {
-            echo "missing release contract: $contract" >&2
+          test "${TAG_VERSION#core-v}" = "$core_version" || {
+            echo "tag ${TAG_VERSION} does not match equitylake-core version ${core_version}" >&2
             exit 1
           }
-          cne contract validate "$contract" --against-registry \
-            | tee evidence/contract-validate.txt
-          cp "$contract" evidence/
-          python scripts/dev/check_release_contract.py --current "$contract" \
-            --output evidence/contract-diff.json
-          printf 'package_version=%s\ncontract=%s\n' "$package_version" "$contract" \
-            > evidence/contract-metadata.txt
-      - name: Run offline regression suite
+          git fetch origin main
+          git merge-base --is-ancestor origin/main "$GITHUB_SHA" || {
+            echo "core release tag must point to origin/main or a commit that fast-forwards it" >&2
+            exit 1
+          }
+
+      - name: Verify CI passed for this tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/dev/ci_evidence.py --commit "$GITHUB_SHA"
+
+      - name: Build the engine
         run: |
-          set -o pipefail
-          pytest -q | tee evidence/pytest-offline.txt
-      - name: Run fresh-lake snapshot recovery drill
+          python -m pip install --upgrade pip build twine
+          python -m build src/equitylake_core --outdir dist
+
+      - name: Check the engine distribution
         run: |
-          set -o pipefail
-          python scripts/dev/fresh_lake_e2e.py --skip-wheel-smoke \
-            | tee evidence/fresh-lake-e2e.json
-      - name: Generate source legal-policy report
+          set -euo pipefail
+          twine check dist/*
+          python scripts/dev/check_public_package.py dist/*
+          python scripts/dev/check_core_release.py dist --core-only
+
+      - name: Test the engine wheel alone
         run: |
-          cne sources policy > evidence/source-policy.json
-          python -m json.tool evidence/source-policy.json > /dev/null
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/core-venv"
+          "$RUNNER_TEMP/core-venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/core-venv/bin/pip" install dist/equitylake_core-*.whl pytest pytest-timeout
+          if "$RUNNER_TEMP/core-venv/bin/python" -c "import cnequity" 2>/dev/null; then
+            echo "cnequity must not be importable here" >&2
+            exit 1
+          fi
+          cp -r src/equitylake_core/tests "$RUNNER_TEMP/core-tests"
+          cd "$RUNNER_TEMP"
+          printf '[pytest]\nmarkers =\n    real_backoff: real retry backoffs\n' > core-tests/pytest.ini
+          "$RUNNER_TEMP/core-venv/bin/python" -m pytest -q core-tests
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Test CNEquity against the engine wheel
+        # The wheel is not on PyPI yet, so the market is installed from this
+        # checkout and the wheel replaces the editable engine. USEquity is a
+        # separate repository; its own check_core_wheel.sh is the matching gate.
+        run: python scripts/dev/check_core_consumers.py dist/equitylake_core-*.whl
+
+      - name: Upload the engine distribution
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-core-dist
+          path: dist/*
+
+  publish-core:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/core-v')
+    needs: verify-core
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    environment:
+      name: pypi
+      url: https://pypi.org/p/equitylake-core
+    steps:
+      - name: Download the engine distribution
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-core-dist
+          path: dist
+      - name: Publish the engine
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
+          skip-existing: true
+
+  verify:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/core-'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ./src/equitylake_core -e . build twine
+
       - name: Verify tag matches package version
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -100,114 +188,64 @@ jobs:
             echo "release tag must point to a commit already on main" >&2
             exit 1
           }
+
+      - name: Verify CI passed for this tree
+        # The commit is already known to be on main (previous step). CI ran on
+        # the same files under another SHA: a dev snapshot or the commits
+        # before they were re-dated.
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/dev/ci_evidence.py --commit "$GITHUB_SHA"
+
       - name: Build distributions
-        run: python -m build
-      - name: Validate distributions
+        # Two distributions: the engine (equitylake-core) and the market (cnequity).
         run: |
-          twine check dist/*
-          python scripts/dev/check_public_package.py dist/*
-      - name: Verify the release contract is in sdist and wheel
-        run: |
-          set -euo pipefail
-          package_version=$(python - <<'PY'
-          import tomllib
-          with open("pyproject.toml", "rb") as fh:
-              print(tomllib.load(fh)["project"]["version"])
-          PY
-          )
-          sdist=$(find dist -maxdepth 1 -name "*.tar.gz" -print -quit)
-          wheel=$(find dist -maxdepth 1 -name "*.whl" -print -quit)
-          test -n "$sdist" && test -n "$wheel"
-          tar -tzf "$sdist" | grep -Fx "cnequity-${package_version}/contracts/v${package_version}.json"
-          unzip -Z1 "$wheel" | grep -F "/share/cnequity/contracts/v${package_version}.json"
-      - name: Install built wheel into a clean runtime environment
+          python -m build
+          python -m build src/equitylake_core --outdir dist
+
+      - name: Check the engine's version
+        # cnequity requires equitylake-core>=FLOOR,<NEXT. The built engine must
+        # fit the range, FLOOR must already be on PyPI, and a version already
+        # on PyPI must be the same code. A newer engine not yet on PyPI is
+        # published by the publish job, from this same commit, before cnequity.
+        run: python scripts/dev/check_core_release.py dist --require-published
+
+      - name: Validate distributions and install them as a new user
+        # CI ran the same script on this tree; this run checks the files
+        # being uploaded. The contract and fresh-lake drill are not repeated:
+        # the tree's CI run (previous steps) already passed them.
         env:
           RUNTIME_ROOT: ${{ runner.temp }}/cnequity-release-runtime
         run: |
           set -euo pipefail
-          python -m venv "$RUNTIME_ROOT"
-          "$RUNTIME_ROOT/bin/python" -m pip install --upgrade pip
-          wheel=$(find dist -maxdepth 1 -name '*.whl' -print -quit)
-          test -n "$wheel"
-          "$RUNTIME_ROOT/bin/pip" install "$wheel"
-          "$RUNTIME_ROOT/bin/python" -m pip list --format=json > evidence/runtime-pip-list.json
-      - name: Generate runtime SBOM and dependency audit
+          twine check dist/*
+          python scripts/dev/check_public_package.py dist/*
+          scripts/dev/wheel_smoke.sh dist "$RUNTIME_ROOT"
+
+      - name: Audit installed dependencies
         env:
           RUNTIME_ROOT: ${{ runner.temp }}/cnequity-release-runtime
           SCANNER_ROOT: ${{ runner.temp }}/cnequity-release-scanner
         run: |
           set -euo pipefail
-          # Scanner packages live in their own environment.  Both tools are
-          # explicitly pointed at the wheel-installed runtime so dev/editable
-          # packages from the build job cannot enter release evidence.
           python -m venv "$SCANNER_ROOT"
-          "$SCANNER_ROOT/bin/python" -m pip install --upgrade pip pip-audit cyclonedx-bom
-          "$SCANNER_ROOT/bin/cyclonedx-py" environment \
-            "$RUNTIME_ROOT/bin/python" \
-            --output-format JSON --output-file evidence/sbom.cdx.json
+          "$SCANNER_ROOT/bin/python" -m pip install --upgrade pip pip-audit
           runtime_site=$(
             "$RUNTIME_ROOT/bin/python" -c \
               'import sysconfig; print(sysconfig.get_path("purelib"))'
           )
-          "$SCANNER_ROOT/bin/pip-audit" \
-            --path "$runtime_site" --format=json --output=evidence/pip-audit.json
-      - name: Smoke-test the built wheel
-        env:
-          SMOKE_ROOT: ${{ runner.temp }}/cnequity-wheel-smoke
-        run: |
-          python -m venv "$SMOKE_ROOT"
-          wheel=$(find dist -maxdepth 1 -name '*.whl' -print -quit)
-          test -n "$wheel"
-          "$SMOKE_ROOT/bin/python" -m pip install --upgrade pip
-          "$SMOKE_ROOT/bin/pip" install "$wheel"
-          # Exercise the installed distribution outside the checkout: help
-          # alone cannot detect missing assets or a broken first query.
-          mkdir -p "$SMOKE_ROOT/work"
-          cd "$SMOKE_ROOT/work"
-          unset CNE_CONFIG PYTHONPATH
-          "$SMOKE_ROOT/bin/cne" --version
-          "$SMOKE_ROOT/bin/cne" doctor
-          "$SMOKE_ROOT/bin/cne" config create --data-root "$SMOKE_ROOT/production-layout"
-          "$SMOKE_ROOT/bin/cne" config validate
-          "$SMOKE_ROOT/bin/cne" init --layout-only
-          "$SMOKE_ROOT/bin/cne" init --profile sample \
-            --data-root data/cnequity-sample --config-out configs/cnequity.sample.toml
-          "$SMOKE_ROOT/bin/cne" config validate --config configs/cnequity.sample.toml
-          "$SMOKE_ROOT/bin/cne" query --config configs/cnequity.sample.toml \
-            --sql "SELECT symbol, trade_date, close, source FROM daily_bars LIMIT 5"
-          "$SMOKE_ROOT/bin/cne" status --config configs/cnequity.sample.toml --datasets
-          "$SMOKE_ROOT/bin/cne" verify --config configs/cnequity.sample.toml
-          "$SMOKE_ROOT/bin/cne" audit --config configs/cnequity.sample.toml --full --quality-only
-          "$SMOKE_ROOT/bin/python" -I - <<'PY'
-          import sys
-          from pathlib import Path
-          import cnequity
-          from cnequity.query import load
+          "$SCANNER_ROOT/bin/pip-audit" --path "$runtime_site"
 
-          assert Path(cnequity.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
-          bars = load("daily_bars", data_root="data/cnequity-sample")
-          assert bars.height == 150, bars.shape
-          assert bars["symbol"].n_unique() == 5
-          assert bars["trade_date"].n_unique() == 30
-          assert bars["source"].unique().to_list() == ["mock"]
-          print("Installed wheel: sample Parquet and Python query passed")
-          PY
       - name: Upload distributions
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-dist
           path: dist/*
-      - name: Upload release evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-evidence
-          path: evidence/
-          if-no-files-found: error
 
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -216,12 +254,23 @@ jobs:
       url: https://pypi.org/p/cnequity
     steps:
       - name: Download distributions
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-dist
           path: dist
+      - name: Separate the engine
+        run: |
+          mkdir dist-core
+          mv dist/equitylake_core-* dist-core/
+      - name: Publish the engine
+        # Uploaded with every release; a version already on PyPI (verify
+        # checked it is the same code) is skipped.
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist-core
+          skip-existing: true
       - name: Publish to PyPI with Trusted Publishing
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist
 
@@ -231,7 +280,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Create or update the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

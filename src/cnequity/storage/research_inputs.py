@@ -12,12 +12,14 @@ from cnequity.domain.universe_profiles import PROFILE_REGISTRY
 RESEARCH_DATASETS = frozenset(
     {"daily_bars", "adj_factors", "instruments", "trading_status", "trading_calendar"}
 )
+#: Carried when the lake publishes them. Not part of the closure a restored
+#: snapshot is checked against, so a snapshot made before one existed still
+#: verifies; a strict read of it refuses for want of the evidence.
+OPTIONAL_RESEARCH_DATASETS = frozenset({"delisting_evidence"})
 RESEARCH_METADATA = (
     "quality/coverage/historical_st_evidence",
     "quality/coverage/delisted_daily_bars_recovery",
-    "quality/evidence/delisted_security_identity",
-    "state/delisted_catalog.json",
-    "state/historical_st_evidence",
+    "source_cache/historical_st_evidence",
     "seeds/trading_calendar.csv",
 )
 CONTEXT_PATH = Path("research/read-context.json")

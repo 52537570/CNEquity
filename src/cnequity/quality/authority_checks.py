@@ -38,10 +38,12 @@ from datetime import date
 import polars as pl
 
 from cnequity.config import Config
-from cnequity.domain.canonical import dedupe_lazy_by_primary_key
 from cnequity.domain.trading_status import STATUS_DELISTED, normalize_legacy
-from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
-from cnequity.storage.atomic import write_json_atomic
+from cnequity.query.parquet_scan import (
+    has_dataset,
+    scan_dataset,
+)
+from equitylake_core.files import write_json_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -72,13 +74,16 @@ class AuthorityCheckOutcome:
 
 
 def _curated_value(config: Config, indicator_id: str, obs_date: date) -> float | None:
-    root = config.curated_root / "macro_indicators"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "macro_indicators"):
         return None
     out = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(root, partition_col="obs_date", start=obs_date, end=obs_date),
+        scan_dataset(
+            config,
             "macro_indicators",
+            partition_col="obs_date",
+            start=obs_date,
+            end=obs_date,
+            canonical="macro_indicators",
         )
         .filter(pl.col("indicator_id") == indicator_id)
         .select("value")
@@ -93,7 +98,7 @@ def _macro_pmi_vs_nbs_outcome(config: Config, trade_date: date) -> AuthorityChec
     # offline lake, and `cne audit` must not silently start making requests.
     if not config.sources.get("nbs", False):
         return AuthorityCheckOutcome("skipped_disabled", [])
-    from cnequity.adapters.nbs.pmi_release import fetch_latest_pmi
+    from cnequity.datasets.macro_indicators.nbs_pmi import fetch_latest_pmi
 
     published = fetch_latest_pmi(config=config)
     if published is None:
@@ -119,7 +124,7 @@ def _macro_pmi_vs_nbs_outcome(config: Config, trade_date: date) -> AuthorityChec
                 "severity": "error",
                 "check": "macro_pmi_vs_nbs",
                 "message": (
-                    f"pmi_manufacturing for {obs_date.isoformat()} is {ours} in curated but "
+                    f"pmi_manufacturing for {obs_date.isoformat()} is {ours} in the lake but "
                     f"{published['value']} in the 国家统计局 release — the vendor has drifted "  # i18n-ignore: Chinese term in an English message
                     "from the publisher"
                 ),
@@ -138,20 +143,18 @@ def macro_pmi_vs_nbs(config: Config, trade_date: date) -> list[dict]:
     return _macro_pmi_vs_nbs_outcome(config, trade_date).findings
 
 
-def _curated_status(config: Config, trade_date: date) -> tuple[set[str], set[str]] | None:
-    """``(every symbol covered that day, the ST-labeled subset)``."""
-    root = config.curated_root / "trading_status"
-    if not dataset_has_parquet(root):
+def _curated_status(config: Config, trade_date: date) -> tuple[set[str], set[str], set[str]] | None:
+    """``(symbols with a known ST label that day, the ST subset, symbols with none)``."""
+    if not has_dataset(config, "trading_status"):
         return None
     out = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(
-                root,
-                partition_col="trade_date",
-                start=trade_date,
-                end=trade_date,
-            ),
+        scan_dataset(
+            config,
             "trading_status",
+            partition_col="trade_date",
+            start=trade_date,
+            end=trade_date,
+            canonical="trading_status",
         )
         .filter(pl.col("trade_date") == pl.lit(trade_date))
         .collect()
@@ -169,9 +172,50 @@ def _curated_status(config: Config, trade_date: date) -> tuple[set[str], set[str
     out = out.filter(pl.col("status") != STATUS_DELISTED)
     if out.is_empty():
         return None
-    covered = set(out.get_column("symbol").to_list())
-    labeled = set(out.filter(pl.col("risk_warning")).get_column("symbol").to_list())
-    return covered, labeled
+    covered = set(out.filter(pl.col("risk_warning").is_not_null())["symbol"].to_list())
+    labeled = set(out.filter(pl.col("risk_warning"))["symbol"].to_list())
+    return covered, labeled, set(out["symbol"].to_list()) - covered
+
+
+def _session_board_st(config: Config, trade_date: date) -> dict[str, bool] | None:
+    """Each SH/SZ stock's ST designation from the boards the daily run already read.
+
+    The ``trading_status`` step saves what the exchange boards said this
+    session (``snapshot_trading_status_exchange``), ST read from each
+    简称 by the same ``is_st_name`` the listing comparison uses. Reading
+    that saves the audit two downloads (about 7 s), and the download had
+    been failing for SZSE. Measured 2026-12-03: the same 78 ST names as the
+    SSE listing over the 2,320 symbols both carry.
+
+    ``None`` when no snapshot holds the session's equity rows for both
+    exchanges; the caller then asks the exchanges itself.
+    """
+    from cnequity.domain.symbols import is_etf_symbol, parse_symbol
+    from cnequity.storage.source_snapshots import SnapshotStore
+
+    try:
+        rows = SnapshotStore(config.meta_root).read_session(
+            "trading_status", source="exchange", trade_date=trade_date
+        )
+    except (OSError, pl.exceptions.PolarsError, ValueError) as exc:
+        logger.debug("exchange board snapshot unreadable: %s", exc)
+        return None
+    if rows.is_empty() or not {"symbol", "trade_date", "risk_warning"} <= set(rows.columns):
+        return None
+    designated: dict[str, bool] = {}
+    exchanges: set[str] = set()
+    session = rows.filter(pl.col("trade_date").cast(pl.Date) == pl.lit(trade_date))
+    for symbol, flag in session.select("symbol", "risk_warning").iter_rows():
+        try:
+            info = parse_symbol(symbol)
+        except ValueError:
+            continue
+        # The listings compared against otherwise carry stocks only.
+        if info.exchange not in ("SH", "SZ") or is_etf_symbol(info.code, info.exchange):
+            continue
+        designated[symbol] = bool(flag)
+        exchanges.add(info.exchange)
+    return designated if exchanges == {"SH", "SZ"} else None
 
 
 def _st_labels_vs_exchange_outcome(config: Config, trade_date: date) -> AuthorityCheckOutcome:
@@ -188,48 +232,74 @@ def _st_labels_vs_exchange_outcome(config: Config, trade_date: date) -> Authorit
     status = _curated_status(config, trade_date)
     if status is None:
         return AuthorityCheckOutcome("skipped_no_curated", [])
-    covered, labeled = status
+    covered, labeled, unknown = status
 
-    from cnequity.adapters.exchange.st_lists import (
-        fetch_exchange_names_with_status,
-        is_st_name,
-    )
+    designated = _session_board_st(config, trade_date)
+    if designated is None:
+        from cnequity.datasets.trading_status.exchange_names import (
+            fetch_exchange_names_with_status,
+            is_st_name,
+        )
 
-    exchange_result = fetch_exchange_names_with_status(config=config)
-    if exchange_result.failures:
-        # A comparison over one exchange cannot establish that the other
-        # exchange agrees. Persist the status, but do not turn a publisher
-        # outage into a data disagreement finding.
-        if not exchange_result.names:
-            return AuthorityCheckOutcome("unavailable", [])
-        return AuthorityCheckOutcome("skipped_partial", [])
-    names = exchange_result.names
-    if not names:
+        exchange_result = fetch_exchange_names_with_status(config=config)
+        if exchange_result.failures:
+            # A comparison over one exchange cannot establish that the other
+            # exchange agrees. Persist the status, but do not turn a publisher
+            # outage into a data disagreement finding.
+            if not exchange_result.names:
+                return AuthorityCheckOutcome("unavailable", [])
+            return AuthorityCheckOutcome("skipped_partial", [])
+        designated = {sym: is_st_name(name) for sym, name in exchange_result.names.items()}
+    if not designated:
         return AuthorityCheckOutcome("unavailable", [])
+
+    # A null label says "unknown" and contradicts nothing. Shanghai's board has
+    # no past session, so an init during market hours leaves the whole exchange
+    # unlabeled for the last closed one; that is a gap, not 80 wrong labels.
+    unlabeled = sorted(sym for sym in unknown if designated.get(sym))
+    gap = (
+        [
+            {
+                "dataset": "trading_status",
+                "severity": "warning",
+                "check": "st_labels_unknown",
+                "message": (
+                    f"{len(unlabeled)} name(s) the exchange designates ST have no ST label "
+                    f"on {trade_date.isoformat()}: no source stated it for that session"
+                ),
+                "trade_date": trade_date.isoformat(),
+                "designated_unlabeled": len(unlabeled),
+                "symbols": unlabeled[:_SAMPLE],
+            }
+        ]
+        if len(unlabeled) > ST_MAX_DISAGREEMENT
+        else []
+    )
 
     # Both directions are judged only on symbols both sides carry. Restricting
     # one side is not enough: SSE designates two names as ST that no quote feed
     # still lists, which would otherwise register as a permanent shortfall and
     # burn most of the tolerance before any real disagreement appeared.
-    shared = set(names) & covered
-    by_exchange = {sym for sym in shared if is_st_name(names[sym])}
+    shared = set(designated) & covered
+    by_exchange = {sym for sym in shared if designated[sym]}
     labeled_shared = labeled & shared
 
     missing = sorted(by_exchange - labeled_shared)
     extra = sorted(labeled_shared - by_exchange)
     total = len(missing) + len(extra)
     if total <= ST_MAX_DISAGREEMENT:
-        return AuthorityCheckOutcome("agreed", [])
+        return AuthorityCheckOutcome("skipped_partial" if gap else "agreed", gap)
 
     return AuthorityCheckOutcome(
         "disagreed",
         [
+            *gap,
             {
                 "dataset": "trading_status",
                 "severity": "error",
                 "check": "st_labels_vs_exchange",
                 "message": (
-                    f"ST labels disagree with the exchange listings on {trade_date.isoformat()}: "
+                    f"ST labels disagree with the exchange on {trade_date.isoformat()}: "
                     f"{len(missing)} designated ST by the exchange but not labeled, "
                     f"{len(extra)} labeled but not designated"
                 ),
@@ -238,7 +308,7 @@ def _st_labels_vs_exchange_outcome(config: Config, trade_date: date) -> Authorit
                 "designated_not_labeled": len(missing),
                 "labeled_not_designated": len(extra),
                 "symbols": (missing + extra)[:_SAMPLE],
-            }
+            },
         ],
     )
 
@@ -250,18 +320,16 @@ def st_labels_vs_exchange(config: Config, trade_date: date) -> list[dict]:
 
 def _curated_daily_bars(config: Config, trade_date: date) -> pl.DataFrame:
     """Curated bars for one session, one row per symbol."""
-    root = config.curated_root / "daily_bars"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "daily_bars"):
         return pl.DataFrame()
     out = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(
-                root,
-                partition_col="trade_date",
-                start=trade_date,
-                end=trade_date,
-            ),
+        scan_dataset(
+            config,
             "daily_bars",
+            partition_col="trade_date",
+            start=trade_date,
+            end=trade_date,
+            canonical="daily_bars",
         )
         .filter(pl.col("trade_date") == pl.lit(trade_date))
         .select("symbol", "trade_date", *_BAR_PRICE_FIELDS, *_BAR_TURNOVER_FIELDS)
@@ -325,7 +393,7 @@ def _daily_bars_vs_exchange_outcome(config: Config, trade_date: date) -> Authori
     if curated.is_empty():
         return AuthorityCheckOutcome("skipped_no_curated", [])
 
-    from cnequity.adapters.exchange.daily_quotes import fetch_exchange_daily_quotes
+    from cnequity.datasets.daily_bars.exchange import fetch_exchange_daily_quotes
 
     official = fetch_exchange_daily_quotes(trade_date, config=config)
     if official.is_empty:
@@ -359,7 +427,7 @@ def _daily_bars_vs_exchange_outcome(config: Config, trade_date: date) -> Authori
                 "check": "daily_bars_missing_vs_exchange",
                 "message": (
                     f"{len(symbols)} symbol(s) have an official {covered} close on "
-                    f"{trade_date.isoformat()} but no curated bar"
+                    f"{trade_date.isoformat()} but no published bar"
                 ),
                 "trade_date": trade_date.isoformat(),
                 "exchanges": covered,

@@ -44,6 +44,11 @@ class _ChainRun:
     source_outcomes: dict[str, dict] = field(default_factory=dict)
     empty_evidence: dict[str, set[str]] = field(default_factory=dict)
     exchange_complete: set[str] = field(default_factory=set)
+    no_trade_keys: set[tuple[str, date]] = field(default_factory=set)
+    published_keys: set[tuple[str, date]] = field(default_factory=set)
+    funds_requiring_proof: set[str] = field(default_factory=set)
+    #: Symbols the primary source answered for in this run (see the day-K stage).
+    primary_answered: frozenset[str] = frozenset()
 
     def pending_symbols(self) -> list[str]:
         """Symbols with a missing key the exchange did not already complete."""
@@ -95,15 +100,23 @@ def _stage_exchange_dayk(run: _ChainRun) -> None:
     # Then the exchange's own per-fund day k-line, for the sub-lot fund
     # sessions TDX cannot express and no bulk snapshot carries.
     dayk = gapfill._gapfill_fund_keys_via_exchange_dayk(
-        run.config, run.run_id, missing=run.missing_keys(), start=run.start, end=run.end
+        run.config,
+        run.run_id,
+        missing=run.missing_keys(),
+        start=run.start,
+        end=run.end,
+        primary_answered=run.primary_answered,
     )
     run.absorb(dayk)
+    run.no_trade_keys.update(dayk.get("no_trade_keys", ()))
+    run.published_keys.update(dayk.get("published_keys", ()))
+    run.funds_requiring_proof.update(dayk.get("funds_requiring_proof", ()))
 
 
 def _stage_sina(run: _ChainRun) -> None:
     # Sina is a bounded recent-tail request now. It remains skipped for the
     # partial-only path because the bulk/primary staging may already contain
-    # valid keys and EastMoney/THS below can filter exact missing pairs.
+    # valid keys and THS below can filter exact missing pairs.
     if not (run.require_complete and run.config.sources.get("sina", True)):
         return
     sina = sina_bars.fetch_bars_via_sina(
@@ -135,98 +148,6 @@ def _stage_sina(run: _ChainRun) -> None:
         )
 
 
-def _stage_eastmoney(run: _ChainRun) -> None:
-    import polars as pl
-
-    from cnequity.adapters.eastmoney.bars import fetch_daily_bars as fetch_em_kline
-    from cnequity.domain.schemas import data_version_for, with_provenance
-    from cnequity.quality.failover import failover_spec, write_backup_snapshot
-
-    config, start, end = run.config, run.start, run.end
-    pending = run.missing_keys()
-    pending_symbols = gapfill._research_first({symbol for symbol, _day in pending})
-    spec = failover_spec(config, "daily_bars")
-    if not (pending_symbols and spec is not None and config.sources.get(spec.backup, True)):
-        if pending_symbols:
-            run.source_outcomes["eastmoney"] = {"status": "disabled", "requests": 0}
-        return
-    diagnostics: dict = {}
-    df = fetch_em_kline(
-        pending_symbols,
-        start,
-        end,
-        config=config,
-        timeout_sec=8.0,
-        diagnostics=diagnostics,
-    )
-    run.rows_read += df.height
-    run.note_empty(diagnostics.get("empty_symbols") or [], "eastmoney")
-    failures = diagnostics.get("failed_symbols") or {}
-    if df.is_empty():
-        status = "failed" if failures else "empty"
-        written = 0
-    else:
-        wanted = pl.DataFrame(
-            {
-                "symbol": [symbol for symbol, _day in sorted(pending)],
-                "trade_date": [day for _symbol, day in sorted(pending)],
-            },
-            schema={"symbol": pl.Utf8, "trade_date": pl.Date},
-        )
-        gap_df = df.join(wanted, on=["symbol", "trade_date"], how="inner")
-        snapshot = with_provenance(
-            df,
-            source=spec.backup,
-            data_version=data_version_for("daily_bars"),
-        )
-        write_backup_snapshot(
-            config,
-            "daily_bars",
-            snapshot,
-            run_id=run.run_id,
-            batch_id="em-kline-snapshot",
-            source=spec.backup,
-            trade_date=end,
-        )
-        written = gapfill._stage_daily_gap_batch(
-            config,
-            run.run_id,
-            batch_id="em-kline-gapfill",
-            source=spec.backup,
-            frame=gap_df,
-            symbols=pending_symbols,
-            start=start,
-            end=end,
-        )
-        run.rows_written += written
-        status = "success" if written else "partial"
-    routes = (diagnostics.get("route_outcomes") or {}).values()
-    run.source_outcomes["eastmoney"] = {
-        "status": status,
-        "requests": len(pending_symbols),
-        "rows": df.height,
-        "rows_written": written,
-        "empty_symbols": len(diagnostics.get("empty_symbols") or []),
-        "failed_symbols": len(failures),
-        "failure_reasons": dict(sorted(failures.items())),
-        "proxy_failed": sum(bool(route.get("proxy_failed")) for route in routes),
-        "direct_failed": sum(bool(route.get("direct_failed")) for route in routes),
-        "direct_succeeded": sum(bool(route.get("direct_succeeded")) for route in routes),
-    }
-    run.findings.append(
-        {
-            "dataset": "daily_bars",
-            "severity": "warning" if status != "success" else "info",
-            "check": "daily_bars_eastmoney_gapfill",
-            "message": (
-                f"EastMoney historical fallback wrote {written} row(s) for "
-                f"{len(pending_symbols)} remaining symbol(s); status={status}"
-            ),
-            **run.source_outcomes["eastmoney"],
-        }
-    )
-
-
 def _stage_ths(run: _ChainRun) -> None:
     ths = gapfill._gapfill_missing_keys_via_ths(
         run.config,
@@ -239,10 +160,9 @@ def _stage_ths(run: _ChainRun) -> None:
 
 
 def _stage_baostock(run: _ChainRun) -> None:
-    # Everything above can be unavailable at once — EastMoney's history host is
-    # unreachable from some egress, THS can be disabled, and the exchange
-    # publishes per session rather than per symbol. Reaching a fourth vendor in
-    # its own failure domain is what keeps the run from ending on "unknown"
+    # Everything above can be unavailable at once — Sina rate-limits, THS can
+    # be disabled, and the exchange publishes per session rather than per
+    # symbol. Reaching another vendor in its own failure domain is what keeps the run from ending on "unknown"
     # when the answer was obtainable; it costs nothing when the chain already
     # resolved everything, because it is only handed what is still missing.
     baostock = gapfill._gapfill_missing_keys_via_baostock(
@@ -260,7 +180,6 @@ MULTIDAY_GAPFILL_CHAIN: tuple[GapFillStage, ...] = (
     GapFillStage("exchange", "exchange", _stage_exchange),
     GapFillStage("exchange_dayk", "exchange", _stage_exchange_dayk, settles_early=True),
     GapFillStage("sina", "sina", _stage_sina),
-    GapFillStage("eastmoney", "eastmoney", _stage_eastmoney),
     GapFillStage("ths", "ths", _stage_ths),
     GapFillStage("baostock", "baostock", _stage_baostock),
 )
@@ -274,8 +193,13 @@ def _gapfill_multiday_via_kline(
     start: date,
     end: date,
     require_complete: bool = True,
+    primary_answered: frozenset[str] = frozenset(),
 ) -> dict:
-    """Fill exact missing keys through the bounded multi-source route chain."""
+    """Fill exact missing keys through the bounded multi-source route chain.
+
+    *primary_answered*: the symbols whose rows the primary source served in
+    this run, so a session it left out is its answer, not a failure.
+    """
     import polars as pl
 
     from cnequity.storage import StagingWriter
@@ -306,7 +230,7 @@ def _gapfill_multiday_via_kline(
         return set(zip(keys["symbol"].to_list(), keys["trade_date"].to_list(), strict=True))
 
     def missing_keys() -> set[tuple[str, date]]:
-        return expected_keys - staged_keys()
+        return expected_keys - staged_keys() - run.no_trade_keys - run.published_keys
 
     run = _ChainRun(
         config=config,
@@ -316,6 +240,7 @@ def _gapfill_multiday_via_kline(
         requested=requested,
         require_complete=require_complete,
         missing_keys=missing_keys,
+        primary_answered=frozenset(primary_answered),
     )
     for stage in MULTIDAY_GAPFILL_CHAIN:
         stage.run(run)
@@ -327,6 +252,7 @@ def _gapfill_multiday_via_kline(
                 "rows_written": run.rows_written,
                 "filled": bool(run.rows_written),
                 "complete": True,
+                **({"no_trade_keys": run.no_trade_keys} if run.no_trade_keys else {}),
                 "audit_findings": run.findings,
                 "source_outcomes": run.source_outcomes,
             }
@@ -366,6 +292,7 @@ def _gapfill_multiday_via_kline(
         symbol
         for symbol, sources in empty_evidence.items()
         if len(sources) >= 2
+        and symbol not in run.funds_requiring_proof
         and not any(key[0] == symbol for key in observed)
         and all((symbol, session) in remaining for session in sessions)
     }
@@ -447,6 +374,7 @@ def _gapfill_multiday_via_kline(
         "rows_written": rows_written,
         "filled": bool(rows_written) or bool(expected_no_data),
         "complete": not unresolved,
+        **({"no_trade_keys": run.no_trade_keys} if run.no_trade_keys else {}),
         "expected_no_data_symbols": sorted(expected_no_data),
         "audit_findings": findings,
         "source_outcomes": source_outcomes,
@@ -476,8 +404,8 @@ def _quarantine_probe_placeholders(
     """
     from uuid import uuid4
 
-    from cnequity.storage.atomic import write_parquet_atomic
     from cnequity.storage.parquet import StagingWriter
+    from equitylake_core.files import write_parquet_atomic
 
     writer = StagingWriter(config.staging_root)
     window = (
@@ -531,17 +459,28 @@ def _quarantine_probe_placeholders(
     return placeholders
 
 
-def _reject_preopen_placeholder(config: Config, run_id: str, trade_date: date) -> None:
+def _reject_preopen_placeholder(
+    config: Config, run_id: str, trade_date: date, *, today: date | None = None
+) -> None:
     """Fail the step if the freshest staged day is mostly pre-open placeholders.
 
     Checked against staging, before compact promotes anything, so a mis-timed
     run stays quarantined in staging instead of overwriting a good curated
     partition. `by_date` semantics mean the fix is simply to re-run after the
     close, which a failed step invites rather than hides.
+
+    Only a session of the current Shanghai day can have been captured before
+    it opened. An earlier day's flat zero-volume bars are what the vendor
+    holds for it (1992-02-25 answers that way for its few listed shares), so
+    a backfill ending there is never judged.
     """
     import polars as pl
 
+    from cnequity.domain.market_time import shanghai_today
     from cnequity.storage import StagingWriter
+
+    if trade_date < (today or shanghai_today()):
+        return
 
     files = StagingWriter(config.staging_root).list_run_files("daily_bars", run_id)
     if not files:

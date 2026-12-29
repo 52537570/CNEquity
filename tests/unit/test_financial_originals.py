@@ -5,18 +5,18 @@ from datetime import date, datetime, timezone
 import polars as pl
 import pytest
 from pypdf import PdfWriter
+from tests.catalog_seed import commit_tree, publish_folders, revision_rows
 
-from cnequity.adapters.cninfo.financial_originals import (
+from cnequity.config import Config
+from cnequity.datasets.financial_statement_items.cninfo_originals import (
     original_annual_notice,
     original_report_notice,
     parse_annual_text,
     parse_report_text,
 )
-from cnequity.config import Config
-from cnequity.domain.canonical import dedupe_by_primary_key
+from cnequity.domain.canonical import dedupe_by_primary_key, pit_canonical_rows
 from cnequity.domain.pit import classify_pit_rows
 from cnequity.domain.schemas import DATASET_SCHEMAS
-from cnequity.storage.atomic import write_json_atomic
 from cnequity.storage.raw_archive import RawPayloadArchive
 from cnequity.storage.repairs.financial_originals import (
     DATASET,
@@ -27,6 +27,7 @@ from cnequity.storage.repairs.financial_originals import (
     repair_financial_originals,
 )
 from cnequity.storage.revisions import RevisionStore
+from equitylake_core.files import write_json_atomic
 
 TEXT = """公司代码：600519 公司简称：sample
 2016年年度报告
@@ -85,6 +86,44 @@ def test_only_current_consolidated_values_and_explicit_units():
         )
 
 
+def test_operating_income_is_a_separate_current_consolidated_line():
+    text = TEXT.replace(
+        "一、营业总收入 1 20.00 19.00",
+        "一、营业总收入 1 20.00 19.00\n其中：营业收入 1 17.50 16.00\n其中：营业成本 1 12.00 11.00",
+    ).replace("母公司利润表", "母公司利润表\n营业收入 999.00 998.00")
+    values = {r["item_code"]: r["item_value"] for r in parse_annual_text(text, "600519.SH", 2016)}
+    assert values["revenue"] == 20
+    assert values["operate_income"] == 17.5
+    assert values["operating_cost"] == 12
+    assert values["total_assets"] == 100
+    for incomplete in (
+        TEXT,
+        text.replace("17.50 16.00", "16.00"),
+        TEXT.replace("营业总收入", "营业收入"),
+    ):
+        assert "operate_income" not in {
+            row["item_code"] for row in parse_annual_text(incomplete, "600519.SH", 2016)
+        }
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        ("项目 2016 年 12 月 31 日 2016 年 1 月 1 日", True),
+        ("资产 附注 2016年12月31日 2016年01月01日", True),
+        ("项目 2016年1月1日 2016年12月31日", False),
+        ("项目 2016年12月31日 2016年6月30日", False),
+        ("项目 2016年12月31日 2016年1月1日 其他", False),
+    ],
+)
+def test_annual_closing_and_opening_balance_columns(header, expected):
+    text = TEXT.replace("项目 附注 期末余额 期初余额", header)
+    rows = parse_annual_text(text, "600519.SH", 2016)
+    assert [r["item_value"] for r in rows if r["item_code"] == "total_assets"] == (
+        [100] if expected else []
+    )
+
+
 def test_pdf_padding_does_not_hide_headers_or_change_cells():
     padded = "\n".join(" " * 10000 + line.replace(" ", " " * 1000) for line in TEXT.splitlines())
     assert parse_annual_text(padded, "600519.SH", 2016) == parse_annual_text(
@@ -99,6 +138,21 @@ def test_primary_book_currency_declaration_is_not_functional_currency():
     assert parse_annual_text(text, "600519.SH", 2016) == parse_annual_text(TEXT, "600519.SH", 2016)
     with pytest.raises(ValueError):
         parse_annual_text(text.replace("人民币元", "美元"), "600519.SH", 2016)
+
+
+def test_numbered_annual_statements_and_explicit_presentation_currency():
+    text = TEXT.replace("单位：元 币种：人民币", "单位：元")
+    text = text.replace("合并资产负债表", "（一）合并资产负债表").replace(
+        "母公司资产负债表", "（二）母公司资产负债表"
+    )
+    rows = parse_annual_text(
+        text + "本公司以港币为记账本位币。本财务报表以人民币列示。", "600519.SH", 2016
+    )
+    assert [r["item_value"] for r in rows if r["item_code"] == "total_assets"] == [100]
+    with pytest.raises(ValueError):
+        parse_annual_text(
+            text + "本公司以人民币为记账本位币。风险敞口以人民币列示。", "600519.SH", 2016
+        )
 
 
 def test_glossary_currency_definition_applies_only_to_the_named_unit():
@@ -133,7 +187,7 @@ def test_ambiguous_or_out_of_glossary_currency_is_not_assumed(glossary):
 
 
 def test_invalid_pdf_layout_does_not_abort_the_market_batch(monkeypatch):
-    from cnequity.adapters.cninfo import financial_originals as module
+    from cnequity.datasets.financial_statement_items import cninfo_originals as module
 
     class Page:
         def get(self, key):
@@ -153,7 +207,7 @@ def test_invalid_pdf_layout_does_not_abort_the_market_batch(monkeypatch):
 def test_missing_crypto_dependency_is_an_isolated_report_failure(monkeypatch):
     from pypdf.errors import DependencyError
 
-    from cnequity.adapters.cninfo import financial_originals as module
+    from cnequity.datasets.financial_statement_items import cninfo_originals as module
 
     def reader(*args):
         raise DependencyError("AES requires cryptography")
@@ -164,7 +218,7 @@ def test_missing_crypto_dependency_is_an_isolated_report_failure(monkeypatch):
 
 
 def test_public_aes_pdf_with_empty_password_reaches_identity_validation():
-    from cnequity.adapters.cninfo.financial_originals import parse_annual_pdf
+    from cnequity.datasets.financial_statement_items.cninfo_originals import parse_annual_pdf
 
     writer = PdfWriter()
     writer.add_blank_page(width=100, height=100)
@@ -489,7 +543,7 @@ def test_quarterly_archive_publication_is_separate_from_annual_batches(tmp_path,
     )
     assert result["applied"] and result["rows"] == 6
     store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root)
-    rows = pl.read_parquet(list(store.current_root(DATASET).rglob("*.parquet")))
+    rows = revision_rows(store, DATASET)
     assert rows["report_period"].unique().to_list() == ["2016Q3"]
     assert rows["announce_date"].unique().to_list() == [date(2016, 10, 29)]
     assert rows.filter(pl.col("item_code") == "revenue")["item_value"][0] == 20
@@ -555,7 +609,7 @@ def test_issuer_archive_reads_partial_last_page_and_rejects_false_coverage(tmp_p
         )
 
 
-def test_append_original_with_current_observation_and_archive_replay(tmp_path, monkeypatch):
+def test_append_original_with_current_observation_and_archive_replay(tmp_path, monkeypatch, settle):
     cfg = Config(data_root=tmp_path / "lake")
     root = cfg.curated_root / DATASET / "report_period=2016Q4"
     root.mkdir(parents=True)
@@ -578,14 +632,15 @@ def test_append_original_with_current_observation_and_archive_replay(tmp_path, m
     )
     old.write_parquet(path)
     store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root)
-    store.commit(
+    commit_tree(
+        store,
         DATASET,
         run_id="seed",
         changed_files=[path],
         schema_version=1,
         contract_fingerprint="fixture",
     )
-    previous = store.current_root(DATASET)
+    previous = store.revision_id(DATASET)
     archive = RawPayloadArchive(cfg.meta_root, enabled=True, datasets=[DATASET])
     query = archive.archive(
         DATASET,
@@ -618,14 +673,33 @@ def test_append_original_with_current_observation_and_archive_replay(tmp_path, m
         "cnequity.storage.repairs.financial_originals.parse_annual_pdf",
         lambda *a: parse_annual_text(TEXT, "600519.SH", 2016),
     )
+    settle(cfg)
     preview = repair_financial_originals(cfg, symbols=["600519.SH"], start_year=2016, end_year=2016)
     assert preview["rows"] == 6 and not preview["applied"]
     result = repair_financial_originals(
         cfg, symbols=["600519.SH"], start_year=2016, end_year=2016, apply=True
     )
     assert result["applied"] and result["revision"] == 2
-    current = pl.read_parquet(list(store.current_root(DATASET).rglob("*.parquet")))
+    current = revision_rows(store, DATASET)
     original = current.filter(pl.col("source") == "cninfo_original")
+    assert original["consolidation"].unique().to_list() == ["consolidated"]
+    assert original["vintage_kind"].unique().to_list() == ["original"]
+    assert original["evidence"].unique().to_list() == [3]
+    # A v2 F10 copy can have a restated amount and be fetched more recently.
+    # Even a history read must prefer the original on this disclosure date.
+    rebuilt = original.with_columns(
+        source=pl.lit("eastmoney_f10"),
+        data_version=pl.lit("v2"),
+        vintage_kind=pl.lit("reconstructed"),
+        evidence=pl.lit(1, dtype=pl.Int8),
+        item_value=pl.col("item_value") + 1,
+        observed_at=pl.col("observed_at") + pl.duration(days=1),
+        fetched_at=pl.col("fetched_at") + pl.duration(days=1),
+    )
+    for history in (False, True):
+        copies = pl.concat([original, rebuilt])
+        selected = pit_canonical_rows(copies, DATASET, history=history)
+        assert selected.sort("item_code").equals(original.sort("item_code"))
     assert original["observed_at"].min().year >= 2026
     assert original["announce_date"].unique().to_list() == [date(2017, 4, 15)]
     assert classify_pit_rows(
@@ -633,12 +707,12 @@ def test_append_original_with_current_observation_and_archive_replay(tmp_path, m
     ).is_empty()
     best = classify_pit_rows(original, DATASET, as_of=date(2017, 4, 16), pit_mode="best_effort")
     assert best.height == 6 and not best["pit_is_exact"].any()
-    assert pl.read_parquet(list(previous.rglob("*.parquet")))["item_value"].to_list() == [110]
+    assert revision_rows(store, DATASET, previous)["item_value"].to_list() == [110]
     replay = repair_financial_originals(
         cfg, symbols=["600519.SH"], start_year=2016, end_year=2016, reparse=True, apply=True
     )
     assert not replay["applied"] and replay["rows"] == 0 and replay["reports_parsed"] == 1
-    after = pl.read_parquet(list(store.current_root(DATASET).rglob("*.parquet")))
+    after = revision_rows(store, DATASET)
     assert after.equals(current)
     # Later reconstructed fetches cannot replace this original-date fact.
     later = old.with_columns(pl.lit(datetime(2027, 1, 1, tzinfo=timezone.utc)).alias("fetched_at"))
@@ -661,6 +735,7 @@ def test_append_original_with_current_observation_and_archive_replay(tmp_path, m
         ],
         schema=DATASET_SCHEMAS["instruments"],
     ).write_parquet(instruments / "part-0.parquet")
+    publish_folders(cfg, "instruments")
     assert (
         repair_financial_originals(cfg, all_stocks=True, start_year=2016, end_year=2016)[
             "reports_selected"
@@ -878,6 +953,26 @@ def test_enumerated_glossary_units_bind_exact_ordered_pair(unit, scale, meaning)
 @pytest.mark.parametrize(
     "definition",
     [
+        "元、万元、亿元 指 人民币元、人民币万元、人民币亿元",
+        "元/万元/亿元 指 人民币元/万元/亿元",
+        "元，万元，亿元 指 人民币元，人民币万元，人民币亿元",
+        "元、千元、万元、亿元 指 人民币元、千元、万元、亿元",
+    ],
+)
+def test_combined_unit_glossary_requires_aligned_currency_and_scale(definition):
+    glossary = f"释 义\n{definition}\n第二节 公司简介\n"
+    text = TEXT.replace("单位：元 币种：人民币", "单位：万元")
+    rows = parse_annual_text(glossary + text, "600519.SH", 2016)
+    assert {r["item_code"]: r["item_value"] for r in rows}["total_assets"] == 1000000
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "元、万元、亿元 指 人民币元、亿元、万元",
+        "元/万元/亿元 指 人民币元/美元万元/人民币亿元",
+        "元、万元/亿元 指 人民币元、万元/亿元",
+        "元、万元、亿元 指 人民币元、万元、亿元\n元 指 美元",
         "元、万元 指 美元元、万元",
         "元、万元 指 人民币万元、元",
         "元、万元 指 人民币元、美元万元",
@@ -912,4 +1007,42 @@ def test_a_label_wrapped_inside_its_bracket_takes_its_tail_from_the_next_line():
     )
     assert "total_equity" not in {
         r["item_code"] for r in parse_annual_text(other, "600519.SH", 2016)
+    }
+
+
+@pytest.mark.parametrize("ref", ["注释32", "七-59", "附注七、61", "七、（六十一）", "七、(59)"])
+def test_numbered_annual_notes_do_not_hide_operating_rows(ref):
+    text = TEXT.replace(
+        "一、营业总收入 1 20.00 19.00",
+        f"一、营业总收入 {ref} 20.00 19.00\n其中：营业收入 {ref} 17.50 16.00\n"
+        f"其中：营业成本 {ref} 12.00 11.00\n其他营业收入 {ref} 5.00 3.00",
+    )
+    items = {r["item_code"]: r["item_value"] for r in parse_annual_text(text, "600519.SH", 2016)}
+    assert (items["revenue"], items["operate_income"], items["operating_cost"]) == (20, 17.5, 12)
+
+
+def test_currency_translation_policy_needs_matching_functional_and_reporting_currency():
+    text = TEXT.replace("单位：元 币种：人民币", "单位：元")
+    policy = "境外经营的外币财务报表按以下方法折算为人民币报表：资产负债表中的资产和负债"
+    functional = "本公司以人民币为记账本位币。"
+    for extra in (functional, policy, functional + policy.replace("人民币报表", "美元报表")):
+        with pytest.raises(ValueError):
+            parse_annual_text(text + extra, "600519.SH", 2016)
+    for extra in (functional + policy, "释义\n元 指 元人民币\n第二节 公司简介\n"):
+        parsed = parse_annual_text(extra + "\n" + text, "600519.SH", 2016)
+        assert any(r["item_code"] == "total_assets" and r["item_value"] == 100 for r in parsed)
+
+
+def test_opening_adjustment_table_cannot_rescale_year_end_assets():
+    transition = (
+        "2016 年年度报告\n合并资产负债表\n调整数\n项目 上年年末余额 年初余额 重分类 重新计量 合计\n"
+        "单位：万元 币种：人民币\n预收款项 3.00 2.00 1.00 1.00\n"
+    )
+    text = TEXT.replace("合并资产负债表", transition + "合并资产负债表", 1)
+    values = {r["item_code"]: r["item_value"] for r in parse_annual_text(text, "600519.SH", 2016)}
+    assert values["total_assets"] == 100
+    assert values["total_liabilities"] == 40
+    without_primary = text.replace("合并资产负债表\n2016年", "2016年")
+    assert "total_assets" not in {
+        r["item_code"] for r in parse_annual_text(without_primary, "600519.SH", 2016)
     }

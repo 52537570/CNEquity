@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import time
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -27,6 +28,10 @@ class FakeBackend:
         self.enabled = False
         self.calls = []
         self.failure = False
+        self.argv = [os.path.abspath(sys.executable), "-m", "cnequity.serve.ops.scheduled"]
+
+    def use_python(self, python):
+        self.argv = [python, *self.argv[1:]]
 
     def observe(self):
         return {
@@ -39,7 +44,7 @@ class FakeBackend:
         }
 
     def render(self):
-        return "ISOLATED TIMER"
+        return "ISOLATED TIMER " + self.argv[0]
 
     def apply(self, enabled, artifact):
         self.calls.append((enabled, artifact))
@@ -56,6 +61,23 @@ def scheduler(config, monkeypatch):
 
 def preview(service, daily=True, stale=True):
     return service.preview(daily=daily, stale=stale, daily_run_at="18:10", stale_run_at="21:30")
+
+
+def test_unconfirmed_timer_is_removed(scheduler, monkeypatch):
+    plan = preview(scheduler)
+    original = scheduler.backend.observe
+
+    def observe():
+        seen = original()
+        if scheduler.backend.enabled:
+            return {**seen, "active": False, "matches": False, "state": "enabled=false"}
+        return seen
+
+    monkeypatch.setattr(scheduler.backend, "observe", observe)
+    with pytest.raises(OpsError, match="confirmed active|未能确认|paused|暂停"):
+        scheduler.apply(plan["token"], acknowledged=True, requested_by="test")
+    assert scheduler.backend.calls[-1][0] is False
+    assert scheduler.backend.enabled is False
 
 
 def test_enable_pause_and_preserve_config(scheduler):
@@ -76,6 +98,23 @@ def test_enable_pause_and_preserve_config(scheduler):
     result = scheduler.apply(plan["token"], acknowledged=True, requested_by="test")
     assert not result["enabled"] and not result["daily"]
     assert scheduler.backend.calls[-1] == (False, "")
+
+
+@pytest.mark.usefixtures("chinese_output")
+def test_enabling_from_a_checkout_replaces_the_timer_with_a_pinned_python(scheduler, monkeypatch):
+    scheduler.apply(preview(scheduler)["token"], acknowledged=True, requested_by="test")
+    here = scheduler.backend.argv[0]
+    assert scheduler.backend.calls == [(True, "ISOLATED TIMER " + here)]
+    monkeypatch.setattr(
+        "cnequity.ops.scheduler_backend.scheduled_python", lambda: "/pins/abc/bin/python"
+    )
+    scheduler.apply(preview(scheduler)["token"], acknowledged=True, requested_by="test")
+    # The old command is taken away before the pinned one goes in.
+    assert scheduler.backend.calls[1:] == [
+        (False, ""),
+        (True, "ISOLATED TIMER /pins/abc/bin/python"),
+    ]
+    assert scheduler.backend.argv[0] == "/pins/abc/bin/python"
 
 
 @pytest.mark.usefixtures("chinese_output")
@@ -164,24 +203,6 @@ def test_renamed_lake_or_other_config_cannot_be_taken_over(scheduler):
         scheduler.home()
 
 
-def test_timer_main_restores_shared_scheduler_lock_directory(config, monkeypatch):
-    from cnequity.serve.ops.scheduled import main
-
-    root = Path(config.data_root) / "shared-locks"
-    monkeypatch.setattr(
-        "sys.argv",
-        ["scheduled", "--config", str(config.config_path), "--scheduler-lock-dir", str(root)],
-    )
-    seen = []
-    monkeypatch.setattr(
-        "cnequity.serve.ops.scheduled.tick",
-        lambda _config: seen.append(os.environ["CNE_SCHEDULER_LOCK_DIR"]) or {"status": "idle"},
-    )
-    monkeypatch.setenv("CNE_SCHEDULER_LOCK_DIR", "old-value")
-    assert main() == 0
-    assert seen == [str(root)]
-
-
 @pytest.mark.parametrize(
     "text",
     [
@@ -194,6 +215,16 @@ def test_time_edits_preserve_semantics_and_comments(text):
     result = edit_times(text, "18:10", "21:30")
     assert '"18:10"' in result and '"21:30"' in result
     assert "# keep this" in result if "# keep this" in text else True
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_time_edits_leave_every_other_byte_alone(newline):
+    text = newline.join(
+        ["[job.daily]", 'run_at = "17:30"', "", "[job.stale]", 'run_at = "21:00"  # late', ""]
+    )
+    result = edit_times(text, "18:10", "21:30")
+    assert result == text.replace("17:30", "18:10").replace("21:00", "21:30")
+    assert edit_times(result, "18:10", "21:30") == result
 
 
 @pytest.mark.usefixtures("chinese_output")
@@ -292,30 +323,72 @@ def test_tick_claims_under_child_lock_and_rejects_duplicate_or_pause(scheduler, 
     assert tick(config)["status"] == "idle"
 
 
-def _wait_until_released(config, seconds: float = 20.0) -> None:
-    """Wait until the finished child has also released the slot and scheduler locks.
+def test_idle_tick_reports_the_versions_that_ran(scheduler, monkeypatch):
+    versions = {"cnequity": "0.30.0@abcdef123456", "equitylake-core": "0.3.4"}
+    monkeypatch.setattr("cnequity.ops.scheduled.code_versions", lambda: versions)
+    report = tick(scheduler.config)
+    assert report["status"] == "idle"
+    assert scheduler.home()["last_tick"]["code"] == versions
 
-    A job writes its final record a moment before its process exits and the
-    kernel drops its locks. A tick in that window correctly answers "waiting",
-    and the real scheduler simply starts the next job one tick later; a test
-    that ticks straight after the record turns terminal must wait out the same
-    window instead of racing it.
-    """
-    from cnequity.file_lock import is_locked
-    from cnequity.serve.ops.preflight import scheduler_blockers
-    from cnequity.serve.ops.records import slot_path
 
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline and (
-        is_locked(slot_path(config)) or scheduler_blockers(config, "lake-write")
-    ):
-        time.sleep(0.05)
+def test_an_offline_check_leaves_network_jobs_due_and_still_backs_up(
+    scheduler, monkeypatch, tmp_path
+):
+    config = scheduler.config
+    config.events_groups["wire"] = ["flash_news_wire"]
+    session = date(2026, 9, 30)
+    atomic_write(
+        state_dir(config) / "settings.json",
+        {
+            "config_path": str(scheduler.path),
+            "daily": True,
+            "stale": True,
+            "backup": True,
+            "backup_run_at": "21:00",
+            "backup_datasets": ["daily_bars"],
+            "backup_root": str(tmp_path / "backups"),
+            "events": True,
+            "events_group": "wire",
+        },
+    )
+    monkeypatch.setattr("cnequity.ops.scheduled.pending_session", lambda *_args: session)
+    monkeypatch.setattr("cnequity.ops.scheduled.pending_full_audit", lambda *_args: None)
+    monkeypatch.setattr("cnequity.ops.scheduled.events_due", lambda *_args: True)
+    backups: list[date | None] = [None]
+    monkeypatch.setattr("cnequity.ops.scheduled.backup_session", lambda *_args: backups[0])
+    lookups = []
+    monkeypatch.setattr("cnequity.sources.network.offline", lambda: lookups.append(1) or True)
+    monkeypatch.setattr(
+        "cnequity.ops.scheduled.OpsService.preview",
+        lambda *_args: {"preview_id": "p", "launch_token": "t", "acknowledgements": []},
+    )
+    started = []
+    monkeypatch.setattr(
+        "cnequity.ops.scheduled.OpsService.start",
+        lambda self, *_args, scheduled, **_kwargs: (
+            started.append(scheduled["job"]) or {"job_id": "job"}
+        ),
+    )
+
+    report = tick(config)
+    assert (report["status"], report["jobs"], started) == ("offline", [], [])
+    assert len(lookups) == 1
+    assert not marker_path(config.meta_root, "daily", session).exists()
+
+    backups[0] = session
+    assert tick(config)["status"] == "started"
+    assert started == ["backup"]
+
+    backups[0] = None
+    started.clear()
+    monkeypatch.setattr("cnequity.sources.network.offline", lambda: False)
+    tick(config)
+    assert started == ["daily", "maintain", "stale", "events"]
 
 
 def test_real_timer_child_logs_and_marks_once_without_web(scheduler, monkeypatch):
     # Freeze the exchange window in both parent and a real subprocess. No
     # production clock override or native scheduler installation is needed.
-    import subprocess
 
     class FrozenDateTime(datetime):
         @classmethod
@@ -323,24 +396,21 @@ def test_real_timer_child_logs_and_marks_once_without_web(scheduler, monkeypatch
             return datetime(2026, 9, 30, 14, tzinfo=timezone.utc).astimezone(tz)
 
     monkeypatch.setattr("cnequity.orchestrator.run_window.datetime", FrozenDateTime)
-    real_popen = subprocess.Popen
-    script = (
-        "import sys; from datetime import datetime, timezone; "
-        "from pathlib import Path; import cnequity.orchestrator.run_window as window; "
-        "window.datetime=type('Frozen', (datetime,), "
-        "{'now': classmethod(lambda cls, tz=None: datetime(2026,9,30,14,tzinfo=timezone.utc).astimezone(tz))}); "
-        "from cnequity.serve.ops.job import execute; execute(Path(sys.argv[1]))"
+    from executor_thread import executor_in_thread, frozen_worker
+
+    executor_in_thread(
+        monkeypatch,
+        frozen_worker(
+            "from datetime import datetime, timezone; "
+            "import cnequity.orchestrator.run_window as window; "
+            "window.datetime=type('Frozen', (datetime,), "
+            "{'now': classmethod(lambda cls, tz=None: datetime(2026,9,30,14,tzinfo=timezone.utc).astimezone(tz))})"
+        ),
     )
-
-    def spawn(argv, **kwargs):
-        if argv[1:3] == ["-m", "cnequity.ops.job"]:
-            argv = [argv[0], "-c", script, argv[-1]]
-        return real_popen(argv, **kwargs)
-
-    monkeypatch.setattr("cnequity.serve.ops.runner.subprocess.Popen", spawn)
     config = scheduler.config
     path = scheduler.path
     text = edit_times(path.read_text(), "00:00", "00:00")
+    text += "\n[job.maintenance]\nfull_audit_weekday = 0\n"
     path.write_text(text)
     config = load_config(path)
     atomic_write(
@@ -351,7 +421,7 @@ def test_real_timer_child_logs_and_marks_once_without_web(scheduler, monkeypatch
     monkeypatch.setenv("CNE_OPS_STUB_MODE", "unicode")
     tests = str(Path(__file__).resolve().parents[1])
     monkeypatch.setenv("PYTHONPATH", tests + os.pathsep + os.environ.get("PYTHONPATH", ""))
-    from cnequity.orchestrator.run_window import pending_session
+    from cnequity.orchestrator.run_window import job_attempts, pending_session
     from cnequity.serve.ops.runner import OpsService
 
     session = pending_session(config, "daily")
@@ -362,7 +432,7 @@ def test_real_timer_child_logs_and_marks_once_without_web(scheduler, monkeypatch
     job = report["jobs"][0]
     deadline = time.monotonic() + 20
     while (
-        service.get_job(job["job_id"])["state"] in {"starting", "running"}
+        service.get_job(job["job_id"])["state"] in {"queued", "running"}
         and time.monotonic() < deadline
     ):
         time.sleep(0.05)
@@ -371,30 +441,24 @@ def test_real_timer_child_logs_and_marks_once_without_web(scheduler, monkeypatch
     assert record["scheduled"] == {"job": "daily", "session": session.isoformat()}
     assert "中文" in Path(record["logs"]["err"]).read_text(encoding="utf-8")
     assert marker_path(config.meta_root, "daily", session).exists()
-    # Maintenance follows the day's run before the catch-up gets its turn.
-    _wait_until_released(config)
+    # Once the day's run is done, maintenance and the catch-up are both due;
+    # one tick queues both, and the catch-up waits behind maintenance.
     after = tick(config)
-    assert after["jobs"][0]["job"] == "maintain", after
-    deadline = time.monotonic() + 20
-    while (
-        service.get_job(after["jobs"][0]["job_id"])["state"] in {"starting", "running"}
-        and time.monotonic() < deadline
-    ):
+    assert [job["job"] for job in after["jobs"]] == ["maintain", "stale"], after
+    ended = {}
+    deadline = time.monotonic() + 40
+    while len(ended) < 2 and time.monotonic() < deadline:
+        for job in after["jobs"]:
+            shown = service.get_job(job["job_id"])
+            if shown["state"] not in {"queued", "running"}:
+                ended.setdefault(job["job"], shown)
         time.sleep(0.05)
-    assert service.get_job(after["jobs"][0]["job_id"])["state"] == "complete"
+    assert ended["maintain"]["state"] == "complete", ended
+    assert ended["stale"]["state"] == "succeeded", ended
+    assert ended["maintain"]["finished_at"] <= ended["stale"]["started_at"]
     assert marker_path(config.meta_root, "maintain", session).exists()
-    _wait_until_released(config)
-    late = tick(config)
-    assert late["jobs"][0]["job"] == "stale", late
-    deadline = time.monotonic() + 20
-    while (
-        service.get_job(late["jobs"][0]["job_id"])["state"] in {"starting", "running"}
-        and time.monotonic() < deadline
-    ):
-        time.sleep(0.05)
-    assert service.get_job(late["jobs"][0]["job_id"])["state"] == "succeeded"
-    assert marker_path(config.meta_root, "stale", session).exists()
-    _wait_until_released(config)
+    # One start is recorded; the session is done once a later check finds nothing missing.
+    assert len(job_attempts(config.meta_root, "stale", session)) == 1
     assert tick(config)["status"] in {"idle", "waiting"}
     assert read_record(state_dir(config) / "last_tick.json")["status"] in {"idle", "waiting"}
 

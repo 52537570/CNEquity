@@ -8,34 +8,36 @@ from datetime import date
 
 import polars as pl
 
-from cnequity.adapters.cni.index_constituents_history import (
+from cnequity.config import Config
+from cnequity.datasets import eastmoney_reports
+from cnequity.datasets.index_constituents.cni_history import (
     CNI_BACKFILL_INDICES,
     expand_cni_constituents_as_of,
     fetch_cni_index_adjustments,
 )
-from cnequity.adapters.eastmoney.index_constituents import fetch_index_constituents
-from cnequity.adapters.eastmoney.industry import fetch_industry_members
-from cnequity.adapters.eastmoney.sectors import fetch_sector_members
-from cnequity.adapters.sw.industry_history import (
+from cnequity.datasets.index_constituents.eastmoney import fetch_index_constituents
+from cnequity.datasets.industry_members.sw import (
     expand_sw_industry_as_of,
     fetch_sw_industry_intervals,
 )
-from cnequity.config import Config
 from cnequity.domain.canonical import dedupe_lazy_by_primary_key
 from cnequity.domain.market_time import last_closed_session
 from cnequity.orchestrator.outcomes import SourceUnavailableError
 from cnequity.orchestrator.registry import register_step
 from cnequity.orchestrator.source_gaps import record_source_gap
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 from cnequity.run_scope import backfill_of
 from cnequity.steps.common import BACKFILL_START, list_trading_dates
 from cnequity.steps.http_common import (
-    call_with_run_id,
     run_incremental_fetched,
-    verify_raw_archive,
     write_fetched,
 )
+from cnequity.steps.sync import run_daily
 
 logger = logging.getLogger(__name__)
+
+fetch_industry_members = eastmoney_reports.reader("industry_members")
+fetch_sector_members = eastmoney_reports.reader("sector_members")
 
 _INDUSTRY_HISTORY_START = date(2020, 1, 1)
 _MIN_CNI_MEMBERS_PER_INDEX = 50
@@ -73,14 +75,14 @@ def _existing_as_of_dates(
     required_index_symbols: tuple[str, ...] | None = None,
     min_members_per_index: int | None = None,
 ) -> set[date]:
-    root = config.curated_root / dataset
-    files = list(root.glob("**/*.parquet")) if root.exists() else []
-    if not files:
+    from cnequity.query.parquet_scan import has_dataset, scan_dataset
+
+    if not has_dataset(config, dataset):
         return set()
+    scan = scan_dataset(config, dataset)
     if required_index_symbols is not None:
         grouped = (
-            pl.scan_parquet(files)
-            .filter(pl.col("index_symbol").is_in(list(required_index_symbols)))
+            scan.filter(pl.col("index_symbol").is_in(list(required_index_symbols)))
             .group_by("as_of_date", "index_symbol")
             .agg(pl.col("symbol").n_unique().alias("_member_count"))
             .group_by("as_of_date")
@@ -93,9 +95,7 @@ def _existing_as_of_dates(
         if min_members_per_index is not None:
             grouped = grouped.filter(pl.col("_min_member_count") >= min_members_per_index)
         return set(grouped.select("as_of_date").collect().get_column("as_of_date").to_list())
-    return set(
-        pl.scan_parquet(files).select("as_of_date").unique().collect()["as_of_date"].to_list()
-    )
+    return set(scan.select("as_of_date").unique().collect()["as_of_date"].to_list())
 
 
 def _validate_daily_membership_snapshot(
@@ -147,39 +147,20 @@ def _validate_daily_membership_snapshot(
 
 @register_step("sector_members", group="capital", depends_on=["instruments"])
 def step_sector_members(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
-    if not config.sources.get("eastmoney", True):
-        raise SourceUnavailableError("sector_members: eastmoney source disabled in config")
-
-    def _fetch(d: date) -> pl.DataFrame:
-        return _validate_daily_membership_snapshot(
-            call_with_run_id(
-                fetch_sector_members,
-                d,
-                pipeline_config=config,
-                dataset="sector_members",
-                run_id=run_id,
-                config=config,
-            ),
-            "sector_members",
-            min_count=_MIN_DAILY_SECTOR_MEMBER_ROWS,
-            count_columns=["symbol", "sector_code", "as_of_date"],
-            min_unique_counts={"sector_code": _MIN_DAILY_SECTOR_CODES},
-        )
-
-    return run_incremental_fetched(
+    return run_daily(
         config,
         trade_date,
         run_id,
         "sector_members",
-        _fetch,
-        source="eastmoney",
+        fetch_sector_members,
+        scope="snapshot",
         date_col="as_of_date",
-        raw_archive_evidence_factory=lambda: verify_raw_archive(
-            config,
+        accept=lambda frame: _validate_daily_membership_snapshot(
+            frame,
             "sector_members",
-            run_id,
-            source="eastmoney",
-            request_scope=f"snapshot:{trade_date.isoformat()}",
+            min_count=_MIN_DAILY_SECTOR_MEMBER_ROWS,
+            count_columns=["symbol", "sector_code", "as_of_date"],
+            min_unique_counts={"sector_code": _MIN_DAILY_SECTOR_CODES},
         ),
     )
 
@@ -190,9 +171,9 @@ def step_index_constituents(config: Config, trade_date: date, run_id: str, conte
 
     CSI's constituent and close-weight files for the CSI indices, CNI's
     adjustment spells and weight book for the CNI ones
-    (``adapters/exchange/index_snapshots.fetch_official_books``). Measured
+    (``datasets/index_constituents/index_snapshots.fetch_official_books``). Measured
     2026-10-27: the official books matched EastMoney exactly for four of the
-    five indices; for the SSE Composite, EastMoney omitted the 40 B shares and
+    first five indices, and on 2026-12-25 for the five CSI ones added then; for the SSE Composite, EastMoney omitted the 40 B shares and
     two year-old listings and still carried three ST stocks the index had
     dropped. EastMoney is fetched once: as the backup for an index whose
     publisher cannot be read, and as a peer snapshot the audit compares against
@@ -204,7 +185,10 @@ def step_index_constituents(config: Config, trade_date: date, run_id: str, conte
 
     import httpx
 
-    from cnequity.adapters.exchange.index_snapshots import INDEX_COUNTS, fetch_official_books
+    from cnequity.datasets.index_constituents.index_snapshots import (
+        INDEX_COUNTS,
+        fetch_official_books,
+    )
     from cnequity.domain.schemas import data_version_for, with_provenance
     from cnequity.storage.source_snapshots import SnapshotStore
 
@@ -274,6 +258,7 @@ def step_index_constituents(config: Config, trade_date: date, run_id: str, conte
         if not frames:
             raise SourceUnavailableError(
                 "index_constituents: no publisher book and no EastMoney backup for any index"
+                + "".join(f"; {name}: {why}" for name, why in sorted(failed.items())[:1])
             )
         frame = pl.concat(frames, how="diagonal_relaxed")
         short = (
@@ -327,13 +312,11 @@ def step_index_constituents(config: Config, trade_date: date, run_id: str, conte
 
 def _held_weight_books(config: Config) -> set[tuple[str, date]]:
     """(index, date) pairs for which the lake already holds a weighted book."""
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
-    root = config.curated_root / "index_constituents"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "index_constituents"):
         return set()
     held = (
-        scan_parquet_root(root, partition_col="as_of_date")
+        scan_dataset(config, "index_constituents", partition_col="as_of_date")
         .filter(pl.col("weight").is_not_null())
         .select("index_symbol", "as_of_date")
         .unique()
@@ -394,7 +377,7 @@ def _backfill_index_constituents(config: Config, trade_date: date, run_id: str) 
                         "message": (
                             "CNI returned empty adjustment history for: "
                             + ", ".join(failed_indices)
-                            + ". (CSI 000300/000905 still EM-daily only)"
+                            + ". (CSI indices are kept from daily snapshots; no history to backfill)"
                         ),
                         "failed_indices": failed_indices,
                         "thin_snapshots": [],
@@ -454,7 +437,7 @@ def _backfill_index_constituents(config: Config, trade_date: date, run_id: str) 
                         if thin_details
                         else ""
                     )
-                    + " (CSI 000300/000905 still EM-daily only)"
+                    + " (CSI indices are kept from daily snapshots; no history to backfill)"
                 ),
                 "failed_indices": failed_indices,
                 "thin_snapshots": thin_details,
@@ -468,26 +451,21 @@ def _backfill_index_constituents(config: Config, trade_date: date, run_id: str) 
 def step_industry_members(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
     if backfill_of(config).active:
         return _backfill_industry_members(config, trade_date, run_id)
-    if not config.sources.get("eastmoney", True):
-        raise SourceUnavailableError("industry_members: eastmoney source disabled in config")
-
-    def _fetch(d: date) -> pl.DataFrame:
-        return _validate_daily_membership_snapshot(
-            fetch_industry_members(d, config=config),
-            "industry_members",
-            min_count=_MIN_DAILY_INDUSTRY_MEMBER_SYMBOLS,
-            count_columns=["symbol", "classification_system", "as_of_date"],
-            min_unique_counts={"industry_code": _MIN_DAILY_INDUSTRY_CODES},
-        )
-
-    return run_incremental_fetched(
+    return run_daily(
         config,
         trade_date,
         run_id,
         "industry_members",
-        _fetch,
-        source="eastmoney",
+        fetch_industry_members,
+        scope="snapshot",
         date_col="as_of_date",
+        accept=lambda frame: _validate_daily_membership_snapshot(
+            frame,
+            "industry_members",
+            min_count=_MIN_DAILY_INDUSTRY_MEMBER_SYMBOLS,
+            count_columns=["symbol", "classification_system", "as_of_date"],
+            min_unique_counts={"industry_code": _MIN_DAILY_INDUSTRY_CODES},
+        ),
     )
 
 
@@ -515,14 +493,26 @@ def _backfill_industry_members(config: Config, trade_date: date, run_id: str) ->
             "eastmoney_as_of_dates": len(have),
         }
 
-    try:
-        intervals = fetch_sw_industry_intervals(config=config)
-    except TypeError as exc:
-        # Backwards-compatible with small injected fetchers that predate the
-        # optional config argument; real adapter calls remain rate-limited.
-        if "unexpected keyword argument 'config'" not in str(exc):
-            raise
-        intervals = fetch_sw_industry_intervals()
+    from cnequity.datasets.industry_members.sw import (
+        SW_INDUSTRY_XLS_URL,
+        fetch_sw_industry_intervals_with_raw,
+    )
+    from cnequity.datasets.industry_members.sw import (
+        fetch_sw_industry_intervals as _default_sw_fetch,
+    )
+
+    raw_payload: bytes | None = None
+    if fetch_sw_industry_intervals is _default_sw_fetch:
+        intervals, raw_payload = fetch_sw_industry_intervals_with_raw(config=config)
+    else:
+        try:
+            intervals = fetch_sw_industry_intervals(config=config)
+        except TypeError as exc:
+            # Backwards-compatible with small injected fetchers that predate the
+            # optional config argument; real adapter calls remain rate-limited.
+            if "unexpected keyword argument 'config'" not in str(exc):
+                raise
+            intervals = fetch_sw_industry_intervals()
     df = expand_sw_industry_as_of(intervals, todo, _delist_dates(config))
     df = _drop_never_listed(config, df)
     if df.is_empty():
@@ -550,7 +540,15 @@ def _backfill_industry_members(config: Config, trade_date: date, run_id: str) ->
             f"missing or below the minimum {_MIN_DAILY_INDUSTRY_MEMBER_SYMBOLS} "
             "unique members"
         )
-    result = write_fetched(config, run_id, "industry_members", df, source="sw")
+    result = write_fetched(
+        config,
+        run_id,
+        "industry_members",
+        df,
+        source="sw",
+        raw_payload=raw_payload,
+        url=SW_INDUSTRY_XLS_URL if raw_payload is not None else None,
+    )
     result["as_of_dates"] = df["as_of_date"].n_unique()
     if missing_dates or thin.height:
         result["status"] = "warning"
@@ -583,11 +581,10 @@ def _backfill_industry_members(config: Config, trade_date: date, run_id: str) ->
 
 def _drop_never_listed(config: Config, df: pl.DataFrame) -> pl.DataFrame:
     """Drop Shenwan classes of securities the lake has no record of ever listing."""
-    from cnequity.query.parquet_scan import dataset_has_parquet
     from cnequity.storage.never_listed import never_listed, record_never_listed
 
     # Without a security master there is no evidence either way.
-    if df.is_empty() or not dataset_has_parquet(config.curated_root / "instruments"):
+    if df.is_empty() or not has_dataset(config, "instruments"):
         return df
     gone = never_listed(config, df["symbol"].unique().to_list())
     if not gone:
@@ -614,12 +611,11 @@ def _delist_dates(config: Config) -> pl.DataFrame | None:
 
 
 def _existing_sw_as_of_dates(config: Config, *, min_rows: int | None = None) -> set[date]:
-    root = config.curated_root / "industry_members"
-    files = list(root.glob("**/*.parquet")) if root.exists() else []
-    if not files:
+
+    if not has_dataset(config, "industry_members"):
         return set()
     scan = dedupe_lazy_by_primary_key(
-        pl.scan_parquet(files).filter(pl.col("classification_system") == "sw"),
+        scan_dataset(config, "industry_members").filter(pl.col("classification_system") == "sw"),
         "industry_members",
     )
     if min_rows is not None:

@@ -23,17 +23,13 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
-from cnequity import file_lock
 from cnequity.i18n import N_, NP_, Message
 
 logger = logging.getLogger(__name__)
 
-# One minute is longer than any healthy gap measured in a full-market sweep
-# (the widest was 105s inside `instruments`, which is exactly the case this
-# exists to cover) and short enough that nobody reaches for Ctrl-C first.
-HEARTBEAT_INTERVAL_SECONDS = 60.0
+HEARTBEAT_INTERVAL_SECONDS = 30
 _POLL_SECONDS = 5.0
 
 
@@ -54,6 +50,7 @@ PROGRESS_UNITS = (
     NP_("progress unit", "windows"),
     NP_("progress unit", "datasets"),
     NP_("progress unit", "boards"),
+    NP_("progress unit", "files"),
 )
 
 
@@ -146,6 +143,7 @@ _active: dict[int, tuple[str, float]] = {}
 _tokens = itertools.count(1)
 _last_record = time.monotonic()
 _heartbeat: threading.Thread | None = None
+_heartbeat_interval: float | None = None
 # The thread waits on its own event instead of sleeping, which makes it both
 # stoppable and immune to a patched `time.sleep`: a test that fakes sleep to
 # capture its arguments would otherwise turn this loop into a full-speed spin,
@@ -184,33 +182,131 @@ def current_step() -> str | None:
     return stack[-1] if stack else None
 
 
-file_lock.set_holder_activity(current_step)
-
-
 _details: dict[int, Callable[[], object]] = {}
 _stack_dumps = False
 _hinted = False
+
+
+#: How often the Windows watcher looks for its trigger file.
+_TRIGGER_POLL_SECONDS = 2.0
+_trigger_watch: threading.Thread | None = None
+
+
+def stack_trigger_path(pid: int | None = None) -> str:
+    """The file whose creation makes process *pid* dump its stacks (Windows)."""
+    import tempfile
+
+    return os.path.join(tempfile.gettempdir(), f"cne-stack-{pid or os.getpid()}")
+
+
+def dump_if_triggered(path: str, file=None) -> bool:
+    """Write every thread's stack to *file* (stderr) if *path* exists, and remove it."""
+    try:
+        os.remove(path)
+    except OSError:
+        return False
+    _dump_stacks(file or sys.stderr)
+    return True
+
+
+def _dump_stacks(file) -> None:
+    """Write every thread's stack to *file*, from a thread that holds the interpreter lock.
+
+    Holding it keeps the other threads' frames still while they are read. The
+    C signal handler ``faulthandler.register`` installs reads them while they
+    run, and crashed every busy run it was tried on (Python 3.12, 2026-12-25).
+    """
+    with suppress(OSError, ValueError, RuntimeError):
+        faulthandler.dump_traceback(file=file, all_threads=True)
+
+
+def _watch_stack_trigger(path: str) -> None:
+    # An event, not time.sleep: a test that replaces time.sleep would turn
+    # this loop into a spin, and every call would land in that test's list.
+    # The heartbeat waits the same way.
+    pause = threading.Event()
+    while not pause.wait(_TRIGGER_POLL_SECONDS):
+        dump_if_triggered(path)
+
+
+#: The process whose SIGUSR1 already reaches a watcher: a fork inherits the
+#: handler but not the thread.
+_signal_watch_pid: int | None = None
+
+
+def _watch_stack_signal(reader: int, signum: int) -> None:
+    while data := os.read(reader, 1024):
+        if signum in data:
+            _dump_stacks(sys.stderr)
+
+
+def _dump_on_signal(signum: int) -> None:
+    """Wake a thread that dumps the stacks whenever *signum* arrives.
+
+    A Python signal handler waits for the main thread to leave C code, which a
+    stuck one may never do. The wakeup descriptor is written the moment the
+    signal arrives, whatever the main thread is doing.
+    """
+    global _signal_watch_pid
+    if _signal_watch_pid == os.getpid():
+        return
+    reader, writer = os.pipe()
+    os.set_blocking(writer, False)
+
+    def handler(_signum: int, _frame: object) -> None:
+        # An event loop (`cne serve`) puts its own descriptor in place of
+        # this one; leave it there and pass the request on by hand.
+        current = signal.set_wakeup_fd(writer, warn_on_full_buffer=False)
+        if current != writer:
+            signal.set_wakeup_fd(current)
+            with suppress(BlockingIOError):
+                os.write(writer, bytes([signum]))
+
+    signal.signal(signum, handler)
+    signal.set_wakeup_fd(writer, warn_on_full_buffer=False)
+    threading.Thread(
+        target=_watch_stack_signal, args=(reader, signum), name="cne-stack-signal", daemon=True
+    ).start()
+    _signal_watch_pid = os.getpid()
 
 
 def enable_stack_dumps() -> bool:
     """Make ``kill -USR1 <pid>`` write every thread's stack to stderr.
 
     #56 asked how to see where a quiet run was stuck, and the only answer was
-    to install py-spy on the server first. The interpreter can already do it:
-    ``faulthandler`` dumps from a C signal handler, so it answers even while
-    the main thread is blocked. Pool workers call this too, so a worker's own
-    stack is one ``kill`` away. Off on Windows (no SIGUSR1) and when stderr has
-    no file descriptor. Returns whether dumps are on.
+    to install py-spy on the server first. The interpreter can already do it
+    (:func:`_dump_stacks`), from a daemon thread, so it answers while the main
+    thread is blocked. Pool workers call this too, so a worker's own stack is
+    one ``kill`` away.
+
+    Windows has no SIGUSR1: the daemon thread there watches for the file
+    :func:`stack_trigger_path` names. Either way a thread stuck inside C code
+    that holds the interpreter lock delays the dump. Off when stderr has no
+    file descriptor, and outside the main thread, which alone may set a signal
+    handler. Returns whether dumps are on.
     """
-    global _stack_dumps
-    sig = getattr(signal, "SIGUSR1", None)
-    if sig is None:
-        return False
+    global _stack_dumps, _trigger_watch
     try:
         sys.stderr.fileno()
     except (AttributeError, OSError, ValueError):
         return False
-    faulthandler.register(sig, file=sys.stderr, all_threads=True, chain=False)
+    sig = getattr(signal, "SIGUSR1", None)
+    if sig is not None:
+        if threading.current_thread() is not threading.main_thread():
+            return False
+        _dump_on_signal(sig)
+    elif sys.platform == "win32":
+        with _lock:
+            if _trigger_watch is None:
+                _trigger_watch = threading.Thread(
+                    target=_watch_stack_trigger,
+                    args=(stack_trigger_path(),),
+                    name="cne-stack-trigger",
+                    daemon=True,
+                )
+                _trigger_watch.start()
+    else:
+        return False
     _stack_dumps = True
     return True
 
@@ -233,6 +329,17 @@ def detail_scope(describe: Callable[[], object]) -> Iterator[None]:
     finally:
         with _lock:
             _details.pop(token, None)
+
+
+@contextmanager
+def wait_scope(label: str, describe: Callable[[], object] | None = None) -> Iterator[None]:
+    """Expose the reason for a wait to the same heartbeat as ordinary work."""
+    with step_scope(Message(N_("waiting for %s"), label)):
+        if describe is None:
+            yield
+        else:
+            with detail_scope(describe):
+                yield
 
 
 def running_steps() -> list[tuple[str, float]]:
@@ -266,12 +373,20 @@ def start_heartbeat(interval_seconds: float = HEARTBEAT_INTERVAL_SECONDS) -> Non
     filter attached to a logger never sees the records its children propagate —
     and every record this pipeline emits comes from a child.
     """
-    global _heartbeat, _stop
+    global _heartbeat, _heartbeat_interval, _last_record, _stop
+    if interval_seconds <= 0:
+        stop_heartbeat()
+        return
     for handler in logging.getLogger().handlers:
         handler.addFilter(_ACTIVITY)
+    if _heartbeat_interval == interval_seconds:
+        return
+    stop_heartbeat()
     with _lock:
         if _heartbeat is not None:
             return
+        _heartbeat_interval = interval_seconds
+        _last_record = time.monotonic()
         _stop = stop = threading.Event()
         _heartbeat = threading.Thread(
             target=_beat,
@@ -290,14 +405,21 @@ def stop_heartbeat(timeout: float = 5.0) -> None:
     this. A test process is one process for thousands of tests, and a thread
     one test started keeps running through every test after it.
     """
-    global _heartbeat, _stop
+    global _heartbeat, _heartbeat_interval, _stop
     with _lock:
         thread, _heartbeat = _heartbeat, None
+        _heartbeat_interval = None
         stop, _stop = _stop, None
     if stop is not None:
         stop.set()
     if thread is not None:
         thread.join(timeout)
+
+
+# A slow first request is ordinary; asking a newcomer to send signals after half
+# a minute of it reads as a crash. Measured on the running step, not on silence:
+# each liveness line is itself a record and restarts the silence.
+_STACK_HINT_AFTER_SECONDS = 180.0
 
 
 def _beat_once(interval_seconds: float) -> bool:
@@ -308,18 +430,39 @@ def _beat_once(interval_seconds: float) -> bool:
     active = running_steps()
     if not active:
         return False
+    groups: dict[str, tuple[float, int]] = {}
+    for name, elapsed in active:
+        oldest, count = groups.get(name, (elapsed, 0))
+        groups[name] = (oldest, count + 1)
+    labels = [
+        f"{name} {hms(elapsed)}" + (f" ×{count}" if count > 1 else "")
+        for name, (elapsed, count) in list(groups.items())[:12]
+    ]
+    if len(groups) > 12:
+        labels.append(f"+{len(groups) - 12}")
     logger.info(
         N_("still working: %s (no output for %s)"),
-        ", ".join(f"{name} {hms(elapsed)}" for name, elapsed in active),
+        ", ".join(labels),
         hms(silent_for),
     )
     global _hinted
-    if _stack_dumps and not _hinted:
+    running_for = max(elapsed for _name, elapsed in active)
+    if _stack_dumps and not _hinted and running_for >= _STACK_HINT_AFTER_SECONDS:
         _hinted = True
-        logger.info(
-            N_("To see where it is, run `kill -USR1 %d`: every thread's stack goes to stderr."),
-            os.getpid(),
-        )
+        if sys.platform == "win32":
+            logger.info(
+                N_(
+                    "To see where it is, create the file %s (PowerShell: `New-Item %s`): "
+                    "every thread's stack goes to stderr."
+                ),
+                stack_trigger_path(),
+                stack_trigger_path(),
+            )
+        else:
+            logger.info(
+                N_("To see where it is, run `kill -USR1 %d`: every thread's stack goes to stderr."),
+                os.getpid(),
+            )
     with _lock:
         describers = list(_details.values())
     for describe in describers:

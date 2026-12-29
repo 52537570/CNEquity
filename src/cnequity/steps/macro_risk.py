@@ -3,29 +3,38 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import polars as pl
 
-from cnequity.adapters.eastmoney.share_unlock import fetch_share_unlock_schedule
-from cnequity.adapters.macro.indicators import (
+from cnequity.config import Config
+from cnequity.datasets.macro_indicators.source import (
     DAILY_SERIES_FIRST_OBS,
+    SHIBOR_TENORS,
     fetch_daily_rates_range,
     fetch_macro_indicators,
 )
-from cnequity.config import Config
-from cnequity.derive.market_breadth import MARKET_BREADTH_METRICS, compute_market_breadth
+from cnequity.datasets.share_unlock_schedule.source import fetch_share_unlock_schedule
+from cnequity.derive.market_breadth import (
+    MARKET_BREADTH_METRICS,
+    compute_market_breadth,
+    validate_market_breadth_snapshot,
+)
+from cnequity.derive.market_breadth import (
+    START as BREADTH_START,
+)
 from cnequity.orchestrator.outcomes import InputUnavailableError, SourceUnavailableError
 from cnequity.orchestrator.registry import register_step
 from cnequity.quality.macro_checks import macro_revision_findings
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 from cnequity.run_scope import backfill_of
-from cnequity.steps.common import BACKFILL_START, list_trading_dates
+from cnequity.steps.common import BACKFILL_START, add_findings, list_trading_dates, require_source
 from cnequity.steps.http_common import run_incremental_fetched
-from cnequity.storage.state import StateStore
+from cnequity.steps.sync import run_daily
 
 logger = logging.getLogger(__name__)
 
-_REQUIRED_DAILY_MACRO_INDICATORS = frozenset({"cnbond_yield_10y", "shibor_3m"})
+_REQUIRED_DAILY_MACRO_INDICATORS = frozenset({"cnbond_yield_10y", *SHIBOR_TENORS.values()})
 #: Sessions the daily run re-reads for the two daily rates. Their values can
 #: land after the scheduled run (the 10Y treasury yield is a late-afternoon
 #: Beijing publication), and holding the whole run back for them kept every
@@ -40,18 +49,13 @@ def _existing_market_breadth_dates(config: Config, days: list[date]) -> set[date
     """Only skip dates with a complete seven-metric breadth observation."""
     if not days:
         return set()
-    from cnequity.query.parquet_scan import collect_parquet_root
 
-    root = config.curated_root / "market_breadth"
-    if not root.exists():
+    if not has_dataset(config, "market_breadth"):
         return set()
     try:
-        frame = collect_parquet_root(
-            root,
-            partition_col="trade_date",
-            start=min(days),
-            end=max(days),
-        )
+        frame = scan_dataset(
+            config, "market_breadth", partition_col="trade_date", start=min(days), end=max(days)
+        ).collect()
     except (FileNotFoundError, OSError, pl.exceptions.PolarsError, ValueError):
         # A damaged existing partition is not complete evidence; let the
         # backfill retry it and let compact/audit surface the damaged file.
@@ -194,55 +198,9 @@ def _recent_daily_rates(
     return _daily_rates_between(config, start, trade_date)
 
 
-def _validate_market_breadth_snapshot(df: pl.DataFrame) -> pl.DataFrame:
-    """Reject partial or duplicated derived metric sets before staging."""
-    if df.is_empty():
-        return df
-    required = {"trade_date", "metric_id", "value"}
-    missing = sorted(required - set(df.columns))
-    if missing:
-        raise RuntimeError(
-            "market_breadth: derived snapshot is missing required column(s): " + ", ".join(missing)
-        )
-    if df["trade_date"].n_unique() != 1:
-        raise RuntimeError("market_breadth: derived snapshot must contain exactly one trade_date")
-    valid = df.filter(
-        pl.col("metric_id").is_in(sorted(_MARKET_BREADTH_METRICS)) & pl.col("value").is_not_null()
-    )
-    if df.height != len(_MARKET_BREADTH_METRICS) or (
-        valid.height != len(_MARKET_BREADTH_METRICS)
-        or valid.get_column("metric_id").n_unique() != len(_MARKET_BREADTH_METRICS)
-    ):
-        raise RuntimeError(
-            "market_breadth: incomplete derived snapshot; expected exactly "
-            f"{len(_MARKET_BREADTH_METRICS)} unique non-null metrics, got {df.height} row(s)"
-        )
-    values = {
-        row["metric_id"]: row["value"]
-        for row in valid.select("metric_id", "value").iter_rows(named=True)
-    }
-    total = values["total_count"]
-    counts = [values[name] for name in ("advance_count", "decline_count", "flat_count")]
-    if (
-        total is None
-        or total <= 0
-        or any(
-            value < 0 for value in [*counts, values["limit_up_count"], values["limit_down_count"]]
-        )
-        or not 0 <= values["advance_ratio"] <= 1
-        or sum(counts) != total
-        or values["limit_up_count"] > values["advance_count"]
-        or values["limit_down_count"] > values["decline_count"]
-        or abs(values["advance_ratio"] - values["advance_count"] / total) > 1e-6
-    ):
-        raise RuntimeError("market_breadth: derived snapshot violates count/ratio invariants")
-    return df
-
-
 @register_step("macro_indicators", group="macro_risk")
 def step_macro_indicators(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
-    if not config.sources.get("eastmoney", True):
-        raise SourceUnavailableError("macro_indicators: eastmoney source disabled in config")
+    require_source(config, "macro_indicators", "eastmoney")
     # Revisions have to be detected here, between fetch and write: compact keeps
     # only the newest row per (indicator_id, obs_date), so once the write lands
     # the previous published value is gone. The overwrite itself is deliberate —
@@ -284,34 +242,27 @@ def step_macro_indicators(config: Config, trade_date: date, run_id: str, context
         revisions.extend(macro_revision_findings(config, df, day))
         return df
 
-    try:
-        result = run_incremental_fetched(
-            config,
-            trade_date,
-            run_id,
-            "macro_indicators",
-            _fetch,
-            # Adapter rows retain their own EastMoney/PBOC provenance.
-            source="eastmoney",
-            allow_empty=False,
-        )
-    finally:
-        if source_failures:
-            StateStore(config.meta_root).record_missing_units("macro_indicators", source_failures)
-    if not config.sources.get("pboc", True):
-        completed_units.discard("pboc:social_financing")
-    StateStore(config.meta_root).mark_staged_units("macro_indicators", run_id, completed_units)
+    # No unit ledger: every source is read again on the next run, so a failed
+    # one is simply asked again.
+    result = run_incremental_fetched(
+        config,
+        trade_date,
+        run_id,
+        "macro_indicators",
+        _fetch,
+        # Adapter rows retain their own EastMoney/PBOC provenance.
+        source="eastmoney",
+        allow_empty=False,
+    )
     if revisions:
-        updates = result.setdefault("context_updates", {})
-        updates["audit_findings"] = [*(updates.get("audit_findings") or []), *revisions]
+        add_findings(result, *revisions)
     if daily_gaps:
         samples = [
             f"{day.isoformat()}: {', '.join(indicators)}"
             for day, indicators in sorted(daily_gaps.items())[:5]
         ]
-        updates = result.setdefault("context_updates", {})
-        updates["audit_findings"] = [
-            *(updates.get("audit_findings") or []),
+        add_findings(
+            result,
             {
                 "dataset": "macro_indicators",
                 "severity": "warning",
@@ -324,12 +275,11 @@ def step_macro_indicators(config: Config, trade_date: date, run_id: str, context
                     day.isoformat(): indicators for day, indicators in sorted(daily_gaps.items())
                 },
             },
-        ]
+        )
         result["status"] = "warning"
     if daily_pending:
-        updates = result.setdefault("context_updates", {})
-        updates["audit_findings"] = [
-            *(updates.get("audit_findings") or []),
+        add_findings(
+            result,
             {
                 "dataset": "macro_indicators",
                 "severity": "info",
@@ -345,11 +295,10 @@ def step_macro_indicators(config: Config, trade_date: date, run_id: str, context
                     day.isoformat(): indicators for day, indicators in sorted(daily_pending.items())
                 },
             },
-        ]
+        )
     if source_failures and result.get("rows_written", 0):
-        updates = result.setdefault("context_updates", {})
-        updates["audit_findings"] = [
-            *(updates.get("audit_findings") or []),
+        add_findings(
+            result,
             {
                 "dataset": "macro_indicators",
                 "severity": "error",
@@ -357,13 +306,18 @@ def step_macro_indicators(config: Config, trade_date: date, run_id: str, context
                 "message": f"{len(source_failures)} source/indicator request(s) failed; successful units were staged",
                 "units": [{"unit": unit, "error": error} for unit, error in source_failures],
             },
-        ]
+        )
         result["status"] = "degraded"
         result["batch_settled"] = True
     return result
 
 
-@register_step("market_breadth", group="macro_risk", depends_on=["daily_bars"])
+@register_step(
+    "market_breadth",
+    group="macro_risk",
+    depends_on=["daily_bars"],
+    optional_inputs=("adj_factors",),
+)
 def step_market_breadth(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
     if backfill_of(config).active:
         from cnequity.steps.common import walk_day_backfill
@@ -375,9 +329,9 @@ def step_market_breadth(config: Config, trade_date: date, run_id: str, context: 
             trade_date,
             run_id,
             "market_breadth",
-            lambda d: _validate_market_breadth_snapshot(compute_market_breadth(config, d)),
+            lambda d: validate_market_breadth_snapshot(compute_market_breadth(config, d)),
             source="derived",
-            floor=date(2001, 1, 1),
+            floor=BREADTH_START,
             existing_dates_fn=lambda days: _existing_market_breadth_dates(config, days),
         )
     return run_incremental_fetched(
@@ -385,7 +339,7 @@ def step_market_breadth(config: Config, trade_date: date, run_id: str, context: 
         trade_date,
         run_id,
         "market_breadth",
-        lambda d: _validate_market_breadth_snapshot(compute_market_breadth(config, d)),
+        lambda d: validate_market_breadth_snapshot(compute_market_breadth(config, d)),
         source="derived",
         allow_empty=True,
     )
@@ -395,17 +349,15 @@ def step_market_breadth(config: Config, trade_date: date, run_id: str, context: 
 def step_share_unlock_schedule(
     config: Config, trade_date: date, run_id: str, context: dict
 ) -> dict:
-    if not config.sources.get("eastmoney", True):
-        raise SourceUnavailableError("share_unlock_schedule: eastmoney source disabled in config")
+    require_source(config, "share_unlock_schedule")
     if backfill_of(config).active:
         return _backfill_share_unlock_schedule(config, trade_date, run_id)
-    return run_incremental_fetched(
+    return run_daily(
         config,
         trade_date,
         run_id,
         "share_unlock_schedule",
-        lambda d: fetch_share_unlock_schedule(d, config=config),
-        source="eastmoney",
+        fetch_share_unlock_schedule,
         allow_empty=True,
     )
 
@@ -416,13 +368,12 @@ _UNLOCK_HORIZON_DAYS = 180
 # landed exactly wrong; 150 leaves 30 days of slack on both sides.
 _UNLOCK_STRIDE_DAYS = 150
 
-# Each stride re-walks a 63-page market-wide report from page 1. Measured:
-# three backfill runs each failed once, on three different pages (8, 27, 28) —
-# a transient-load pattern, not one broken page — and the default 3/5s budget
-# (sized for the single-page daily call) wasn't enough. 5/15s mirrors the same
-# fix already proven on the F10 shareholder sweeps for the same failure shape.
-_UNLOCK_SWEEP_RETRIES = 5
-_UNLOCK_SWEEP_BACKOFF_SECONDS = 15.0
+# Measured when each stride re-walked the 63-page market-wide report: three
+# backfill runs each failed once, on three different pages (8, 27, 28) — a
+# transient-load pattern, not one broken page — and the default three
+# attempts (sized for the daily call) weren't enough. Five mirrors the F10
+# shareholder sweeps for the same failure shape.
+_UNLOCK_SWEEP_ATTEMPTS = 5
 
 
 def _backfill_share_unlock_schedule(config: Config, trade_date: date, run_id: str) -> dict:
@@ -475,8 +426,7 @@ def _backfill_share_unlock_schedule(config: Config, trade_date: date, run_id: st
             cursor,
             horizon_days=horizon_days,
             config=config,
-            max_retries=_UNLOCK_SWEEP_RETRIES,
-            retry_backoff_seconds=_UNLOCK_SWEEP_BACKOFF_SECONDS,
+            attempts=_UNLOCK_SWEEP_ATTEMPTS,
         )
         if not df.is_empty():
             # Adjacent strides intentionally overlap by 30 days. Keep the
@@ -533,10 +483,10 @@ def _announcement_coverage(config: Config, start: date, end: date) -> tuple[date
     *inside* it still is one, which is why the derive keeps refusing an empty
     result there rather than recording a clean-looking zero.
     """
+    from cnequity.quality.verify import covered_through
     from cnequity.query.universe import coverage_start_date
-    from cnequity.storage.state import StateStore
 
-    watermark = StateStore(config.meta_root).get_date("announcement_index")
+    watermark = covered_through(config, "announcement_index")
     if watermark is None:
         raise InputUnavailableError(
             "regulatory_events is derived from announcement_index, which has no "
@@ -652,6 +602,16 @@ def step_regulatory_events(config: Config, trade_date: date, run_id: str, contex
     result["window"] = {"start": start.isoformat(), "end": end.isoformat()}
     result["announcements_scanned"] = derived.announcements
     if findings:
-        result["context_updates"] = {"audit_findings": findings}
         result["status"] = "degraded"
+    # A searched day without an event is answered. Left unsaid it stayed owed
+    # however often the window was derived again.
+    from cnequity.quality.planned_coverage import answer_finding, answered_days
+
+    asked = datetime.now(UTC)
+    held = set() if frame.is_empty() else set(frame["event_date"].to_list())
+    quiet = answered_days(config, "announcement_index", start, end) - held
+    if quiet:
+        findings.append(answer_finding("regulatory_events", quiet, asked))
+    if findings:
+        result["context_updates"] = {"audit_findings": findings}
     return result

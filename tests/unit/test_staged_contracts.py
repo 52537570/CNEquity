@@ -125,9 +125,6 @@ def test_enforcement_quarantines_the_row_and_keeps_the_rest(tmp_path):
         cfg,
         "r1",
         [staged_file],
-        committed_root=committed,
-        actions_root=None,
-        instruments_root=instruments,
     )
     (finding,) = [f for f in findings if f["check"] == "daily_bars_bj_price_limit_quarantined"]
     assert finding["rows_rejected"] == 1
@@ -184,8 +181,8 @@ def test_a_session_missing_listed_names_is_short():
     assert bj_session_shortfall([day], nearly, roster, none).is_empty()
 
 
-def test_a_run_whose_beijing_leg_failed_records_the_session(tmp_path):
-    from cnequity.storage.state import StateStore
+def test_a_run_whose_beijing_leg_failed_leaves_the_session_owed(tmp_path):
+    from cnequity.quality.planned_coverage import answered_cells, unanswered_keys
 
     cfg = Config(data_root=tmp_path)
     instruments = cfg.curated_root / "instruments"
@@ -202,12 +199,31 @@ def test_a_run_whose_beijing_leg_failed_records_the_session(tmp_path):
         cfg,
         "r2",
         [staged_file],
-        committed_root=None,
-        actions_root=None,
-        instruments_root=instruments,
     )
     (finding,) = [f for f in findings if f["check"] == "daily_bars_bj_session_incomplete"]
     assert finding["sessions"][0]["missing"] == 20
-    ranges = StateStore(cfg.meta_root).get_payload("daily_bars")["missing_ranges"]
-    assert ranges[0]["start"] == DAYS[0].isoformat()
-    assert ranges[0]["last_failure"] == "bj_session_incomplete"
+    assert answered_cells(cfg, "daily_bars") == set()
+    owed = unanswered_keys(cfg, "daily_bars", DAYS[0], DAYS[0])
+    assert set(_roster(20)["symbol"]) <= set(owed["symbol"])
+
+
+def test_a_fresh_lake_judges_beijing_rows_without_committed_bars(tmp_path):
+    # The first run has no committed daily_bars yet; the empty history still
+    # needs the volume column the traded-session filter reads.
+    cfg = Config(data_root=tmp_path)
+    instruments = cfg.curated_root / "instruments"
+    instruments.mkdir(parents=True)
+    pl.DataFrame(
+        {"symbol": ["920001.BJ"], "list_date": [LISTED], "name": ["x"], "exchange": ["BJ"]}
+    ).write_parquet(instruments / "part-0.parquet")
+    staged_dir = cfg.staging_root / "daily_bars" / "run_id=r3" / "trade_date=x"
+    staged_dir.mkdir(parents=True)
+    staged_file = staged_dir / "part-tdx.parquet"
+    _bars("920001.BJ", DAYS[5:], [14.0]).write_parquet(staged_file)
+    findings = enforce_daily_bar_contracts(
+        cfg,
+        "r3",
+        [staged_file],
+    )
+    assert not [f for f in findings if f["check"] == "daily_bars_bj_price_limit_quarantined"]
+    assert pl.read_parquet(staged_file).height == 1

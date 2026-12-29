@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from cnequity.adapters.tdx_protocol import quotes as q
+from cnequity.sources.tdx_protocol import quotes as q
 
 
 class _FakeWire:
@@ -19,6 +19,7 @@ class _FakeWire:
 
     def connect(self, host, port, time_out=10):
         self.calls.append(("connect", host, port, time_out))
+        return self  # the wire client returns itself on success, False on failure
 
     def close(self):
         self.closed = True
@@ -51,20 +52,17 @@ class _FakeWire:
 def fake_wire(monkeypatch):
     wire = _FakeWire()
 
-    def fake_client(*, multithread=False, heartbeat=False):
-        wire.calls.append(("ctor", multithread, heartbeat))
+    def fake_client(*, heartbeat=False):
+        wire.calls.append(("ctor", heartbeat))
         return wire
 
     monkeypatch.setattr(q, "TdxWireClient", fake_client)
     return wire
 
 
-def test_market_for_stock_and_index():
+def test_market_for_stock():
     assert q.market_for_stock("600519") == q.MARKET_SH
     assert q.market_for_stock("000001") == q.MARKET_SZ
-    assert q.market_for_index("000001") == q.MARKET_SH
-    assert q.market_for_index("399001") == q.MARKET_SZ
-    assert q.market_for_index("880001") == q.MARKET_SH
 
 
 def test_with_volume_aliases_and_empty():
@@ -105,13 +103,6 @@ def test_bars_falls_back_to_prefix_market(fake_wire):
     client = q.Quotes(fake_wire, ("h", 1))
     client.bars("600519")
     assert any(c[:4] == ("bars", q.CATEGORY_DAILY, q.MARKET_SH, "600519") for c in fake_wire.calls)
-
-
-def test_index_uses_index_market_map(fake_wire):
-    client = q.Quotes(fake_wire, ("h", 1))
-    rows = client.index("000001", start=0, offset=10)
-    assert rows[0]["volume"] == 2
-    assert ("index", q.CATEGORY_DAILY, q.MARKET_SH, "000001", 0, 10) in fake_wire.calls
 
 
 def test_xdxr_and_empty_wire_response(fake_wire):

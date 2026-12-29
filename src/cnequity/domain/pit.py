@@ -20,10 +20,13 @@ import json
 from collections.abc import Mapping
 from datetime import date, datetime
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 import polars as pl
 
 from cnequity.domain.frames import is_blank
+from cnequity.domain.market_time import SHANGHAI_ZONE
+from equitylake_core.read import known_by
 
 PitMode = Literal["strict", "best_effort"]
 PitQuality = Literal["strict", "reconstructed", "snapshot_only", "not_applicable"]
@@ -34,7 +37,7 @@ PIT_MODES: tuple[PitMode, ...] = ("strict", "best_effort")
 # it read as the strongest possible claim on 29 of the 30 datasets carrying it
 # -- ``daily_bars`` included. A consumer reading the contract had no way to
 # tell "this source is exact as of that date" from "nobody has thought about
-# it for this table". See ADR-0011.
+# it for this table".
 PIT_QUALITIES: tuple[PitQuality, ...] = (
     "strict",
     "reconstructed",
@@ -88,6 +91,10 @@ def _json_default(value: object) -> str:
     return str(value)
 
 
+#: Columns added to a PIT schema after rows were written (financial_statement_items v2).
+_LATER_NULLABLE = frozenset({"consolidation", "vintage_kind", "evidence"})
+
+
 def revision_id_for_row(row: Mapping[str, object]) -> str:
     """Return a stable identity for one observed fact/vintage.
 
@@ -108,6 +115,9 @@ def revision_id_for_row(row: Mapping[str, object]) -> str:
             "source_published_at",
             "revision_id",
         }
+        # A column added later and left null must not change an old row's
+        # identity, or re-reading it would look like a new revision.
+        and not (key in _LATER_NULLABLE and value is None)
     }
     payload = json.dumps(
         semantic,
@@ -224,7 +234,7 @@ def _date_expr(df: pl.DataFrame, column: str) -> pl.Expr:
         # timestamp is UTC, as in ``_as_datetime_expr``.
         if dtype.time_zone is None:
             expr = expr.dt.replace_time_zone("UTC")
-        return expr.dt.convert_time_zone("Asia/Shanghai").dt.date()
+        return expr.dt.convert_time_zone(SHANGHAI_ZONE).dt.date()
     if dtype == pl.String or dtype == pl.Utf8:
         return expr.str.to_date(strict=False)
     return expr.cast(pl.Date, strict=False)
@@ -261,41 +271,49 @@ def classify_pit_rows(
 
     out = out.with_columns(
         _date_expr(out, "announce_date").alias("__pit_announce_date"),
-        _date_expr(out, "available_at").alias("__pit_available_date"),
-        _date_expr(out, "source_published_at").alias("__pit_source_published_date"),
         _date_expr(out, "observed_at").alias("__pit_observed_date"),
         _date_expr(out, "fetched_at").alias("__pit_fetched_date")
         if "fetched_at" in out.columns
         else pl.lit(None, dtype=pl.Date).alias("__pit_fetched_date"),
     )
     if "source" in out.columns:
-        out = out.with_columns(
+        reconstructed = (
             pl.col("source")
             .cast(pl.Utf8, strict=False)
             .fill_null("")
             .str.to_lowercase()
             .str.contains("backfill|reconstruct|snapshot")
-            .alias("__pit_is_reconstructed_source")
         )
     else:
-        out = out.with_columns(pl.lit(False).alias("__pit_is_reconstructed_source"))
+        reconstructed = pl.lit(False)
+    if "evidence" in out.columns:
+        # financial_statement_items schema v2 states its evidence; a vendor
+        # backfill or a derived figure is never an exact vintage.
+        from cnequity.domain.financial_statements import INEXACT_EVIDENCE
 
-    cutoff = pl.lit(as_of)
-    visible = (
-        pl.col("__pit_announce_date").is_not_null()
-        & (pl.col("__pit_announce_date") <= cutoff)
-        & (pl.col("__pit_available_date").is_null() | (pl.col("__pit_available_date") <= cutoff))
-        & (
-            pl.col("__pit_source_published_date").is_null()
-            | (pl.col("__pit_source_published_date") <= cutoff)
+        evidence = pl.col("evidence").cast(pl.Int8, strict=False)
+        reconstructed = (
+            pl.when(evidence.is_not_null())
+            .then(evidence <= INEXACT_EVIDENCE)
+            .otherwise(reconstructed)
         )
-    )
+    out = out.with_columns(reconstructed.alias("__pit_is_reconstructed_source"))
+
+    # The announcement is required; a known publication or availability
+    # moment after as_of hides the row too. The core says what "known by a
+    # Shanghai business date" means for a date and for an instant.
+    zone = ZoneInfo(SHANGHAI_ZONE)
+    announced = known_by(pl.col("__pit_announce_date"), pl.Date, as_of, zone)
+    visible = announced.fill_null(False)
+    for column in ("available_at", "source_published_at"):
+        moment = pl.col(column)
+        visible &= moment.is_null() | known_by(moment, out.schema[column], as_of, zone)
     observed = pl.max_horizontal(pl.col("__pit_observed_date"), pl.col("__pit_fetched_date"))
     exact = (
         visible
         & ~pl.col("__pit_is_reconstructed_source")
         & observed.is_not_null()
-        & (observed <= cutoff)
+        & (observed <= pl.lit(as_of))
     )
     out = out.filter(visible if pit_mode == "best_effort" else exact).with_columns(
         exact.alias("pit_is_exact")
@@ -309,8 +327,6 @@ def classify_pit_rows(
     return out.drop(
         [
             "__pit_announce_date",
-            "__pit_available_date",
-            "__pit_source_published_date",
             "__pit_observed_date",
             "__pit_fetched_date",
             "__pit_is_reconstructed_source",

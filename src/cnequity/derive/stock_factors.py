@@ -7,7 +7,9 @@ from datetime import date, timedelta
 
 import polars as pl
 
+from cnequity.derive.factor_cache import load_caches
 from cnequity.domain.action_sessions import effective_session
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 
 SOURCE = "derived_stock_actions"
 _SHARE_REFORM = (date(2005, 4, 29), date(2007, 12, 31))
@@ -16,6 +18,12 @@ _SHARE_REFORM = (date(2005, 4, 29), date(2007, 12, 31))
 _SHARE_RATIO_TOLERANCE = 0.005
 _SHARE_CHANGE_BEFORE = timedelta(days=7)
 _SHARE_CHANGE_AFTER = timedelta(days=3)
+# A reference equal to the previous close says no ex-right happened. Early
+# Tushare rows say so on sessions whose opening gap matches the terms (000419.SZ
+# 1996-12-30, 10送10: 29.99 -> 14.90). There the open proves the step if it lands
+# within this share of the step's log size.
+_OPENING_GAP_SHARE = 0.4
+_NO_TERMS = (0.0, 0.0, 0.0, 1.0)
 
 #: Source of corporate_actions ``exchange_reference`` rows, the only rows it writes there.
 EXCHANGE_REFERENCE_SOURCE = "tushare"
@@ -83,6 +91,68 @@ def _zero(value):
     return 0 if value is None else value
 
 
+def _agrees(
+    name: str, value: float, expected: float, tolerance: float, *, size: float | None = None
+) -> bool:
+    """Whether one piece of evidence fits the expected step.
+
+    An opening gap is a market price, so it only has to land within a share of
+    the step's size: *expected*'s own, or *size* when *expected* is no step.
+    """
+    if name.endswith("opening_gap"):
+        span = abs(math.log(expected if size is None else size))
+        return value > 0 and abs(math.log(value) - math.log(expected)) <= _OPENING_GAP_SHARE * span
+    return abs(value / expected - 1.0) <= tolerance
+
+
+def _read_references(group: dict, prices: dict, previous: dict, tolerance_bps: float) -> dict:
+    """The terms' reference for a session, and its references that still count.
+
+    Tushare's exchange reference and pre_close are dropped, and named, when
+    they repeat the previous close although the terms imply a step and the open
+    shows it. The share-reform window is left alone: there a flat price is real.
+    """
+    day = group["effective_session"]
+    before = prices[previous[day]]["close"]
+    cash = sum(_zero(v) for v in group["_dividend"])
+    shares = sum(
+        _zero(b) + _zero(t) + _zero(a)
+        for b, t, a in zip(group["_bonus"], group["_transfer"], group["_allotment"], strict=True)
+    )
+    allot_cash = sum(_zero(v) for v in group["_allot_cash"])
+    split = math.prod(1.0 if v is None else v for v in group["_split"])
+    denominator = (1.0 + shares) * split
+    by_terms = (before - cash + allot_cash) / denominator if denominator > 0 else 0
+    refs, quote, flat_reference = group["refs"], prices[day].get("pre_close"), None
+    opening = prices[day].get("open")
+    if (
+        before > 0
+        and by_terms > 0
+        and math.isfinite(by_terms)
+        and abs(before / by_terms - 1.0) > tolerance_bps / 10_000 + 0.005 / by_terms
+        and not any(_SHARE_REFORM[0] <= d <= _SHARE_REFORM[1] for d in [day, *group["ex_date"]])
+        and opening
+        and _agrees("opening_gap", before / opening, before / by_terms, 0.0)
+    ):
+        # Equal to the previous close within half a tick: the price quoted as is.
+        def flat(price):
+            return price is not None and abs(price - before) <= 0.005 + 1e-9
+
+        if len(refs) == 1 and EXCHANGE_REFERENCE_SOURCE in group["sources"] and flat(refs[0]):
+            flat_reference, refs = refs[0], []
+        if prices[day].get("source") == EXCHANGE_REFERENCE_SOURCE and flat(quote):
+            flat_reference, quote = quote, None
+    return {
+        "refs": refs,
+        "quote": quote,
+        "flat_reference": flat_reference,
+        "denominator": denominator,
+        "by_terms": by_terms,
+        "step": before / by_terms if by_terms > 0 else 0.0,
+        "terms": (cash, shares, allot_cash, split),
+    }
+
+
 def _event_groups(events: pl.DataFrame) -> list[dict]:
     """Each effective session's actions as plain lists, in first-seen order.
 
@@ -145,6 +215,7 @@ def stock_event_series(
     if series.is_empty() or terms.is_empty():
         return series, []
     dates = series["trade_date"].to_list()
+    date_index = {d: i for i, d in enumerate(dates)}
     previous = dict(zip(dates[1:], dates[:-1], strict=True))
     levels = dict(series.iter_rows())
     events = effective_session(
@@ -182,10 +253,20 @@ def stock_event_series(
     )
     adjustments: dict[date, float] = {}
     findings = []
-    for group in _event_groups(events):
+    groups = [
+        g
+        for g in _event_groups(events)
+        if g["effective_session"] is not None and g["effective_session"] in previous
+    ]
+    read = {
+        g["effective_session"]: _read_references(g, prices, previous, tolerance_bps) for g in groups
+    }
+    # Sessions whose terms imply a step their own references deny, while the
+    # open shows it: there the terms stand.
+    flat_days = {day for day, r in read.items() if r["flat_reference"] is not None}
+    following = {p: d for d, p in previous.items()}
+    for group in groups:
         day = group["effective_session"]
-        if day is None or day not in previous:
-            continue
         prior = previous[day]
         before = prices[prior]["close"]
         ex_dates = group["ex_date"]
@@ -194,23 +275,26 @@ def stock_event_series(
         if refs and (len(refs) != 1 or group["height"] != 1):
             findings.append({**detail, "reason": "ambiguous event reference"})
             continue
-        cash = sum(_zero(v) for v in group["_dividend"])
-        shares = sum(
-            _zero(b) + _zero(t) + _zero(a)
-            for b, t, a in zip(
-                group["_bonus"], group["_transfer"], group["_allotment"], strict=True
+        r = read[day]
+        refs, quote, flat_reference = r["refs"], r["quote"], r["flat_reference"]
+        denominator, by_terms = r["denominator"], r["by_terms"]
+        opening = prices[day].get("open")
+        beside = [n for n in (prior, following.get(day)) if n in flat_days]
+        if beside and (
+            # Early Tushare rows can date the exchange's reference one session
+            # off: 000419.SZ quotes 14.63 on 1996-12-27, which opened at 29.20.
+            (
+                refs
+                and r["terms"] == _NO_TERMS
+                and opening
+                and _agrees("opening_gap", before / opening, 1.0, 0.0, size=before / refs[0])
             )
-        )
-        allot_cash = sum(_zero(v) for v in group["_allot_cash"])
-        split = math.prod(1.0 if v is None else v for v in group["_split"])
-        denominator = (1.0 + shares) * split
-        reference = (
-            refs[0]
-            if refs
-            else (before - cash + allot_cash) / denominator
-            if denominator > 0
-            else 0
-        )
+            # TDX can list one event on two sessions (000793.SZ 2000-03-13/14).
+            or any(r["terms"] == read[n]["terms"] for n in beside)
+        ):
+            findings.append({**detail, "confirmed": "the adjacent session holds this event"})
+            continue
+        reference = refs[0] if refs else by_terms
         if not (before > 0 and reference > 0 and math.isfinite(reference)):
             findings.append({**detail, "reason": "event terms imply an invalid reference"})
             continue
@@ -245,10 +329,13 @@ def stock_event_series(
             # evidence as a native pre_close on the bar, which history lacks.
             # The share-reform window never reaches here without share counts.
             evidence.append(("exchange_reference", before / refs[0]))
-        quote = None if by_shares else prices[day].get("pre_close")
+        quote = None if by_shares else quote
         quote_source = prices[day].get("source") or ""
         if quote is not None and quote > 0 and not quote_source.startswith("derived"):
             evidence.append(("native_pre_close", before / quote))
+        if flat_reference is not None and not by_shares and opening and opening > 0:
+            detail.update(flat_reference=flat_reference)
+            evidence.append(("opening_gap", before / opening))
         action_sources = group["sources"]
         if (
             not by_shares
@@ -275,12 +362,14 @@ def stock_event_series(
             reference_price=reference,
             evidence={name: value for name, value in evidence},
         )
-        if not evidence or any(abs(value / expected - 1.0) > tolerance for _, value in evidence):
+        if not evidence or not all(
+            _agrees(name, value, expected, tolerance) for name, value in evidence
+        ):
             findings.append({**detail, "reason": "independent reference missing or disagrees"})
             continue
         # A nearby matching vendor step can be a date offset. Without stronger
         # date evidence, adding a second step would count the event twice.
-        index = dates.index(day)
+        index = date_index[day]
         neighbors = dates[max(1, index - 2) : min(len(dates), index + 3)]
         if any(
             neighbor != day
@@ -293,12 +382,18 @@ def stock_event_series(
             continue
         adjustments[day] = expected / actual
         findings.append({**detail, "correction": adjustments[day]})
-    scale = 1.0
-    rebuilt = []
-    for day, factor in series.iter_rows():
-        scale *= adjustments.get(day, 1.0)
-        rebuilt.append(factor * scale)
-    return series.with_columns(pl.Series("factor", rebuilt)), findings
+    if not adjustments:
+        return series, findings
+    adj_df = pl.DataFrame(
+        {"trade_date": list(adjustments.keys()), "_adj": list(adjustments.values())},
+        schema={"trade_date": pl.Date, "_adj": pl.Float64},
+    )
+    rebuilt = (
+        series.join(adj_df, on="trade_date", how="left")
+        .with_columns((pl.col("factor") * pl.col("_adj").fill_null(1.0).cum_prod()).alias("factor"))
+        .drop("_adj")
+    )
+    return rebuilt, findings
 
 
 def _by_symbol(frame: pl.DataFrame) -> dict[str, pl.DataFrame]:
@@ -343,17 +438,19 @@ def _continue_published(symbol, rebuilt, published, rows, findings):
 
 def _reform_share_counts(config, symbols, read_context=None) -> pl.DataFrame:
     """Float A-share counts by change date, through the share-reform window."""
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
-    from cnequity.storage.read_context import read_root
 
     empty = pl.DataFrame(
         schema={"symbol": pl.String, "change_date": pl.Date, "float_a_shares": pl.Float64}
     )
-    root = read_root(config, "share_structure", read_context)
-    if not dataset_has_parquet(root, committed=False):
+    if not has_dataset(config, "share_structure", context=read_context):
         return empty
-    scan = scan_parquet_root(
-        root, partition_col="change_date", symbols=symbols, end=_SHARE_REFORM[1], committed=False
+    scan = scan_dataset(
+        config,
+        "share_structure",
+        context=read_context,
+        partition_col="change_date",
+        symbols=symbols,
+        end=_SHARE_REFORM[1],
     )
     # Each change appears once per announcement revision, some without the
     # float A count; the last positive count on a date is that date's level.
@@ -381,17 +478,14 @@ def apply_stock_event_factors(
     """Rebuild full raw histories, then select the requested output slice."""
     from cnequity.derive.adj_factors import _action_terms
     from cnequity.derive.factor_arbitration import _cached_batches, baostock_factor_symbol
-    from cnequity.domain.canonical import dedupe_lazy_by_primary_key
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
-    from cnequity.storage.read_context import read_root
     from cnequity.storage.revisions import RevisionStore
 
     if out.is_empty():
         return out, []
-    scope = out.filter(
-        (pl.col("adjust_type") == "hfq")
-        & pl.col("symbol").map_elements(baostock_factor_symbol, return_dtype=pl.Boolean)
-    )
+    eligible = [s for s in out["symbol"].unique().to_list() if baostock_factor_symbol(s)]
+    if not eligible:
+        return out, []
+    scope = out.filter((pl.col("adjust_type") == "hfq") & pl.col("symbol").is_in(eligible))
     if scope.is_empty():
         return out, []
     symbols = scope["symbol"].unique().sort().to_list()
@@ -403,36 +497,43 @@ def apply_stock_event_factors(
     if terms.is_empty():
         return out, []
     symbols = sorted(set(symbols) & set(terms["symbol"].to_list()))
-    root = read_root(config, "daily_bars", read_context)
-    bars_scan = dedupe_lazy_by_primary_key(
-        scan_parquet_root(
-            root, partition_col="trade_date", symbols=symbols, traded_only=True, committed=False
-        ),
+    continued: list[pl.DataFrame] = []
+    if start is None and end is None:
+        symbols, continued = _continue_unchanged(config, scope, terms, symbols, read_context)
+        if not symbols:
+            return _with_replacements(out, continued), []
+    bars_scan = scan_dataset(
+        config,
         "daily_bars",
+        context=read_context,
+        partition_col="trade_date",
+        symbols=symbols,
+        traded_only=True,
+        canonical="daily_bars",
     )
     if "pre_close" not in bars_scan.collect_schema().names():
         bars_scan = bars_scan.with_columns(pl.lit(None, dtype=pl.Float64).alias("pre_close"))
     bar_columns = ["symbol", "trade_date", "close", "pre_close"]
-    if "source" in bars_scan.collect_schema().names():
-        bar_columns.append("source")
+    bar_columns += [c for c in ("open", "source") if c in bars_scan.collect_schema().names()]
     bars = bars_scan.select(bar_columns).collect()
     if bars.is_empty():
-        return out, []
+        return _with_replacements(out, continued), []
     share_counts = _reform_share_counts(config, symbols, read_context)
     if peer is None:
         batches, _ = _cached_batches(config, bars["trade_date"].max())
         peer = pl.concat(batches) if batches else pl.DataFrame()
-    stored_root = read_root(config, "adj_factors", read_context)
     stored = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(
-                stored_root, partition_col="trade_date", symbols=symbols, committed=False
-            ),
+        scan_dataset(
+            config,
             "adj_factors",
+            context=read_context,
+            partition_col="trade_date",
+            symbols=symbols,
+            canonical="adj_factors",
         )
         .filter(pl.col("adjust_type") == "hfq")
         .collect()
-        if dataset_has_parquet(stored_root, committed=False)
+        if has_dataset(config, "adj_factors", context=read_context)
         else scope
     )
     revision = RevisionStore(
@@ -448,20 +549,18 @@ def apply_stock_event_factors(
     bars_by = _by_symbol(bars)
     terms_by = _by_symbol(terms)
     counts_by = _by_symbol(share_counts)
+    originals = _by_symbol(load_caches(config, symbols))
     peer_by = (
         _by_symbol(peer.select("symbol", "trade_date", "factor")) if not peer.is_empty() else {}
     )
     for symbol in symbols:
         rows = scope_by.get(symbol, scope.clear())
-        original = (
-            config.meta_root / "adj_factors_cache" / f"{symbol.replace('.', '_')}_hfq.parquet"
-        )
         published = stored_by.get(symbol, stored.clear())
         sources = set(published["source"].drop_nulls()) if "source" in published.columns else set()
         if sources and not sources.issubset({"sina", SOURCE}):
             continue
-        if original.exists():
-            raw = pl.read_parquet(original).select("trade_date", "factor")
+        if symbol in originals:
+            raw = originals[symbol].select("trade_date", "factor")
         elif sources == {"sina"}:
             raw = published.select("trade_date", "factor")
         else:
@@ -493,10 +592,15 @@ def apply_stock_event_factors(
         )
         findings.extend({"symbol": symbol, **event} for event in events)
         rebuilt = preserve_pending_steps(rebuilt, published, events, SOURCE)
-        if not any("correction" in event for event in events):
+        starts = [date.fromisoformat(e["trade_date"]) for e in events if "correction" in e]
+        if SOURCE in sources:
+            # A stored correction the rebuild no longer makes must come out too,
+            # even with nothing new to correct or only later corrections.
+            starts.append(published.filter(pl.col("source") == SOURCE)["trade_date"].min())
+        if not starts:
             continue
         rebuilt = _continue_published(symbol, rebuilt, published, rows, findings)
-        first = min(date.fromisoformat(e["trade_date"]) for e in events if "correction" in e)
+        first = min(starts)
         selected = (
             rows.select("symbol", "trade_date", "adjust_type", pl.col("factor").alias("_original"))
             .sort("trade_date")
@@ -509,14 +613,167 @@ def apply_stock_event_factors(
             .rename({"factor": "_stock_factor"})
         )
         replacements.append(selected)
+    return _with_replacements(out, [*continued, *replacements]), findings
+
+
+def _with_replacements(out: pl.DataFrame, replacements: list[pl.DataFrame]) -> pl.DataFrame:
+    """*out* with each replaced row's factor, its vendor now this module's source."""
     if not replacements:
-        return out, findings
-    return out.join(
-        pl.concat(replacements), on=["symbol", "trade_date", "adjust_type"], how="left"
-    ).with_columns(
-        pl.coalesce("_stock_factor", "factor").alias("factor"),
-        pl.when(pl.col("_stock_factor").is_not_null())
-        .then(pl.lit(SOURCE))
-        .otherwise(pl.col("_vendor") if "_vendor" in out.columns else pl.col("source"))
-        .alias("_vendor"),
-    ).drop("_stock_factor"), findings
+        return out
+    return (
+        out.join(pl.concat(replacements), on=["symbol", "trade_date", "adjust_type"], how="left")
+        .with_columns(
+            pl.coalesce("_stock_factor", "factor").alias("factor"),
+            pl.when(pl.col("_stock_factor").is_not_null())
+            .then(pl.lit(SOURCE))
+            .otherwise(pl.col("_vendor") if "_vendor" in out.columns else pl.col("source"))
+            .alias("_vendor"),
+        )
+        .drop("_stock_factor")
+    )
+
+
+#: How far back a symbol's stored tip may lie. A symbol whose last stored
+#: session is older (a long halt, a new listing) is rebuilt in full.
+_TIP_LOOKBACK = timedelta(days=45)
+
+
+def _continue_unchanged(config, scope, terms, symbols, read_context):
+    """Split *symbols* into those to rebuild and the rows that follow from stored history.
+
+    A daily derive used to rebuild every symbol that ever had an action from
+    its whole bar and factor history: ~5,000 symbols, ~30 s and 4 GB a day,
+    to learn the same corrections again. A symbol's new sessions can only
+    differ from its stored series through an event they contain. Without one,
+    the rebuild changes no stored level, and :func:`_continue_published` keeps
+    the new rows on the stored level, so each new factor is the stored tip
+    times the vendor's own step since it:
+    ``tip * vendor(day) / vendor(tip)``.
+
+    That holds when the tip is a traded session in the same week (an ex-date inside a halt
+    takes effect on the session trading resumes, which may lie past the
+    tip), the stored series comes only from the vendor and this module, and
+    the vendor's original series is cached. Every other symbol is returned
+    for the full rebuild, as is every symbol of a scoped repair. Only a tip
+    this module wrote carries a correction forward; on a vendor tip the
+    rebuild would leave the new rows as they are.
+
+    Returns ``(symbols to rebuild, replacement frames)``.
+    """
+
+    if not symbols or not has_dataset(config, "adj_factors", context=read_context):
+        return symbols, []
+    new = (
+        scope.filter(pl.col("symbol").is_in(symbols))
+        .group_by("symbol")
+        .agg(pl.col("trade_date").min().alias("_first"), pl.col("trade_date").max().alias("_last"))
+    )
+    stored = scan_dataset(
+        config,
+        "adj_factors",
+        context=read_context,
+        partition_col="trade_date",
+        symbols=symbols,
+        canonical="adj_factors",
+    ).filter(pl.col("adjust_type") == "hfq")
+    # Every source the symbol's series has ever had, not just its recent ones.
+    clean = set(
+        stored.group_by("symbol")
+        .agg(pl.col("source").is_in(["sina", SOURCE]).all().alias("_clean"))
+        .filter("_clean")
+        .collect()["symbol"]
+        .to_list()
+    )
+    first = new["_first"].min()
+    tips = (
+        stored.filter(pl.col("trade_date").is_between(first - _TIP_LOOKBACK, new["_last"].max()))
+        .select("symbol", "trade_date", "factor", "source")
+        .collect()
+        .join(new, on="symbol")
+        .filter(pl.col("trade_date") < pl.col("_first"))
+        .sort("trade_date")
+        .group_by("symbol", maintain_order=True)
+        .last()
+        .filter(pl.col("symbol").is_in(sorted(clean)))
+    )
+    if tips.is_empty():
+        return symbols, []
+    traded = set(
+        scan_dataset(
+            config,
+            "daily_bars",
+            context=read_context,
+            partition_col="trade_date",
+            symbols=tips["symbol"].to_list(),
+            start=tips["trade_date"].min(),
+            end=tips["trade_date"].max(),
+            canonical="daily_bars",
+        )
+        .filter(pl.col("volume") > 0)
+        .select("symbol", "trade_date")
+        .collect()
+        .join(tips.select("symbol", "trade_date"), on=["symbol", "trade_date"])["symbol"]
+        .to_list()
+    )
+    eventful = set(
+        terms.join(tips.select("symbol", "trade_date", "_last"), on="symbol")
+        .filter(
+            (pl.col("ex_date") > pl.col("trade_date")) & (pl.col("ex_date") <= pl.col("_last"))
+        )["symbol"]
+        .to_list()
+    )
+    # The first derive of each week rebuilds everything: a correction that new
+    # evidence now proves for an older event cannot change a continued row
+    # (see :func:`_continue_published`), but it is reported so it gets repaired.
+    same_week = set(
+        tips.filter(pl.col("trade_date").dt.truncate("1w") == pl.col("_last").dt.truncate("1w"))[
+            "symbol"
+        ].to_list()
+    )
+    rebuild = set(symbols) - ((traded & same_week) - eventful)
+    # Only a tip this module wrote carries a correction forward.
+    tips = tips.filter(
+        pl.col("symbol").is_in((traded & same_week) - eventful) & (pl.col("source") == SOURCE)
+    )
+    vendor = (
+        load_caches(config, tips["symbol"].to_list())
+        .rename({"factor": "_vendor_level"})
+        .sort("symbol", "trade_date")
+    )
+
+    def vendor_level(rows: pl.DataFrame) -> pl.DataFrame:
+        return rows.sort("symbol", "trade_date").join_asof(
+            vendor, on="trade_date", by="symbol", strategy="backward", check_sortedness=False
+        )
+
+    bases = vendor_level(tips.select("symbol", "trade_date", pl.col("factor").alias("_tip")))
+    rows = vendor_level(
+        scope.select("symbol", "trade_date", "adjust_type", pl.col("factor").alias("_original"))
+    ).join(
+        bases.select("symbol", "_tip", pl.col("_vendor_level").alias("_base")),
+        on="symbol",
+    )
+    # Without the vendor's own level at the tip and on every new session there
+    # is nothing to continue from.
+    unknown = rows.filter(
+        ~(pl.col("_base") > 0).fill_null(False) | pl.col("_vendor_level").is_null()
+    )["symbol"]
+    rebuild |= set(unknown)
+    replacements = [
+        rows.filter(~pl.col("symbol").is_in(unknown.unique().to_list()))
+        .select(
+            "symbol",
+            "trade_date",
+            "adjust_type",
+            # The vendor's own unchanged level keeps the stored one exactly:
+            # ``tip * x / x`` can land one ulp away and would read as a step.
+            pl.when(pl.col("_vendor_level") == pl.col("_base"))
+            .then(pl.col("_tip"))
+            .otherwise(pl.col("_tip") * (pl.col("_vendor_level") / pl.col("_base")))
+            .alias("_stock_factor"),
+            "_original",
+        )
+        .filter((pl.col("_stock_factor") / pl.col("_original") - 1.0).abs() > 1e-12)
+        .drop("_original")
+    ]
+    return sorted(rebuild), replacements

@@ -4,7 +4,7 @@ import polars as pl
 import pytest
 
 from cnequity.config import Config
-from cnequity.query.reader import MissingAdjustmentError, ReaderError, load, resolve_config
+from cnequity.query.reader import MissingAdjustmentError, ReaderError, load, resolve_config, scan
 from cnequity.query.universe import apply_universe_filter
 
 
@@ -157,7 +157,7 @@ def test_load_daily_bars_universe_filters_st_and_suspended(lake):
         "daily_bars",
         start="2024-06-27",
         end="2024-06-27",
-        universe="all_a",
+        profile="legacy_all_a",
         config=lake,
     )
     assert set(df["symbol"].to_list()) == {"600519.SH"}
@@ -183,7 +183,7 @@ def test_load_universe_drops_invalid_price_placeholders_before_validation(lake):
         "daily_bars",
         start="2024-06-27",
         end="2024-06-27",
-        universe="all_a",
+        profile="legacy_all_a",
         config=lake,
     )
     assert set(df["symbol"].to_list()) == {"600519.SH"}
@@ -226,7 +226,7 @@ def test_load_universe_excludes_cdr_despite_missing_factors(lake):
         start="2024-06-27",
         end="2024-06-27",
         adjust="hfq",
-        universe="all_a",
+        profile="legacy_all_a",
         strict_adj=True,
         config=lake,
     )
@@ -316,13 +316,13 @@ def test_universe_filter_bounds_status_scan_to_bar_window(monkeypatch, tmp_path)
     from cnequity.query import universe as universe_mod
 
     requested: dict[str, object] = {}
-    original = universe_mod.scan_parquet_root
+    original = universe_mod.scan_dataset
 
     def bounded_scan(*args, **kwargs):
         requested.update(kwargs)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(universe_mod, "scan_parquet_root", bounded_scan)
+    monkeypatch.setattr(universe_mod, "scan_dataset", bounded_scan)
 
     out = apply_universe_filter(
         pl.DataFrame(
@@ -370,7 +370,7 @@ def test_strict_all_a_filter_rejects_partial_status_coverage(lake):
             "daily_bars",
             start="2024-06-27",
             end="2024-06-27",
-            universe="all_a",
+            profile="legacy_all_a",
             strict_universe=True,
             config=lake,
         )
@@ -383,7 +383,7 @@ def test_strict_all_a_filter_requires_historical_st_evidence(lake):
             "daily_bars",
             start="2024-06-27",
             end="2024-06-27",
-            universe="all_a",
+            profile="legacy_all_a",
             strict_universe=True,
             config=lake,
         )
@@ -521,13 +521,13 @@ def test_load_raises_when_data_root_has_no_dataset(tmp_path):
 
 def test_load_index_bars_rejects_universe_filter(lake):
     with pytest.raises(ReaderError, match="universe filter applies to daily_bars only"):
-        load("index_bars", universe="all_a", config=lake)
+        load("index_bars", profile="legacy_all_a", config=lake)
 
 
 @pytest.mark.parametrize("dataset", ["minute_bars", "minute_bars_5m", "fund_flow"])
 def test_load_rejects_universe_filter_for_non_daily_datasets(lake, dataset):
     with pytest.raises(ReaderError, match="universe filter applies to daily_bars only"):
-        load(dataset, universe="all_a", config=lake)
+        load(dataset, profile="legacy_all_a", config=lake)
 
 
 def test_strict_all_a_filter_rejects_empty_bar_scope(lake):
@@ -536,7 +536,7 @@ def test_strict_all_a_filter_rejects_empty_bar_scope(lake):
             "daily_bars",
             start="2024-06-28",
             end="2024-06-28",
-            universe="all_a",
+            profile="legacy_all_a",
             strict_universe=True,
             config=lake,
         )
@@ -892,3 +892,46 @@ def test_qfq_window_inside_a_suspension_anchors_on_the_carried_factor(tmp_path):
 
     assert df["adj_is_exact"].to_list() == [True]
     assert df["adj_close"].to_list() == pytest.approx([10.0])
+
+
+def test_list_datasets_reuses_a_catalog_snapshot_and_follows_the_next_publish(tmp_path):
+    from tests.catalog_seed import publish_rows
+
+    from cnequity.query.reader import list_datasets
+
+    cfg = Config(data_root=tmp_path / "lake")
+    bars = pl.DataFrame(
+        {
+            "symbol": ["600000.SH"],
+            "trade_date": [date(2024, 6, 18)],
+            "open": [10.0],
+            "high": [10.0],
+            "low": [10.0],
+            "close": [10.0],
+            "volume": [100.0],
+            "amount": [1000.0],
+            "source": ["test"],
+            "data_version": ["v1"],
+            "fetched_at": ["2024-06-18T10:00:00+00:00"],
+        }
+    )
+    assert publish_rows(cfg, "daily_bars", bars) is not None
+    first = list_datasets(config=cfg).filter(pl.col("dataset") == "daily_bars").to_dicts()[0]
+    again = list_datasets(config=cfg).filter(pl.col("dataset") == "daily_bars").to_dicts()[0]
+    assert again == first
+    later = bars.with_columns(pl.lit(date(2024, 6, 19)).alias("trade_date"))
+    assert publish_rows(cfg, "daily_bars", later) is not None
+    updated = list_datasets(config=cfg).filter(pl.col("dataset") == "daily_bars").to_dicts()[0]
+    assert updated["coverage_end"] == date(2024, 6, 19)
+    assert updated["revision_id"] != first["revision_id"]
+
+
+@pytest.mark.parametrize("symbols", ["600519.SH", "600519", ["sh600519"], ["600519", "600519.SH"]])
+def test_load_reads_every_spelling_of_a_symbol(lake, symbols):
+    assert load("daily_bars", symbols=symbols, config=lake)["symbol"].to_list() == ["600519.SH"]
+    assert scan("daily_bars", symbols=symbols, config=lake).collect().height == 1
+
+
+def test_load_refuses_a_name_instead_of_returning_no_rows(lake):
+    with pytest.raises(ReaderError, match="not a symbol"):
+        load("daily_bars", symbols=["贵州茅台"], config=lake)

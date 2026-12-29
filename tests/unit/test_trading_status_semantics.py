@@ -252,31 +252,14 @@ def test_a_lake_with_no_delistings_writes_only_vendor_rows(lake, monkeypatch):
 # --- downstream consumers -----------------------------------------------------
 
 
-def test_a_halted_st_name_keeps_the_narrow_limit_band():
-    """The concrete damage the single column caused, in the derive that read it.
-
-    `market_breadth` picks ±5% for a risk-warned name and ±10% otherwise. Under
-    the old encoding a halted ST stock read as `suspended`, so every one of its
-    sessions was measured against the wrong band.
-    """
-    from cnequity.derive.market_breadth import _limit_threshold
-
-    assert _limit_threshold("000711.SZ", True) == 0.045
-    assert _limit_threshold("000711.SZ", False) == 0.095
-    assert _limit_threshold("000711.SZ", None) == 0.095
-    # Board bands still apply when there is no risk warning.
-    assert _limit_threshold("300750.SZ", False) == 0.195
-    assert _limit_threshold("920001.BJ", False) == 0.295
-
-
 def test_market_breadth_reads_risk_warning_from_a_halted_st_row(tmp_path):
     """End to end: the frame `market_breadth` builds must carry the flag."""
+    from tests.catalog_seed import publish_rows
+
     from cnequity.derive.market_breadth import _read_trading_status
 
-    root = tmp_path / "trading_status"
-    part = root / f"trade_date={TD.isoformat()}"
-    part.mkdir(parents=True)
-    with_provenance(
+    cfg = Config(data_root=tmp_path / "lake")
+    rows = with_provenance(
         pl.DataFrame(
             {
                 "symbol": ["000711.SZ", "600519.SH"],
@@ -288,9 +271,10 @@ def test_market_breadth_reads_risk_warning_from_a_halted_st_row(tmp_path):
         ),
         source="eastmoney",
         data_version="v1",
-    ).write_parquet(part / "p.parquet")
+    )
+    publish_rows(cfg, "trading_status", rows)
 
-    out = _read_trading_status(root, TD)
+    out = _read_trading_status(cfg, TD)
     flags = {r["symbol"]: r["risk_warning"] for r in out.iter_rows(named=True)}
     assert flags == {"000711.SZ": True, "600519.SH": False}
 
@@ -334,41 +318,6 @@ def test_the_tradable_universe_keeps_an_ordinary_name():
 # --- migration ----------------------------------------------------------------
 
 
-def test_eastmoney_does_not_claim_not_st_for_an_exchange_its_board_skips():
-    """`_ST_FS` selects m:0 (Shenzhen) and m:1 (Shanghai). Beijing has no market
-    code in it, so "absent from the returned set" means the board never looked.
-
-    Read as "not ST", that published `risk_warning=False` for all 343 live
-    Beijing names every day, while the exchange was listing *ST康乐, *ST田野 and
-    *ST同辉. Null is what the lake means by unknown, and `st_coverage` is what
-    tracks where the evidence is actually missing.
-    """
-    from cnequity.adapters.eastmoney import trading_status as em
-
-    captured: dict = {}
-
-    class _Client:
-        def close(self):
-            return None
-
-    monkeypatch = pytest.MonkeyPatch()
-    try:
-        monkeypatch.setattr(em, "_fetch_st_symbols", lambda client: {"600519.SH"})
-        monkeypatch.setattr(em, "_fetch_suspended_symbols", lambda client, day: set())
-        out = em.fetch_trading_status_eastmoney(
-            ["600519.SH", "000001.SZ", "920023.BJ"],
-            date(2026, 9, 15),
-            client=_Client(),
-        )
-    finally:
-        monkeypatch.undo()
-
-    captured = {r["symbol"]: r["risk_warning"] for r in out.to_dicts()}
-    assert captured["600519.SH"] is True
-    assert captured["000001.SZ"] is False
-    assert captured["920023.BJ"] is None
-
-
 def test_a_delisted_name_with_no_simplified_name_has_unknown_risk_warning(tmp_path):
     """The 简称 is the only ST evidence left once the boards drop a symbol, so
     its absence is the absence of evidence — not a clean bill of health.
@@ -407,7 +356,7 @@ def test_beijing_rows_come_from_the_beijing_exchange_not_eastmoney(tmp_path, mon
     The replacement is row-for-row: same symbols, so the step's own
     completeness check still sees the scope it asked for.
     """
-    from cnequity.adapters.bse.trading_status import BseStatusResult
+    from cnequity.datasets.trading_status.bse import BseStatusResult
     from cnequity.steps import reference
 
     vendor = pl.DataFrame(
@@ -436,7 +385,7 @@ def test_beijing_rows_come_from_the_beijing_exchange_not_eastmoney(tmp_path, mon
         listed=frozenset({"920023.BJ"}),
     )
     monkeypatch.setattr(
-        "cnequity.adapters.bse.trading_status.fetch_trading_status_bse",
+        "cnequity.datasets.trading_status.bse.fetch_trading_status_bse",
         lambda *a, **k: board,
     )
 
@@ -470,7 +419,7 @@ def _write_listing(cfg, rows):
             "symbol": [r["symbol"] for r in rows],
             "name": [None] * len(rows),
             "exchange": [r["symbol"].rsplit(".", 1)[-1] for r in rows],
-            "asset_type": ["stock"] * len(rows),
+            "asset_type": [r.get("asset_type", "stock") for r in rows],
             "list_date": [r.get("list_date") for r in rows],
             "delist_date": [None] * len(rows),
             "prev_symbol": [None] * len(rows),
@@ -500,8 +449,7 @@ def _all_normal(symbols, day, **_kw):
 
 
 def _boards(monkeypatch, *, sh_sz: list[str] | None, bj: dict[str, str] | None = None):
-    from cnequity.adapters.bse import trading_status as bse
-    from cnequity.adapters.exchange import trading_status as exchange
+    from cnequity.datasets.trading_status import bse, exchange
 
     def _exchange(symbols, day, *, config=None):
         if sh_sz is None:
@@ -513,6 +461,14 @@ def _boards(monkeypatch, *, sh_sz: list[str] | None, bj: dict[str, str] | None =
         )
 
     monkeypatch.setattr(exchange, "fetch_trading_status_exchange", _exchange)
+    # A fund with no print is on no fund board either: no row, both boards up.
+    monkeypatch.setattr(
+        exchange,
+        "fetch_fund_trading_status_exchange",
+        lambda symbols, day, **_kw: exchange.ExchangeStatusResult(
+            rows=pl.DataFrame(), covered=frozenset({"sse", "szse"}), failures={}
+        ),
+    )
     monkeypatch.setattr(bse, "board_names", lambda day, **_kw: (dict(bj or {}), bj is not None))
     monkeypatch.setattr(
         bse,
@@ -661,3 +617,59 @@ def test_an_undated_code_no_board_lists_is_not_counted_as_missing(lake, monkeypa
     assert finding["coverage"][0]["without_row"] == 0
     assert finding["coverage"][0]["undated_without_row"] == 1
     assert result.get("status") != "warning"
+
+
+def test_a_fund_no_board_lists_is_left_to_its_bars_while_a_stock_is_owed(lake, monkeypatch):
+    """A thin LOF drops off the boards on days it does not trade; a stock may not."""
+    from cnequity.steps import reference
+
+    _write_listing(
+        lake,
+        [
+            {"symbol": "600519.SH", "list_date": date(2001, 8, 27)},
+            {"symbol": "501006.SH", "list_date": date(2016, 1, 4), "asset_type": "etf"},
+        ],
+    )
+    monkeypatch.setattr(
+        reference,
+        "fetch_trading_status",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("EastMoney down")),
+    )
+    _boards(monkeypatch, sh_sz=["600519.SH"])
+
+    result = reference.step_trading_status(lake, TD, "run-fund", {})
+
+    finding = next(
+        f
+        for f in result["context_updates"]["audit_findings"]
+        if f["check"] == "trading_status_cached_fallback"
+    )
+    assert finding["severity"] == "info"
+    assert finding["coverage"][0]["without_row"] == 0
+    assert finding["coverage"][0]["funds_left_to_bars"] == 1
+    assert result.get("status") != "warning"
+    # No status is invented for the fund: its bars decide after compact.
+    assert _staged(lake)["symbol"].to_list() == ["600519.SH"]
+
+
+def test_a_stock_no_board_lists_still_degrades_the_step(lake, monkeypatch):
+    from cnequity.steps import reference
+
+    _write_listing(
+        lake,
+        [
+            {"symbol": "501006.SH", "list_date": date(2016, 1, 4), "asset_type": "etf"},
+            {"symbol": "000001.SZ", "list_date": date(1991, 4, 3)},
+        ],
+    )
+    monkeypatch.setattr(
+        reference,
+        "fetch_trading_status",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("EastMoney down")),
+    )
+    _boards(monkeypatch, sh_sz=["501006.SH"])
+
+    result = reference.step_trading_status(lake, TD, "run-stock", {})
+
+    assert result["status"] == "warning"
+    assert result["coverage_status"] == "partial"

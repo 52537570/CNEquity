@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 import cnequity.steps  # noqa: F401 — register the built-in steps
-from cnequity.domain.datasets import DATASETS
+from cnequity.domain.datasets import DATASETS, RESAMPLED_MINUTE_DATASETS, RETIRED_STEPS
 from cnequity.orchestrator.deps import committed_reads_in_run
 from cnequity.orchestrator.engine import JobEngine
 from cnequity.orchestrator.registry import (
@@ -18,23 +18,23 @@ from cnequity.orchestrator.registry import (
 # Datasets no registered step writes, and what does.
 EXTERNALLY_PRODUCED = {
     "delisting_events": "steps/delisted.py, from the delisted maintenance commands",
-    "minute_bars_15m": "`cne derive minute_bars_15m`",
-    "minute_bars_30m": "`cne derive minute_bars_30m`",
-    "minute_bars_60m": "`cne derive minute_bars_60m`",
+    "delisting_evidence": "steps/delisted.py, whenever the delisting catalogue changes",
+    "cell_decisions": "storage/repairs/cell_decisions.py, with the rows a correction rule changed",
 }
 
-# The receipt keys the engine hard-coded before the registry carried outputs.
-_LEGACY_RECEIPT_KEYS = {
+# Steps whose receipts use the physical dataset name.
+_DATASET_RECEIPT_KEYS = {
     "derive_adj_factors": "adj_factors",
     "derive_industry_index": "industry_index",
     "derive_futures_continuous": "futures_continuous",
     "derive_option_greeks": "option_greeks",
+    **{f"derive_{dataset}": dataset for dataset in RESAMPLED_MINUTE_DATASETS},
 }
 
 
 def test_receipt_keys_are_unchanged_for_every_step():
     for name in STEP_REGISTRY:
-        assert receipt_dataset(name) == _LEGACY_RECEIPT_KEYS.get(name, name), name
+        assert receipt_dataset(name) == _DATASET_RECEIPT_KEYS.get(name, name), name
         assert JobEngine._step_dataset(name, {}) == receipt_dataset(name)
 
 
@@ -44,7 +44,8 @@ def test_an_explicit_result_dataset_still_wins():
 
 def test_every_dataset_has_a_producer():
     produced = {dataset for entry in STEP_REGISTRY.values() for dataset in entry.outputs}
-    missing = sorted(set(DATASETS) - produced - set(EXTERNALLY_PRODUCED))
+    # A retired dataset keeps its history and has no producer left.
+    missing = sorted(set(DATASETS) - produced - set(EXTERNALLY_PRODUCED) - set(RETIRED_STEPS))
     assert missing == [], f"no step declares these in `outputs`: {missing}"
     # And the allowlist cannot quietly go stale.
     assert not (produced & set(EXTERNALLY_PRODUCED))
@@ -108,6 +109,8 @@ def test_an_unregistered_dataset_is_refused_at_registration():
 def test_committed_reads_in_the_same_run_are_reported():
     steps = ["instruments", "daily_bars", "trading_status_derive", "compact", "derive_adj_factors"]
     assert committed_reads_in_run(steps) == [
+        # Listing dates fall back to last run's bars, never this run's.
+        ("instruments", "daily_bars", "daily_bars"),
         ("trading_status_derive", "daily_bars", "daily_bars"),
         ("trading_status_derive", "instruments", "instruments"),
     ]

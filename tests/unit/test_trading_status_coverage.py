@@ -3,6 +3,7 @@ from datetime import date
 
 import polars as pl
 import pytest
+from tests.catalog_seed import commit_tree, layer_root
 
 from cnequity.config import Config
 from cnequity.quality.audit import run_audit
@@ -44,6 +45,7 @@ def test_snapshot_restores_coverage_evidence_without_live_credentials(tmp_path):
         root = (cfg.derived_root if dataset == "adj_factors" else cfg.curated_root) / dataset
         root.mkdir(parents=True)
         pl.DataFrame({"trade_date": [day]}).write_parquet(root / "part.parquet")
+    _publish_trees(cfg)
     store = SnapshotStore(cfg, tmp_path / "snapshots")
     manifest = store.create("research", ["daily_bars"], research=True)
     assert json.loads(manifest.read_text())["research_inputs"]["dependency_closure"]
@@ -57,7 +59,9 @@ def test_snapshot_restores_coverage_evidence_without_live_credentials(tmp_path):
     assert st_evidence_coverage_report(restored, day, day)["verified"]
     for receipt in (cfg.meta_root / "quality/coverage").rglob("*.json"):
         receipt.unlink()
-    assert not st_evidence_coverage_report(cfg, day, day)["verified"]
+    # Without its receipt the live lake still has the session's own reading.
+    live = st_evidence_coverage_report(cfg, day, day)
+    assert live["source_coverage"]["baostock"]["coverage_start"] == day.isoformat()
     assert st_evidence_coverage_report(restored, day, day)["verified"]
     saved = next((store.path("research") / "meta/quality/coverage").rglob("*.json"))
     saved.write_text("{}")
@@ -70,14 +74,15 @@ def test_snapshot_rejects_evidence_changed_during_capture(tmp_path, monkeypatch)
     _write_bars_partition(cfg, day)
     _write_status_partition(cfg, day, source="baostock")
     _write_st_receipt(cfg, day, day)
+    _publish_trees(cfg)
     store = SnapshotStore(cfg)
-    original = store._source_root
+    original = store._current_revisions
 
-    def mutate(dataset):
+    def mutate(datasets):
         next((cfg.meta_root / "quality/coverage").rglob("*.json")).write_text("{}")
-        return original(dataset)
+        return original(datasets)
 
-    monkeypatch.setattr(store, "_source_root", mutate)
+    monkeypatch.setattr(store, "_current_revisions", mutate)
     with pytest.raises(RuntimeError, match="evidence changed"):
         store.create("racing", ["daily_bars"])
     assert not store.path("racing").exists()
@@ -91,19 +96,14 @@ def test_receipt_integrity_uses_selected_status_generation(tmp_path):
     _write_st_receipt(cfg, day, day)
     store = RevisionStore(cfg.meta_root, cfg.curated_root)
     path = cfg.curated_root / "trading_status" / f"trade_date={day}" / "part-0.parquet"
-    store.commit(
-        "trading_status",
-        run_id="evidence",
-        changed_files=[path],
-        schema_version=1,
-        contract_fingerprint="test",
-    )
+    _publish_trees(cfg)
     selected = ReadContext.capture(
         cfg, {"daily_bars", "instruments", "trading_status"}, {"trading_status": 1}
     )
     assert st_evidence_coverage_report(cfg, day, day, read_context=selected)["verified"]
     pl.read_parquet(path).with_columns(pl.lit("eastmoney").alias("source")).write_parquet(path)
-    store.commit(
+    commit_tree(
+        store,
         "trading_status",
         run_id="missing-evidence",
         changed_files=[path],
@@ -114,6 +114,29 @@ def test_receipt_integrity_uses_selected_status_generation(tmp_path):
     # Same quality receipt, different retained data: no latest-root or cached
     # integrity result from the current generation may leak into this read.
     assert st_evidence_coverage_report(cfg, day, day, read_context=selected)["verified"]
+
+
+def _publish_trees(cfg: Config) -> None:
+    """Publish each hand-written dataset tree into the lake's catalog, as a lake holds it now."""
+    from cnequity.domain.contracts import data_contract_fingerprint, dataset_contract
+    from cnequity.domain.datasets import DATASETS
+    from cnequity.query import catalog_read
+
+    store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root)
+    for dataset in sorted(DATASETS):
+        tree = layer_root(store, dataset) / dataset
+        files = sorted(tree.rglob("*.parquet")) if tree.is_dir() else []
+        if files:
+            contract = dataset_contract(dataset)
+            commit_tree(
+                store,
+                dataset,
+                run_id=f"seed-{dataset}",
+                changed_files=files,
+                schema_version=int(contract["schema_version"]),
+                contract_fingerprint=data_contract_fingerprint(dataset),
+            )
+    catalog_read.close_all()
 
 
 def _write_status_partition(
@@ -641,7 +664,7 @@ def test_st_receipt_rejects_duplicate_primary_rows(tmp_path):
         "unresolved_symbols": [],
     }
 
-    with pytest.raises(ValueError, match="reach curated storage"):
+    with pytest.raises(ValueError, match="are published"):
         publish_st_coverage_receipt(cfg, checkpoint)
 
 
@@ -863,3 +886,35 @@ def test_audit_st_evidence_uses_last_traded_bar_on_weekend(tmp_path):
     assert coverage[0]["severity"] == "info"
     assert coverage[0]["st_evidence_verified"] is True
     assert coverage[0]["daily_bars_end"] == last_trading_day.isoformat()
+
+
+def test_sessions_the_exchange_read_extend_a_receipt_that_stopped(tmp_path):
+    """Past the last sweep, a session every traded name was read in is backed."""
+    cfg = Config(data_root=tmp_path / "lake")
+    swept, read, carried = date(2024, 6, 27), date(2024, 6, 28), date(2024, 7, 1)
+    _write_status_partition(cfg, swept, source="baostock")
+    _write_status_partition(cfg, read, source="exchange")
+    _write_status_partition(cfg, carried, source="exchange_cached")
+    for day in (swept, read, carried):
+        _write_bars_partition(cfg, day)
+    _write_st_receipt(cfg, swept, swept)
+    _publish_trees(cfg)
+
+    assert st_evidence_coverage_report(cfg, swept, read)["verified"]
+    # A carried row is not a reading of the session it is stamped on.
+    report = st_evidence_coverage_report(cfg, swept, carried)
+    assert not report["verified"]
+    assert report["reason"] == "no_matching_complete_receipt"
+
+
+def test_a_session_without_a_reading_still_needs_the_receipt(tmp_path):
+    cfg = Config(data_root=tmp_path / "lake")
+    day = date(2024, 6, 28)
+    _write_status_partition(cfg, day, source="derived_traded")
+    _write_bars_partition(cfg, day)
+    root = cfg.curated_root / "instruments"
+    root.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"symbol": ["600519.SH"]}).write_parquet(root / "part-merged.parquet")
+    _publish_trees(cfg)
+
+    assert not st_evidence_coverage_report(cfg, day, day)["verified"]

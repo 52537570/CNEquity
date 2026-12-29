@@ -11,7 +11,8 @@ from pathlib import Path
 import pytest
 
 from cnequity.serve.ops.catalog import OpsError
-from cnequity.serve.ops.scheduler_backend import NS, SchedulerBackend, run_command
+from cnequity.serve.ops.scheduler_backend import NS, SchedulerBackend
+from equitylake_core.app.schedule import ScheduleError
 
 
 @pytest.fixture
@@ -37,8 +38,6 @@ def _as_linux_cron(backend) -> None:
         "cnequity.serve.ops.scheduled",
         "--config",
         "/tmp/中文 & 50% config.toml",
-        "--scheduler-lock-dir",
-        "/tmp/cne-locks",
     ]
 
 
@@ -55,7 +54,7 @@ def test_cron_preserves_other_entries_and_escapes_paths(backend, monkeypatch):
         table[0] = input.decode()
         return b""
 
-    monkeypatch.setattr("cnequity.serve.ops.scheduler_backend.run_command", run)
+    monkeypatch.setattr(backend, "run", run)
     artifact = backend.render()
     assert r"50\%" in artifact and "'" in artifact
     assert "cd " in artifact and " && exec " in artifact
@@ -75,13 +74,13 @@ def test_cron_preserves_other_entries_and_escapes_paths(backend, monkeypatch):
 def test_cron_refuses_permission_failures_and_unknown_owned_entry(backend, monkeypatch):
     _as_linux_cron(backend)
     monkeypatch.setattr(
-        "cnequity.serve.ops.scheduler_backend.subprocess.run",
+        "equitylake_core.app.schedule.subprocess.run",
         lambda *_args, **_kwargs: subprocess.CompletedProcess([], 1, b"", b"permission denied"),
     )
-    with pytest.raises(OpsError, match="权限"):
+    with pytest.raises(ScheduleError, match="权限"):
         backend._crontab()
     monkeypatch.setattr(
-        "cnequity.serve.ops.scheduler_backend.subprocess.run",
+        "equitylake_core.app.schedule.subprocess.run",
         lambda *_args, **_kwargs: subprocess.CompletedProcess([], 1, b"", b"no crontab for test"),
     )
     assert backend._crontab() == ""
@@ -92,13 +91,11 @@ def test_cron_refuses_permission_failures_and_unknown_owned_entry(backend, monke
 
 def test_launchd_definition_and_reload_only_owned_agent(backend, monkeypatch):
     backend.platform = "darwin"
-    monkeypatch.setattr(
-        "cnequity.serve.ops.scheduler_backend.os.getuid", lambda: 501, raising=False
-    )
+    monkeypatch.setattr("equitylake_core.app.schedule.os.getuid", lambda: 501, raising=False)
     active = [False]
     calls = []
     monkeypatch.setattr(
-        "cnequity.serve.ops.scheduler_backend.subprocess.run",
+        "equitylake_core.app.schedule.subprocess.run",
         lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0 if active[0] else 1),
     )
 
@@ -110,7 +107,7 @@ def test_launchd_definition_and_reload_only_owned_agent(backend, monkeypatch):
             active[0] = True
         return b""
 
-    monkeypatch.setattr("cnequity.serve.ops.scheduler_backend.run_command", run)
+    monkeypatch.setattr(backend, "run", run)
     artifact = backend.render()
     parsed = plistlib.loads(artifact.encode())
     assert parsed["ProgramArguments"] == backend.argv
@@ -143,7 +140,7 @@ def test_windows_definition_registration_and_removal(backend, monkeypatch):
             saved[0] = ""
         return b""
 
-    monkeypatch.setattr("cnequity.serve.ops.scheduler_backend.run_command", run)
+    monkeypatch.setattr(backend, "run", run)
     artifact = backend.render()
     root = ET.fromstring(artifact)
     assert root.findtext(f".//{{{NS}}}LogonType") == "InteractiveToken"
@@ -159,22 +156,30 @@ def test_windows_definition_registration_and_removal(backend, monkeypatch):
     assert any("/Create" in call for call in calls) and any("/Delete" in call for call in calls)
 
 
-def test_native_command_timeout_and_errors_do_not_leak_output(monkeypatch):
+def test_native_command_timeout_and_errors_do_not_leak_output(backend, monkeypatch):
     def fail(*_args, **_kwargs):
         raise subprocess.TimeoutExpired("secret command", 15)
 
-    monkeypatch.setattr("cnequity.serve.ops.scheduler_backend.subprocess.run", fail)
-    with pytest.raises(OpsError, match="TimeoutExpired"):
-        run_command(["crontab", "-l"])
+    monkeypatch.setattr("equitylake_core.app.schedule.subprocess.run", fail)
+    with pytest.raises(ScheduleError, match="TimeoutExpired"):
+        backend.run(["crontab", "-l"])
     monkeypatch.setattr(
-        "cnequity.serve.ops.scheduler_backend.subprocess.run",
+        "equitylake_core.app.schedule.subprocess.run",
         lambda *_args, **_kwargs: subprocess.CompletedProcess(
             [], 1, b"token=secret", b"password=secret"
         ),
     )
-    with pytest.raises(OpsError) as caught:
-        run_command(["crontab", "-l"])
+    with pytest.raises(ScheduleError) as caught:
+        backend.run(["crontab", "-l"])
     assert "secret" not in str(caught.value)
+
+
+def test_windows_paths_ignore_case_and_slash_style():
+    from equitylake_core.app.schedule import _windows_same
+
+    assert _windows_same(r"C:\Lake\cne", "c:/lake/cne")
+    assert _windows_same('"C:\\Lake\\cne\\"', r"C:\Lake\cne")
+    assert not _windows_same(r"C:\Lake\cne", r"C:\Other")
 
 
 def test_corrupt_plist_is_reported_without_mutation(backend, monkeypatch):
@@ -183,15 +188,6 @@ def test_corrupt_plist_is_reported_without_mutation(backend, monkeypatch):
     backend.plist.write_text("<plist><dict>not closed")
     report = backend.observe()
     assert report["error"] and report["installed"] is None
-
-
-def test_explicit_scheduler_lock_directory_is_in_timer_arguments(tmp_path):
-    backend = SchedulerBackend(
-        tmp_path / "config.toml",
-        tmp_path / "meta",
-        scheduler_lock_dir=str(tmp_path / "shared-locks"),
-    )
-    assert backend.argv[-2:] == ["--scheduler-lock-dir", str(tmp_path / "shared-locks")]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Task Scheduler COM schema")
@@ -206,7 +202,7 @@ def test_native_windows_xml_validates_without_registering_any_task(tmp_path):
         "$s.Connect(); $t=$s.NewTask(0); "
         f"$t.XmlText=(Get-Content -LiteralPath '{escaped}' -Raw); $t.XmlText"
     )
-    result = run_command(["powershell", "-NoProfile", "-NonInteractive", "-Command", script])
+    result = backend.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script])
     assert result
 
 
@@ -215,4 +211,52 @@ def test_native_plist_validates_without_loading_any_agent(tmp_path):
     backend = SchedulerBackend(tmp_path / "中文 配置.toml", tmp_path / "lake")
     path = tmp_path / "job.plist"
     path.write_text(backend.render(), encoding="utf-8")
-    assert b"OK" in run_command(["plutil", "-lint", str(path)])
+    assert b"OK" in backend.run(["plutil", "-lint", str(path)])
+
+
+def test_an_entry_running_a_pinned_python_with_this_command_is_ours(backend, monkeypatch):
+    backend.platform = "darwin"
+    # The launchd path names the user's GUI domain; Windows has no getuid.
+    monkeypatch.setattr("equitylake_core.app.schedule.os.getuid", lambda: 501, raising=False)
+    monkeypatch.setattr(
+        "equitylake_core.app.schedule.subprocess.run",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0),
+    )
+    here = backend.argv[0]
+    backend.plist.parent.mkdir()
+    pinned = ["/pins/abc/bin/python", *backend.argv[1:]]
+    backend.plist.write_bytes(
+        plistlib.dumps({**plistlib.loads(backend.render().encode()), "ProgramArguments": pinned})
+    )
+    seen = backend.observe()
+    assert seen["owned"] and seen["matches"]
+    assert backend.argv == pinned
+    # Another command under the same name is not ours, and this python stays.
+    backend.use_python(here)
+    other = [*pinned[:-1], "/elsewhere/locks"]
+    backend.plist.write_bytes(
+        plistlib.dumps({**plistlib.loads(backend.render().encode()), "ProgramArguments": other})
+    )
+    assert not backend.observe()["owned"]
+    assert backend.argv[0] == here
+
+
+def test_an_entry_an_older_version_wrote_with_retired_arguments_is_ours_and_stale(
+    backend, monkeypatch
+):
+    backend.platform = "darwin"
+    monkeypatch.setattr("equitylake_core.app.schedule.os.getuid", lambda: 501, raising=False)
+    monkeypatch.setattr(
+        "equitylake_core.app.schedule.subprocess.run",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0),
+    )
+    here = list(backend.argv)
+    backend.plist.parent.mkdir()
+    older = ["/pins/abc/bin/python", *here[1:], "--scheduler-lock-dir", "/lake/locks"]
+    backend.plist.write_bytes(
+        plistlib.dumps({**plistlib.loads(backend.render().encode()), "ProgramArguments": older})
+    )
+    seen = backend.observe()
+    # Ours, so installing again may replace it; not matching, so it is rewritten.
+    assert seen["owned"] and not seen["matches"]
+    assert backend.argv == here

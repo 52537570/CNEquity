@@ -27,6 +27,7 @@ from cnequity.cli._shared import (
     config_option,
     emit_json,
     parse_date_option,
+    retention_once,
 )
 from cnequity.domain.datasets import get_dataset
 from cnequity.domain.market_time import shanghai_today
@@ -43,7 +44,13 @@ from cnequity.orchestrator.backfill_request import (
     window as request_window,
 )
 from cnequity.orchestrator.engine import JobEngine
-from cnequity.run_scope import backfill_of, run_flags_of, set_backfill, set_run_flags
+from cnequity.run_scope import (
+    backfill_of,
+    backfill_override,
+    run_flags_of,
+    set_backfill,
+    set_run_flags,
+)
 
 
 @cli.command()
@@ -80,7 +87,7 @@ from cnequity.run_scope import backfill_of, run_flags_of, set_backfill, set_run_
     help=N_(
         "Source to use for this backfill instead of the configured one, without editing the config. "
         "Supported for margin_trading (exchange or eastmoney), financial_statement_items "
-        "(tdx_fin: fill only the items the lake lacks) and option_bars (tushare: SSE/SZSE ETF "
+        "(tdx_fin or eastmoney_f10: fill only the items the lake lacks) and option_bars (tushare: SSE/SZSE ETF "
         "options)."
     ),
 )
@@ -141,6 +148,15 @@ from cnequity.run_scope import backfill_of, run_flags_of, set_backfill, set_run_
         "margin_trading only: concurrency for date advancement. Each request still goes through the shared source rate limiter from the config; must be 1 for other datasets."
     ),
 )
+@click.option(
+    "--redo",
+    type=click.Choice(["gaps", "empty", "all"]),
+    default="gaps",
+    show_default=True,
+    help=N_(
+        "Ask only what the coverage planner says is owed (gaps), also the days it recorded as empty (empty), or every day in the range (all)."
+    ),
+)
 def backfill(
     dataset: str,
     config_path: str,
@@ -154,6 +170,7 @@ def backfill(
     workers: int,
     source: str | None = None,
     refetch: bool = False,
+    redo: str = "gaps",
 ):
     """Backfill a dataset.
 
@@ -163,6 +180,9 @@ def backfill(
     To verify quickly rather than run the whole market, narrow the scope with `--symbols`.
 
     """
+    from cnequity.cli.sync_cmds import suggest_sync
+
+    suggest_sync("backfill", "cne backfill", f"cne sync --datasets {dataset} …")
     request = BackfillRequest(
         dataset=_require_known_dataset(dataset),
         start=parse_date_option(start_str, "--start"),
@@ -175,13 +195,21 @@ def backfill(
         exchanges=tuple(e.upper() for e in exchanges),
         profile=profile,
         plan=plan,
+        redo=redo,
     )
     run_backfill(config_path, request)
 
 
 def _symbol_tuple(symbols_str: str | None) -> tuple[str, ...] | None:
     symbols = comma_values(symbols_str, "--symbols")
-    return None if symbols is None else tuple(dict.fromkeys(s.upper() for s in symbols))
+    if symbols is None:
+        return None
+    from cnequity.domain.symbols import lake_symbols
+
+    try:
+        return tuple(lake_symbols(s.upper() for s in symbols))
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--symbols") from None
 
 
 def run_backfill(config_path: str, request: BackfillRequest) -> None:
@@ -199,12 +227,19 @@ def run_backfill(config_path: str, request: BackfillRequest) -> None:
     if request.source == "tdx_fin":
         _backfill_financials_tdx_fin(config_path, request)
         return
+    if request.source == "eastmoney_f10":
+        _backfill_financials_f10(config_path, request)
+        return
     symbols = None if request.symbols is None else list(request.symbols)
     spec = get_dataset(dataset)
     derivatives = dataset in DERIVATIVE_DATASETS
     cfg = _cfg(config_path)
+    if not plan:
+        from cnequity.storage.free_space import require_free_space
+
+        require_free_space(cfg)
     scope = request_window(request)
-    set_backfill(cfg, refetch=scope.pop("refetch"))
+    set_backfill(cfg, refetch=scope.pop("refetch"), redo=scope.pop("redo"))
     flags = run_flags(request)
     if derivatives:
         import uuid
@@ -220,16 +255,19 @@ def run_backfill(config_path: str, request: BackfillRequest) -> None:
         cfg.margin_trading_source = request.source
     if request.outstanding:
         attach_log_file(cfg, f"backfill-{dataset}")
+        owed = settle_owed_derivations(cfg)
         result = _repair_outstanding(cfg, dataset, request.workers)
+        if owed:
+            result["owed_derivations"] = owed
         emit_json(result, indent=2, default=str)
         if _fetched_nothing(result):
-            _explain_fetched_nothing()
+            _explain_fetched_nothing(result)
             raise SystemExit(1)
-        if code := _run_status_exit_code(result["status"]):
+        if code := _run_status_exit_code(result["status"], result.get("reason_code")):
             raise SystemExit(code)
         return
     if symbols is not None:
-        if not spec.backfill_symbols_in_window:
+        if not spec.backfill.backfill_symbols_in_window:
             _override_scope(cfg, dataset, symbols)
         if not plan:
             click.echo(
@@ -238,6 +276,8 @@ def run_backfill(config_path: str, request: BackfillRequest) -> None:
                 ),
                 err=True,
             )
+    elif not plan:
+        _require_capture_enabled(cfg, dataset)
     set_backfill(cfg, **scope)
     start_d, end_d = request.start, request.end
     if plan:
@@ -257,6 +297,9 @@ def run_backfill(config_path: str, request: BackfillRequest) -> None:
         emit_json(payload, indent=2, default=str, ensure_ascii=False)
         return
     attach_log_file(cfg, f"backfill-{dataset}")
+    # First what an interrupted earlier backfill still owes: its rerun may find
+    # nothing left to fetch, and so nothing to derive from.
+    owed = settle_owed_derivations(cfg)
     if dataset == "trading_status":
         # The per-run bound exists so `cne init` is not held behind baostock's
         # pacing for ten hours. Asking for this backfill by name *is* asking to
@@ -277,12 +320,29 @@ def run_backfill(config_path: str, request: BackfillRequest) -> None:
         bars_before = _bar_fingerprint(cfg, bar_window)
     # Offset-paged sources (intraday) chunk by symbol, not by date, so each
     # symbol pays for locating the window only once.
-    if spec.backfill_chunk_symbols and start_d and end_d:
-        result = _backfill_symbol_chunked(cfg, dataset, start_d, end_d, spec.backfill_chunk_symbols)
-    elif spec.backfill_chunk_days and start_d and end_d:
-        result = _backfill_chunked(cfg, dataset, start_d, end_d, spec.backfill_chunk_days)
-    else:
-        result = _backfill_once(cfg, dataset)
+    with retention_once(cfg) as retention:
+        if spec.backfill.backfill_chunk_symbols and start_d and end_d:
+            result = _backfill_symbol_chunked(
+                cfg, dataset, start_d, end_d, spec.backfill.backfill_chunk_symbols
+            )
+        elif spec.backfill.backfill_chunk_days and start_d and end_d:
+            result = _backfill_chunked(
+                cfg, dataset, start_d, end_d, spec.backfill.backfill_chunk_days
+            )
+        else:
+            result = _backfill_once(cfg, dataset)
+    result.update(retention)
+    if dataset in {"minute_bars", "minute_bars_5m"} and result.get("rows_written"):
+        from cnequity.steps.minute_resamples import MINUTE_RESAMPLE_STEPS
+
+        configured = {step for group in cfg.schedule_groups.values() for step in group.steps}
+        steps = [step for step in MINUTE_RESAMPLE_STEPS if step in configured]
+        if steps:
+            # Run once after all symbol slices have had a chance to publish.
+            result["followup"] = _follow_lineage(
+                result,
+                lambda: JobEngine(cfg).run_job("derive:minute_bars", steps=steps, backfill=True),
+            )
     if (
         dataset in {"futures_bars", "option_bars", "futures_contracts", "option_contracts"}
         and result.get("status") != "failed"
@@ -300,11 +360,13 @@ def run_backfill(config_path: str, request: BackfillRequest) -> None:
     if bars_before is not None and result.get("status") != "failed" and not fetched_nothing:
         _follow_lineage(result, lambda: _after_daily_bars(cfg, bars_before, bar_window, result))
     _explain_watermark_pullback(cfg, dataset, watermark_before, result)
+    if owed:
+        result["owed_derivations"] = owed
     emit_json(result, indent=2, default=str)
     if fetched_nothing:
-        _explain_fetched_nothing()
+        _explain_fetched_nothing(result)
         raise SystemExit(1)
-    code = _run_status_exit_code(result["status"])
+    code = _run_status_exit_code(result["status"], result.get("reason_code"))
     if code:
         raise SystemExit(code)
 
@@ -333,7 +395,7 @@ def _run_delisted_backfill(config_path: str, request: BackfillRequest) -> None:
     if result.get("status") != "failed":
         _follow_lineage(result, lambda: _after_daily_bars(cfg, bars_before, window_, result))
     emit_json(result, indent=2, default=str)
-    if _run_status_exit_code(result["status"]):
+    if _run_status_exit_code(result["status"], result.get("reason_code")):
         raise click.ClickException("delisted recovery execution or publication failed")
 
 
@@ -352,7 +414,21 @@ def _fetched_nothing(result: dict) -> bool:
     )
 
 
-def _explain_fetched_nothing() -> None:
+def _explain_fetched_nothing(result: dict) -> None:
+    errors = [
+        f"{step.get('step')}: {step['error']}"
+        for step in result.get("results") or []
+        if step.get("error")
+    ]
+    if errors and not result.get("fallback"):
+        # No source was tried, so the step's own error is the reason.
+        click.echo(
+            _("✗ This backfill failed before fetching anything: {errors}").format(
+                errors="; ".join(errors)
+            ),
+            err=True,
+        )
+        return
     click.echo(
         _(
             "✗ This backfill fetched nothing usable, so the range stays a gap in the coverage "
@@ -365,13 +441,12 @@ def _explain_fetched_nothing() -> None:
 
 def _watermark(cfg, dataset: str) -> date | None:
     """Current watermark, or None; this feeds an advisory note and must not fail a backfill."""
-    from cnequity.storage.state import StateStore
-
-    meta_root = getattr(cfg, "meta_root", None)
-    if meta_root is None:
+    if getattr(cfg, "meta_root", None) is None:
         return None
+    from cnequity.quality.verify import covered_through
+
     try:
-        return StateStore(meta_root).get_date(dataset)
+        return covered_through(cfg, dataset)
     except (OSError, ValueError):
         return None
 
@@ -422,8 +497,7 @@ def _follow_lineage(result: dict, derive) -> dict:
         )
         summary = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
     if (
-        summary.get("status") in {"failed", "degraded", "warning"}
-        or summary.get("synchronized") is False
+        summary.get("status") in {"failed", "degraded"} or summary.get("synchronized") is False
     ) and result.get("status") == "success":
         result["status"] = "degraded"
     return summary
@@ -448,6 +522,15 @@ def _after_corporate_actions(cfg, before, result: dict) -> dict:
             err=True,
         )
         return {"affected_symbols": 0, "synchronized": True}
+    from cnequity.derive import owed
+
+    with owed.owe(cfg, "corporate_actions", affected) as debt:
+        summary = _action_derives(cfg, affected)
+        debt.settled = True
+    return summary
+
+
+def _action_derives(cfg, affected: list[str]) -> dict:
     return _sync_adj_factors(
         cfg,
         affected,
@@ -478,9 +561,22 @@ def _after_daily_bars(cfg, before, window: tuple[date, date], result: dict) -> d
     no daily step re-derives suspensions at all.
     """
     from cnequity.derive.lineage import changed_bar_scope
-    from cnequity.steps.reference import DERIVE_TAIL_DAYS
 
     affected, first, last = changed_bar_scope(before, _bar_fingerprint(cfg, window))
+    spans = [(first, last, window[1])] if affected else []
+    return _bar_lineage(cfg, result, affected, spans)
+
+
+def _bar_lineage(
+    cfg, result: dict, affected: list[str], spans: list[tuple[date, date, date]]
+) -> dict:
+    """Realign *affected* symbols' factors once, then re-derive each changed span.
+
+    *spans* are ``(first changed month, last changed month, window end)``.
+    One factor sync covers every span: its cost is mostly fixed, so a repair
+    that changed bars in twelve separate months must not pay it twelve times.
+    """
+
     click.echo(_("\nDaily bars backfill finished"), err=True)
     click.echo(
         _("  Written:            {value:,} rows").format(
@@ -497,10 +593,27 @@ def _after_daily_bars(cfg, before, window: tuple[date, date], result: dict) -> d
         summary = {"affected_symbols": 0, "synchronized": True}
         result["adj_factors_sync"] = summary
         return summary
+    first = min(span[0] for span in spans)
+    last = max(span[1] for span in spans)
     click.echo(
         _("  Months changed:     {first:%Y-%m} .. {last:%Y-%m}").format(first=first, last=last),
         err=True,
     )
+    from cnequity.derive import owed
+
+    # Written down before deriving: a command that dies from here on leaves the
+    # scope for the next one (see `cnequity.derive.owed`).
+    with owed.owe(cfg, "daily_bars", affected, spans) as debt:
+        debt.settled = _bar_derives(cfg, result, affected, spans)
+    return {"affected_symbols": len(affected), "status": result.get("status")}
+
+
+def _bar_derives(
+    cfg, result: dict, affected: list[str], spans: list[tuple[date, date, date]]
+) -> bool:
+    """Realign factors and re-derive suspensions; True when each one ran to the end."""
+    from cnequity.steps.reference import DERIVE_TAIL_DAYS
+
     result["adj_factors_sync"] = _follow_lineage(
         result,
         lambda: _sync_adj_factors(
@@ -511,15 +624,97 @@ def _after_daily_bars(cfg, before, window: tuple[date, date], result: dict) -> d
             rerun="cne backfill daily_bars --symbols",
         ),
     )
-    # A halt shows only as a gap between two traded bars, so the window reaches
-    # back past the first changed month by the derive's own tail.
-    month_end = (last.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
-    start = first - timedelta(days=DERIVE_TAIL_DAYS)
-    end = min(month_end, window[1])
-    result["trading_status_derive"] = _follow_lineage(
-        result, lambda: _derive_suspensions(cfg, start, end)
+    derives = [
+        _follow_lineage(result, lambda s=start, e=end: _derive_suspensions(cfg, s, e))
+        for start, end in _suspension_windows(spans, DERIVE_TAIL_DAYS)
+    ]
+    result["trading_status_derive"] = (
+        derives[0] if len(derives) == 1 else {"windows": derives, "status": result.get("status")}
     )
-    return {"affected_symbols": len(affected), "status": result.get("status")}
+    # A derive that raised did not run to the end; a degraded one did.
+    return not any("error" in summary for summary in [result["adj_factors_sync"], *derives])
+
+
+def settle_owed_derivations(cfg) -> list[dict]:
+    """Run the downstream derivations an earlier command recorded and did not finish.
+
+    Only records whose owner is gone (see `cnequity.derive.owed`). Each one is
+    removed once its derivation ran to the end; one that fails stays for the
+    next command.
+    """
+    from cnequity.derive import owed
+
+    if getattr(cfg, "meta_root", None) is None:
+        return []
+    outcomes: list[dict] = []
+    for found in owed.abandoned(cfg):
+        with owed.claim(found) as debt:
+            if debt is None:
+                continue
+            click.echo(
+                _(
+                    "Finishing downstream derivation an earlier command did not complete: "
+                    "{kind}, {count:,} symbols, owed since {since}"
+                ).format(kind=debt.kind, count=len(debt.symbols), since=debt.created_at[:19]),
+                err=True,
+            )
+            result: dict = {"status": "success"}
+            if debt.kind == "daily_bars":
+                debt.settled = _bar_derives(cfg, result, debt.symbols, debt.spans)
+            elif debt.kind != "corporate_actions":
+                from cnequity.storage.repairs.session_decisions import refresh
+
+                summary = _follow_lineage(
+                    result,
+                    lambda d=debt: {"refreshed": refresh(cfg, d.kind, [s[0] for s in d.spans])},
+                )
+                result["adj_factors_sync"] = summary
+                debt.settled = "error" not in summary
+            else:
+                summary = _follow_lineage(result, lambda d=debt: _action_derives(cfg, d.symbols))
+                result["adj_factors_sync"] = summary
+                debt.settled = "error" not in summary
+            suspension = result.get("trading_status_derive", {})
+            windows = suspension.get("windows", [suspension] if suspension else [])
+            outcomes.append(
+                {
+                    "kind": debt.kind,
+                    "symbols": len(debt.symbols),
+                    "owed_since": debt.created_at,
+                    "settled": debt.settled,
+                    "status": result.get("status"),
+                    "adj_factors_sync": result["adj_factors_sync"],
+                    "suspension_windows": [
+                        {
+                            key: window[key]
+                            for key in ("run_id", "status", "input_gaps", "error")
+                            if key in window
+                        }
+                        for window in windows
+                    ],
+                }
+            )
+    return outcomes
+
+
+def _suspension_windows(
+    spans: list[tuple[date, date, date]], tail_days: int
+) -> list[tuple[date, date]]:
+    """The suspension re-derive windows for changed month spans, overlaps merged.
+
+    A halt shows only as a gap between two traded bars, so each window reaches
+    back past its first changed month by the derive's own tail, and ends with
+    its last changed month (never past the backfill window).
+    """
+    windows: list[tuple[date, date]] = []
+    for first, last, window_end in sorted(spans):
+        month_end = (last.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+        start, end = first - timedelta(days=tail_days), min(month_end, window_end)
+        if windows and start <= windows[-1][1]:
+            windows[-1] = (windows[-1][0], max(windows[-1][1], end))
+        else:
+            windows.append((start, end))
+    return windows
 
 
 def _sync_adj_factors(
@@ -537,16 +732,19 @@ def _sync_adj_factors(
     from cnequity.derive.lineage import verify_factor_sync
 
     click.echo(_("\nDeriving adjustment factors…"), err=True)
-    with _published_derive(cfg, "adj_factors") as outcome:
+    with _published_derive(cfg, "adj_factors") as (outcome, output):
         derived = (
-            compute_adj_factors(cfg, realign_symbols=affected)
+            compute_adj_factors(cfg, realign_symbols=affected, output=output)
             if realign
-            else compute_adj_factors(cfg, refresh_symbols=affected)
+            else compute_adj_factors(cfg, refresh_symbols=affected, output=output)
         )
+        outcome["factor_result"] = derived
         outcome["rows_written"] = derived.rows
         if derived.failed:
             outcome["status"] = "degraded"
-    sync = verify_factor_sync(cfg, affected, failed=derived.failed, rows=derived.rows)
+    sync = verify_factor_sync(
+        cfg, affected, failed=derived.failed, rows=derived.rows, verify_renames=realign
+    )
     reasons = {"no_bars": _("no daily bars"), "cdr": "CDR"}
     skipped = ", ".join(
         f"{reasons[r]} {sum(v == r for v in sync.skipped.values())}"
@@ -555,6 +753,13 @@ def _sync_adj_factors(
     )
     click.echo(_("  Processed:          {value:,}").format(value=len(affected)), err=True)
     click.echo(_("  Updated:            {value:,}").format(value=len(sync.updated)), err=True)
+    if sync.verified_renames:
+        click.echo(
+            _("  Verified under current codes (no legacy factors written): {value:,}").format(
+                value=len(sync.verified_renames)
+            ),
+            err=True,
+        )
     click.echo(
         _("  Skipped:            {value:,}").format(value=len(sync.skipped))
         + (_(" ({skipped})").format(skipped=skipped) if skipped else ""),
@@ -583,7 +788,19 @@ def _sync_adj_factors(
             ),
             err=True,
         )
-    return sync.as_dict()
+    summary = sync.as_dict()
+    # A successful identity check cannot clear a degraded publication. Keep
+    # the proof on the run too: scheduled maintenance has no backfill JSON.
+    summary["status"] = outcome.get("status", "success")
+    if not sync.synchronized and summary["status"] == "success":
+        summary["status"] = "degraded"
+    if sync.verified_renames and outcome.get("run_id"):
+        from cnequity.orchestrator.manifest import Manifest
+
+        Manifest(cfg.manifest_path, config=cfg).mutate_run_metadata(
+            outcome["run_id"], lambda meta: meta.update(adj_factors_sync=summary)
+        )
+    return summary
 
 
 def _derive_suspensions(cfg, start: date, end: date) -> dict:
@@ -614,25 +831,25 @@ def _derive_suspensions(cfg, start: date, end: date) -> dict:
 def _backfill_plan(cfg, dataset, start, end, symbols, workers, repair_modes) -> dict:
     from cnequity.diagnostics.source_limits import effective_source_policy
     from cnequity.domain.datasets import history_mode_for
-    from cnequity.domain.http_policy import cooldown_status, source_family
-    from cnequity.domain.rate_limit import _read_json
+    from cnequity.domain.source_routes import source_family
+    from equitylake_core.http_policy import cooldown_status
 
     spec = get_dataset(dataset)
     registered = {
-        "primary": spec.primary_source,
-        "backup": spec.backup_source,
-        "backfill": spec.backfill_source,
-        "supplementary": list(spec.supplementary_sources),
-        "repair_only": list(spec.repair_sources),
+        "primary": spec.sources.primary_source,
+        "backup": spec.sources.backup_source,
+        "backfill": spec.sources.backfill_source,
+        "supplementary": list(spec.sources.supplementary_sources),
+        "repair_only": list(spec.sources.repair_sources),
     }
     names = {
         name
         for name in (
-            spec.primary_source,
-            spec.backup_source,
-            spec.backfill_source,
-            *spec.supplementary_sources,
-            *spec.repair_sources,
+            spec.sources.primary_source,
+            spec.sources.backup_source,
+            spec.sources.backfill_source,
+            *spec.sources.supplementary_sources,
+            *spec.sources.repair_sources,
         )
         if name
     }
@@ -664,8 +881,6 @@ def _backfill_plan(cfg, dataset, start, end, symbols, workers, repair_modes) -> 
         }
     else:
         routing = {"confidence": "actual source depends on gaps, route policy and responses"}
-    state = _read_json(cfg.meta_root / "state" / f"{dataset}.json")
-    outstanding = state.get("outstanding_keys")
     cold_minimum = None
     broad_tip = None
     if dataset == "daily_bars" and symbols:
@@ -704,15 +919,12 @@ def _backfill_plan(cfg, dataset, start, end, symbols, workers, repair_modes) -> 
         "routing": routing,
         "repair_modes": repair_modes,
         "workers": workers,
-        "checkpoint": {
-            "watermark": state.get("watermark"),
-            "outstanding_keys": len(outstanding) if isinstance(outstanding, list) else 0,
-        },
+        "checkpoint": {"watermark": _watermark(cfg, dataset)},
         "margin_source": cfg.margin_trading_source if dataset == "margin_trading" else None,
         "source_note": "The registered source describes capability; per-market routing and explicit repair modes are in the fetch guide, and the actual source is written into the data rows",
-        "chunk_symbols": spec.backfill_chunk_symbols,
-        "chunk_days": spec.backfill_chunk_days,
-        "earliest_available": spec.earliest_available(shanghai_today()),
+        "chunk_symbols": spec.backfill.backfill_chunk_symbols,
+        "chunk_days": spec.backfill.backfill_chunk_days,
+        "earliest_available": spec.history_bounds(shanghai_today(), cfg)[0],
         "requests": None,
         "cold_request_lower_bound": cold_minimum,
         "broad_tip_snapshots": broad_tip,
@@ -738,11 +950,10 @@ def _derivatives_followup(dataset: str) -> list[str]:
 
 
 def _derivatives_plan(cfg, dataset, start_str, end_str, symbols_str) -> dict:
-    from cnequity.adapters.futures_exchange import shfe
-    from cnequity.adapters.futures_exchange.registry import capabilities, enabled_exchanges, reader
-    from cnequity.adapters.sina.dce_futures import candidate_codes
+    from cnequity.datasets.derivatives import shfe
+    from cnequity.datasets.derivatives.dce_sina import candidate_codes
+    from cnequity.datasets.derivatives.registry import capabilities, enabled_exchanges, reader
     from cnequity.query.calendar import list_trading_dates
-    from cnequity.steps.derivatives import minute_scope
 
     start = parse_date_option(start_str, "--start")
     end = parse_date_option(end_str, "--end") or shanghai_today()
@@ -752,15 +963,6 @@ def _derivatives_plan(cfg, dataset, start_str, end_str, symbols_str) -> dict:
         _override_scope(
             cfg, dataset, [s.strip().upper() for s in symbols_str.split(",") if s.strip()]
         )
-    if dataset == "futures_minute_bars":
-        symbols = minute_scope(cfg)
-        return {
-            "dataset": dataset,
-            "contracts": symbols,
-            "requests_cold": len(symbols),
-            "limit": "About 1023 recent bars per contract; accumulates only after enabling and cannot be backfilled",
-            "writes": False,
-        }
     kind = "options" if dataset.startswith("option_") else "futures"
     routes = []
     for exchange in enabled_exchanges(cfg):
@@ -819,19 +1021,108 @@ def _derivatives_plan(cfg, dataset, start_str, end_str, symbols_str) -> dict:
     }
 
 
-def _repair_outstanding(cfg, dataset: str, workers: int) -> dict:
-    """Repair monthly key scopes and close with truthful remaining coverage."""
+def _degraded(status) -> bool:
+    """Whether *status* is ``degraded`` in any spelling a result may carry."""
+    from cnequity.orchestrator.outcomes import RunStatus, run_status
+
+    try:
+        return run_status(status)[0] == RunStatus.DEGRADED
+    except ValueError:
+        return False
+
+
+def retry_recent_owed(cfg, dataset: str, trade_date: date) -> dict:
+    """The daily run's pass over *dataset*'s recently owed keys.
+
+    The coverage planner's gaps over the last ``SYNC_DAYS`` are repaired the
+    way ``cne backfill --outstanding`` repairs them.
+    Older debt is left to that command: a backlog must never make the daily
+    run take hours. The config's backfill window is put back afterwards.
+    """
+    from datetime import timedelta
+
+    from cnequity.quality import planned_coverage
+
+    since = trade_date - timedelta(days=planned_coverage.SYNC_DAYS)
+    return _retry_planned_keys(cfg, dataset, trade_date, since)
+
+
+def _coverage_result(filled: int, remaining: int) -> dict:
+    return {
+        "coverage_status": "partial" if remaining else "complete",
+        "publication_status": "partial"
+        if filled and remaining
+        else "published"
+        if filled
+        else "unchanged",
+        "usable_result": bool(filled or not remaining),
+    }
+
+
+def _retry_planned_keys(cfg, dataset: str, trade_date: date, since: date) -> dict:
+    """The daily retry: the planner's owed keys, planned again after the passes."""
+    from cnequity.quality import planned_coverage
+
+    keys = planned_coverage.gap_keys(cfg, dataset, trade_date)
+    rows = [{"symbol": symbol, "trade_date": day.isoformat()} for symbol, day in keys]
+    previous = backfill_of(cfg)
+    try:
+        result = _repair_outstanding(cfg, dataset, 1, since=since, owed_rows=rows)
+    finally:
+        object.__setattr__(cfg, "backfill_window", previous)
+    left = planned_coverage.gap_keys(cfg, dataset, trade_date) if rows else []
+    filled = len(set(keys) - set(left))
+    status = result.get("status")
+    if status != "failed" or filled:
+        status = "degraded" if left or status == "degraded" else "success"
+    return {
+        **result,
+        "status": status,
+        "since": since.isoformat(),
+        "planner_keys": len(keys),
+        "outstanding": {"before": len(keys), "filled": filled, "still_owed": len(left)},
+        **_coverage_result(filled, len(left)),
+    }
+
+
+def _repair_outstanding(
+    cfg,
+    dataset: str,
+    workers: int,
+    *,
+    since: date | None = None,
+    owed_rows: list[dict] | None = None,
+) -> dict:
+    """:func:`_repair_passes`, with revision retention applied once at the end."""
+    with retention_once(cfg) as retention:
+        result = _repair_passes(cfg, dataset, workers, since=since, owed_rows=owed_rows)
+    result.update(retention)
+    return result
+
+
+def _repair_passes(
+    cfg,
+    dataset: str,
+    workers: int,
+    *,
+    since: date | None = None,
+    owed_rows: list[dict] | None = None,
+) -> dict:
+    """Repair the owed keys a year at a time and close with truthful remaining coverage.
+
+    The keys are what the coverage planner owes (*owed_rows* names them
+    instead). With *since*, only keys of that day or later are repaired;
+    earlier ones stay owed. What is still owed afterwards is planned again.
+    """
     from collections import defaultdict
 
     from cnequity.orchestrator.manifest import Manifest
     from cnequity.steps.bars.bar_scope import _last_final_session
-    from cnequity.storage.state import StateStore
 
-    # A later ordinary run may already have published many owed keys. Reconcile
-    # against committed rows before grouping months, or those keys would drive
-    # unnecessary source requests. This is not a repair attempt for missing keys.
-    _settle_outstanding(cfg, dataset, note_missing_attempt=False)
-    owed = StateStore(cfg.meta_root).get_outstanding_keys(dataset)
+    planned = owed_rows is None
+    owed = _planned_owed_rows(cfg, dataset, since) if planned else owed_rows
+    if since is not None:
+        owed = [row for row in owed if str(row.get("trade_date") or "") >= since.isoformat()]
     if not owed:
         return {"dataset": dataset, "status": "success", "outstanding": 0, "note": "nothing owed"}
 
@@ -842,6 +1133,7 @@ def _repair_outstanding(cfg, dataset: str, workers: int) -> dict:
     final = _last_final_session().isoformat() if dataset == "daily_bars" else None
     buckets: dict[str, set[str]] = defaultdict(set)
     days_in: dict[str, list[str]] = defaultdict(list)
+    bar_keys: dict[str, set[tuple[str, str]]] = defaultdict(set)
     deferred = 0
     for row in owed:
         symbol, day = row.get("symbol"), row.get("trade_date")
@@ -850,8 +1142,12 @@ def _repair_outstanding(cfg, dataset: str, workers: int) -> dict:
         if final and day > final:
             deferred += 1
             continue
-        buckets[day[:7]].add(symbol)
-        days_in[day[:7]].append(day)
+        # A year per pass: each pass has a fixed cost (a run, a publish), and
+        # old keys spread thinly over many months paid it once per month.
+        buckets[day[:4]].add(symbol)
+        days_in[day[:4]].append(day)
+        if dataset == "daily_bars":
+            bar_keys[day[:4]].add((symbol, day))
     if deferred:
         click.echo(
             _(
@@ -869,7 +1165,7 @@ def _repair_outstanding(cfg, dataset: str, workers: int) -> dict:
 
     click.echo(
         _(
-            "[{dataset}] owes {value} keys across {value2} symbols; repairing in {value3} monthly batches"
+            "[{dataset}] owes {value} keys across {value2} symbols; repairing in {value3} yearly batches"
         ).format(
             dataset=dataset,
             value=len(owed),
@@ -881,18 +1177,23 @@ def _repair_outstanding(cfg, dataset: str, workers: int) -> dict:
     failures: list[str] = []
     followups: list[dict] = []
     lineage_degraded = False
+    # Bars changed by the passes; their factors and suspensions are derived
+    # once after the last pass rather than after each month.
+    changed: set[str] = set()
+    spans: list[tuple[date, date, date]] = []
+    rows_written = 0
     passes = 0
     filled = 0
     fatal = False
-    for index, month in enumerate(sorted(buckets), start=1):
-        symbols = sorted(buckets[month])
-        lo, hi = min(days_in[month]), max(days_in[month])
+    for index, year in enumerate(sorted(buckets), start=1):
+        symbols = sorted(buckets[year])
+        lo, hi = min(days_in[year]), max(days_in[year])
         click.echo(
-            _("[{dataset}] {index}/{value} {month}: {value2} symbols {lo}..{hi}").format(
+            _("[{dataset}] {index}/{value} {year}: {value2} symbols {lo}..{hi}").format(
                 dataset=dataset,
                 index=index,
                 value=len(buckets),
-                month=month,
+                year=year,
                 value2=len(symbols),
                 lo=lo,
                 hi=hi,
@@ -908,35 +1209,64 @@ def _repair_outstanding(cfg, dataset: str, workers: int) -> dict:
         )
         window = (backfill_of(cfg).start, backfill_of(cfg).end)
         before = _bar_fingerprint(cfg, window) if dataset == "daily_bars" else None
-        out = _backfill_once(cfg, dataset)
-        if before is not None and out.get("status") != "failed":
-            summary = _follow_lineage(
-                out, lambda b=before, w=window, o=out: _after_daily_bars(cfg, b, w, o)
-            )
-            followups.append({"month": month, **summary})
-            lineage_degraded |= summary.get("status") in {"failed", "warning", "degraded"}
+        # Sources may return the entire range for each symbol. Only the exact
+        # debts in this pass may replace bars, even on a later staging recovery.
+        keys = sorted(bar_keys[year]) if dataset == "daily_bars" else None
+        with backfill_override(cfg, owed_bar_keys=keys):
+            out = _backfill_once(cfg, dataset)
+        rows_written += int(out.get("rows_written") or 0)
+        if before is not None:
+            # Judged by what was published, not by the pass's status: a failed
+            # pass can still have published the rows it fetched.
+            from cnequity.derive.lineage import changed_bar_scope
+
+            affected, first, last = changed_bar_scope(before, _bar_fingerprint(cfg, window))
+            if affected:
+                changed.update(affected)
+                spans.append((first, last, window[1]))
         passes += 1
-        if out.get("status") not in ("success", "warning", "degraded"):
-            failures.append(f"{month}: {out.get('status')}")
-        # Settle after each pass, not once at the end. A repair of a real
-        # backlog runs for hours — the first version reached pass 30 of 37 over
-        # three hours and, killed there, had struck nothing off: every row it
-        # had fetched was still owed. Interrupting this now costs the pass in
-        # flight, not the run.
-        settled = _settle_outstanding(cfg, dataset, attempted_scope=(set(symbols), lo, hi))
-        filled += settled["filled"]
+        if out.get("status") not in ("success", "degraded"):
+            failures.append(f"{year}: {out.get('status')}")
+        # Each pass publishes what it fetched, so interrupting this costs only
+        # the pass in flight; the planner owes what is still missing.
         if out.get("status") == "failed" and out.get("run_id"):
             aggregate = Manifest(cfg.manifest_path).aggregate_run_status(out["run_id"])
             if aggregate["core_failures"] or not aggregate["source_failures"]:
                 fatal = True
                 break
 
-    settled = settled if buckets else _settle_outstanding(cfg, dataset)
+    if changed:
+        lineage: dict = {"status": "success", "rows_written": rows_written}
+        summary = _follow_lineage(
+            lineage, lambda: _bar_lineage(cfg, lineage, sorted(changed), spans)
+        )
+        followups.append(
+            {
+                "months": sorted({f"{span[0]:%Y-%m}" for span in spans}),
+                **summary,
+                **{
+                    k: lineage[k]
+                    for k in ("adj_factors_sync", "trading_status_derive")
+                    if k in lineage
+                },
+            }
+        )
+        lineage_degraded = lineage.get("status") in {"failed", "degraded"}
+    if planned:
+        wanted = {(row["symbol"], row["trade_date"]) for row in owed}
+        left = {
+            (row["symbol"], row["trade_date"]) for row in _planned_owed_rows(cfg, dataset, since)
+        }
+        filled = len(wanted - left)
+        settled = {"before": len(wanted), "filled": filled, "still_owed": len(wanted & left)}
+    else:
+        # The caller plans again for what is still owed.
+        settled = {"before": len(owed), "filled": 0, "still_owed": 0}
     return {
         "dataset": dataset,
         "status": "failed"
         if fatal or (failures and not filled)
-        else "warning"
+        else "degraded"
         if settled["still_owed"]
         else "degraded"
         if lineage_degraded
@@ -947,90 +1277,18 @@ def _repair_outstanding(cfg, dataset: str, workers: int) -> dict:
         "outstanding": settled,
         "result_schema_version": 2,
         "execution_status": "failed" if fatal or (failures and not filled) else "completed",
-        "coverage_status": "partial" if settled["still_owed"] else "complete",
-        "publication_status": "partial"
-        if filled and settled["still_owed"]
-        else "published"
-        if filled
-        else "unchanged",
-        "usable_result": bool(filled or not settled["still_owed"]),
+        **_coverage_result(filled, settled["still_owed"]),
     }
 
 
-def _settle_outstanding(
-    cfg,
-    dataset: str,
-    *,
-    note_missing_attempt: bool = True,
-    attempted_scope: tuple[set[str], str, str] | None = None,
-) -> dict:
-    """Strike off the owed keys that are now in the lake, and report the rest.
+def _planned_owed_rows(cfg, dataset: str, since: date | None = None) -> list[dict]:
+    """The (symbol, trade_date) keys the coverage planner owes, from *since* to today."""
+    from cnequity.quality.planned_coverage import owed_cells
 
-    Checked against what actually landed rather than against the run's exit
-    status: a repair that reaches some of the keys should shrink the debt by
-    exactly those, and a key the vendor still does not serve must stay owed
-    rather than be quietly forgotten by a successful-looking run.
-    """
-    import polars as pl
-
-    from cnequity.domain.datasets import get_dataset as _spec
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
-    from cnequity.storage.state import StateStore
-
-    store = StateStore(cfg.meta_root)
-    owed = store.get_outstanding_keys(dataset)
-    if not owed:
-        return {"before": 0, "filled": 0, "still_owed": 0}
-    root = cfg.curated_root / dataset
-    if not dataset_has_parquet(root):
-        return {"before": len(owed), "filled": 0, "still_owed": len(owed)}
-    date_col = _spec(dataset).partition_col
-    # Pushed down to the owed scope. Collecting the whole dataset to check a
-    # handful of keys reads 14GB to answer a question about 5,000 rows, and a
-    # settle that costs more than the repair will not get run.
-    wanted_symbols = sorted({row["symbol"] for row in owed if row.get("symbol")})
-    wanted_days = sorted({row["trade_date"] for row in owed if row.get("trade_date")})
-    present = set(
-        scan_parquet_root(root, partition_col=date_col)
-        .select("symbol", pl.col(date_col).cast(pl.Utf8).alias("_d"))
-        .filter(
-            pl.col("symbol").is_in(wanted_symbols)
-            & pl.col("_d").is_between(pl.lit(wanted_days[0]), pl.lit(wanted_days[-1]))
-        )
-        .unique()
-        .collect()
-        .iter_rows()
-    )
-    filled = [
-        (row["symbol"], row["trade_date"])
-        for row in owed
-        if (row.get("symbol"), row.get("trade_date")) in present
+    return [
+        {"symbol": symbol, "trade_date": day.isoformat()}
+        for symbol, day in owed_cells(cfg, dataset, since, shanghai_today())
     ]
-    missed = [
-        (row["symbol"], row["trade_date"])
-        for row in owed
-        if (row.get("symbol"), row.get("trade_date")) not in present
-    ]
-    left = store.clear_outstanding_keys(dataset, filled) if filled else len(owed)
-    # A key this repair reached for and still did not get is worth counting:
-    # nothing here expires, so the attempt count is the only thing that will
-    # ever distinguish last night's blip from a vendor that has stopped
-    # serving the symbol at all.
-    if note_missing_attempt:
-        attempted = missed
-        if attempted_scope is not None:
-            symbols, start, end = attempted_scope
-            attempted = [
-                (symbol, day) for symbol, day in missed if symbol in symbols and start <= day <= end
-            ]
-        store.note_repair_attempt(dataset, attempted)
-    stubborn = sum(
-        1 for row in store.get_outstanding_keys(dataset) if int(row.get("attempts", 0) or 0) >= 3
-    )
-    out = {"before": len(owed), "filled": len(filled), "still_owed": left}
-    if stubborn:
-        out["unfilled_after_3_attempts"] = stubborn
-    return out
 
 
 # Datasets whose universe comes from a config block rather than from
@@ -1044,6 +1302,22 @@ SCOPED_DATASETS: dict[str, str] = {
 }
 
 
+def _require_capture_enabled(cfg, dataset: str) -> None:
+    """Refuse a backfill of an opt-in capture that is off.
+
+    Its step returns early when the config leaves it off, so the run used to
+    report success with 0 rows and no reason.
+    """
+    block = SCOPED_DATASETS.get(dataset)
+    if block is None or getattr(cfg, f"{block}_enabled", True):
+        return
+    raise click.ClickException(
+        _(
+            "{dataset} capture is off ([{block}].enabled = false), so this backfill would fetch nothing. Set [{block}].enabled = true in the config, or name the symbols for a one-off pull with --symbols."
+        ).format(dataset=dataset, block=block)
+    )
+
+
 def _override_scope(cfg, dataset: str, symbols: list[str]) -> None:
     """Point *dataset* at exactly *symbols* for this run only.
 
@@ -1051,28 +1325,6 @@ def _override_scope(cfg, dataset: str, symbols: list[str]) -> None:
     require flipping the config's `enabled` flag first, and the capture steps
     return early when it is false.
     """
-    if dataset == "futures_minute_bars":
-        from cnequity.domain.derivatives import parse_future_code
-
-        for symbol in symbols:
-            code, _sep, exchange = symbol.partition(".")
-            try:
-                contract = parse_future_code(code, exchange, shanghai_today())
-            except ValueError as exc:
-                raise click.ClickException(
-                    _("Invalid futures contract {symbol}: {exc}").format(symbol=symbol, exc=exc)
-                ) from exc
-            if contract.symbol != symbol:
-                raise click.ClickException(
-                    _("Use a standard futures contract code: {symbol}").format(
-                        symbol=contract.symbol
-                    )
-                )
-        cfg.futures_enabled = cfg.futures_minute_enabled = True
-        cfg.futures_minute_contracts = symbols
-        cfg.futures_minute_products = []
-        cfg.futures_minute_max_contracts = max(cfg.futures_minute_max_contracts, len(symbols))
-        return
     block = SCOPED_DATASETS.get(dataset)
     if block is None:
         raise click.ClickException(
@@ -1105,7 +1357,12 @@ def _finish_backfill_run(engine, result: dict) -> dict:
     # under this run_id), so there is no cost to always trying.
     # Through the engine, not step_compact directly: the recorded compact
     # batch is what later lets `cne run clean` release this run's staging.
-    result["compact"] = engine.run_step("compact", shanghai_today(), run_id)
+    result["compact"] = engine.run_step(
+        "compact",
+        shanghai_today(),
+        run_id,
+        {"audit_findings": list(result.pop("audit_findings", None) or ())},
+    )
     compact_status = result["compact"].get("status", "success")
     aggregate = (
         engine.manifest.aggregate_run_status(run_id)
@@ -1116,8 +1373,8 @@ def _finish_backfill_run(engine, result: dict) -> dict:
         result["status"] = aggregate["status"]
     if compact_status == "failed" or result["status"] == "failed":
         result["status"] = "failed"
-    elif compact_status == "warning" or result["status"] == "warning":
-        result["status"] = "warning"
+    elif _degraded(compact_status) or _degraded(result["status"]):
+        result["status"] = "degraded"
     engine.manifest.finish_run(
         run_id,
         result["status"],
@@ -1212,7 +1469,7 @@ def _recover_compactable_backfill_staging(engine: JobEngine, dataset: str) -> li
         # Reading only ``success`` replayed such runs' staging on every later
         # backfill and republished rows a repair had since removed (920021.BJ).
         if any(
-            batch["dataset"] == "compact" and batch["status"] in ("success", "warning")
+            batch["dataset"] == "compact" and batch["status"] in ("success", "degraded")
             for batch in batches
         ):
             continue
@@ -1277,7 +1534,7 @@ def _run_delisted_profile(cfg, since: date) -> dict:
         result.get("status", "success") == "success"
         and compact_out.get("status", "success") == "success"
     )
-    run_status = "success" if complete else "warning"
+    run_status = "success" if complete else "degraded"
     if compact_out.get("status") in {"failed", "blocked"} or step_outcome(
         result.get("status", "success"), result
     ).execution_status in {"failed", "interrupted"}:
@@ -1343,8 +1600,8 @@ def _run_shfe_annual_archive(
         status = result["status"]
         if compact.get("status") == "failed":
             status = "failed"
-        elif compact.get("status") == "warning" and status == "success":
-            status = "warning"
+        elif _degraded(compact.get("status")) and status == "success":
+            status = "degraded"
     except Exception as exc:
         engine.manifest.finish_run(run_id, "failed", error_message=str(exc))
         raise
@@ -1398,10 +1655,12 @@ def _run_backfill(cfg, dataset: str, start: date | None, end: date | None) -> di
     if end is not None:
         set_backfill(cfg, end=end)
     spec = get_dataset(dataset)
-    if spec.backfill_chunk_symbols and start and end:
-        return _backfill_symbol_chunked(cfg, dataset, start, end, spec.backfill_chunk_symbols)
-    if spec.backfill_chunk_days and start and end:
-        return _backfill_chunked(cfg, dataset, start, end, spec.backfill_chunk_days)
+    if spec.backfill.backfill_chunk_symbols and start and end:
+        return _backfill_symbol_chunked(
+            cfg, dataset, start, end, spec.backfill.backfill_chunk_symbols
+        )
+    if spec.backfill.backfill_chunk_days and start and end:
+        return _backfill_chunked(cfg, dataset, start, end, spec.backfill.backfill_chunk_days)
     return _backfill_once(cfg, dataset)
 
 
@@ -1417,7 +1676,9 @@ def _backfill_once(cfg, dataset: str) -> dict:
     if dataset in {"announcement_index", "regulatory_events"}:
         start = backfill_of(cfg).start or date(2010, 1, 1)
         end = backfill_of(cfg).end or shanghai_today()
-        return _backfill_chunked(cfg, dataset, start, end, get_dataset(dataset).backfill_chunk_days)
+        return _backfill_chunked(
+            cfg, dataset, start, end, get_dataset(dataset).backfill.backfill_chunk_days
+        )
     engine = JobEngine(cfg)
     _recover_compactable_backfill_staging(engine, dataset)
     # Do not finish_run until after compact — otherwise a kill between the two
@@ -1506,13 +1767,13 @@ def _backfill_symbol_chunked(cfg, dataset: str, start: date, end: date, chunk_sy
             if result["status"] == "failed":
                 if _source_limited_slice(engine, result["run_id"]):
                     failed_scopes.append(chunks[-1])
-                    status = "warning"
+                    status = "degraded"
                     continue
                 status = "failed"
                 break
-            if result["status"] in {"warning", "degraded"} and status == "success":
-                status = result["status"]
-            if result["status"] in {"warning", "degraded"}:
+            if _degraded(result["status"]) and status == "success":
+                status = "degraded"
+            if _degraded(result["status"]):
                 failed_scopes.append(chunks[-1])
     finally:
         cfg.minute_bars_scope = original_scope
@@ -1591,16 +1852,16 @@ def _backfill_chunked(cfg, dataset: str, start: date, end: date, chunk_days: int
         if result["status"] == "failed":
             if _source_limited_slice(engine, result["run_id"]):
                 failed_scopes.append(slices[-1])
-                status = "warning"
+                status = "degraded"
                 cursor = slice_end + timedelta(days=1)
                 continue
             status = "failed"
             break
         # `degraded` is an outcome, not a synonym for success: a slice the
         # source could not supply must not leave the sweep claiming it did.
-        if result["status"] in {"warning", "degraded"} and status == "success":
-            status = result["status"]
-        if result["status"] in {"warning", "degraded"}:
+        if _degraded(result["status"]) and status == "success":
+            status = "degraded"
+        if _degraded(result["status"]):
             failed_scopes.append(slices[-1])
         cursor = slice_end + timedelta(days=1)
     return {
@@ -1738,10 +1999,158 @@ def import_shfe_archive(
         )
 
 
+@import_group.command("minute-bars")
+@click.argument(
+    "files",
+    nargs=-1,
+    required=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+)
+@config_option
+@click.option(
+    "--frequency",
+    type=click.Choice(["1m", "5m"]),
+    default="1m",
+    show_default=True,
+    help=N_("Bar frequency in the files: 1m goes to minute_bars, 5m to minute_bars_5m."),
+)
+@apply_option
+def import_minute_bars_cmd(files, config_path, frequency, apply):
+    """Import minute bars older than the source serves, from parquet or csv files.
+
+    The files must follow `cne contract show minute_bars`: bars labelled by
+    their closing minute (09:31 to 15:00), volume in shares, unadjusted
+    prices. Each symbol-day is checked against daily_bars and accepted or
+    rejected whole; days the source still serves and days the lake already
+    holds are left alone. Without --apply this only reports what would happen.
+    """
+    from cnequity.steps.minute_import import ImportFileError, import_minute_bars
+
+    cfg = _cfg(config_path)
+    try:
+        if apply:
+            attach_log_file(cfg, "minute-import")
+            result = _run_minute_import(cfg, list(files), frequency)
+        else:
+            result = import_minute_bars(cfg, None, list(files), frequency=frequency)
+    except ImportFileError as exc:
+        raise click.ClickException(str(exc)) from exc
+    emit_json(result, indent=2, default=str)
+    if result["status"] == "failed":
+        raise click.ClickException(_("The import did not publish; see the run log"))
+    if result["rejected_symbol_days"] or result["unkeyed_rows"]:
+        click.echo(
+            _(
+                "{accepted} symbol-day(s) accepted, {rejected} rejected and {unkeyed} row(s) "
+                "without a symbol or date; rejected_by_reason and rejected_samples say why."
+            ).format(
+                accepted=result["accepted_symbol_days"],
+                rejected=result["rejected_symbol_days"],
+                unkeyed=result["unkeyed_rows"],
+            ),
+            err=True,
+        )
+    if not apply:
+        click.echo(_("Preview only; add --apply to run it."), err=True)
+
+
+def _run_minute_import(cfg, files: list[Path], frequency: str) -> dict:
+    """Stage what passes, then publish it through the normal compact step."""
+    from cnequity.steps.minute_import import import_minute_bars
+
+    engine = JobEngine(cfg)
+    run_id = engine.manifest.start_run(
+        "minute_bars_import",
+        {"frequency": frequency, "files": [str(path) for path in files]},
+    )
+    try:
+        result = import_minute_bars(cfg, run_id, files, frequency=frequency)
+        status = result["status"]
+        compact = None
+        if result["rows_written"]:
+            compact = engine.run_step("compact", shanghai_today(), run_id)
+            if compact.get("status") == "failed":
+                status = "failed"
+            elif _degraded(compact.get("status")) and status == "success":
+                status = "degraded"
+    except Exception as exc:
+        engine.manifest.finish_run(run_id, "failed", error_message=str(exc))
+        raise
+    engine.manifest.finish_run(
+        run_id,
+        status,
+        rows_read=result["rows_read"],
+        rows_written=result["rows_written"],
+        error_message="some symbol-days were rejected" if status == "warning" else None,
+    )
+    payload = {**result, "status": status, "compact": compact}
+    attach_revision_retention(cfg, payload)
+    return payload
+
+
+def _backfill_financials_f10(config_path: str, request: BackfillRequest):
+    """Fill the report periods from EastMoney's F10 statements, without the old reports.
+
+    Only the facts the lake lacks are written (``steps.fundamentals._f10_backfill``);
+    a plain backfill runs the results and DMSK reports first.
+    """
+    from cnequity.cli.ths_official_cmds import _staged_run
+    from cnequity.datasets.financial_statement_items.eastmoney_legacy import _report_period_dates
+    from cnequity.orchestrator.engine import JobEngine
+    from cnequity.steps.fundamentals import _f10_backfill
+
+    today = shanghai_today()
+    end = request.end or today
+    start = request.start or date(2001, 1, 1)
+    if start > end:
+        raise click.BadParameter(_("--start is after --end"), param_hint="--start")
+    symbols = list(request.symbols) if request.symbols else None
+    cfg = _cfg(config_path)
+    authoritative = cfg.financial_statements_source == "f10"
+    periods = _report_period_dates(end, start=start, end=end)
+    if request.plan:
+        emit_json(
+            {
+                "dataset": request.dataset,
+                "source": "eastmoney_f10",
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+                "periods": len(periods),
+                "items": "all" if authoritative else "items the old path lacks",
+                "mode": "fill_missing_items",
+            },
+            indent=2,
+        )
+        return
+    from cnequity.storage.free_space import require_free_space
+
+    require_free_space(cfg)
+    set_backfill(cfg, active=True, start=start, end=end, symbols=symbols, refetch=request.refetch)
+    attach_log_file(cfg, "backfill-financial_statement_items-f10")
+    with _staged_run(
+        cfg,
+        "eastmoney_f10_backfill",
+        "f10-backfill",
+        {"start": start.isoformat(), "end": end.isoformat()},
+    ) as (run_id, outcome):
+        result = _f10_backfill(cfg, today, run_id, authoritative=authoritative)
+        outcome["result"] = result
+    compact = None
+    if int(result.get("rows_written", 0)) > 0 or result.get("context_updates"):
+        compact = JobEngine(cfg).run_step(
+            "compact", today, run_id, {"audit_findings": _findings_of(result)}
+        )
+    emit_json({"run_id": run_id, **result, "compact": compact}, indent=2, default=str)
+
+
+def _findings_of(result: dict) -> list[dict]:
+    return list((result.get("context_updates") or {}).get("audit_findings") or ())
+
+
 def _backfill_financials_tdx_fin(config_path: str, request: BackfillRequest):
     """Fill the statement items the lake lacks from 通达信's quarterly packages."""
-    from cnequity.adapters.tdx_fin.packages import latest_periods
     from cnequity.cli.ths_official_cmds import _publish_staged, _staged_run
+    from cnequity.datasets.financial_statement_items.tdx_fin import latest_periods
     from cnequity.steps.fundamentals import stage_financials_tdx_fin
 
     today = shanghai_today()

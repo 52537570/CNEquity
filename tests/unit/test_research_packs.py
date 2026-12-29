@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 from datetime import date
+from types import SimpleNamespace
 
 import click
 import polars as pl
@@ -14,7 +17,7 @@ from cnequity.cli import quality_cmds
 from cnequity.cli.main import cli
 from cnequity.config.bootstrap import path_for_toml
 from cnequity.orchestrator.engine import JobEngine
-from cnequity.query.reader import ReaderError, _preview_can_answer, _with_daily_bar_preview, load
+from cnequity.query.reader import ReaderError, _preview_can_answer, _with_unpublished_rows, load
 from cnequity.research.packs import (
     assess,
     groups_for,
@@ -24,12 +27,12 @@ from cnequity.research.packs import (
     readiness_exit_code,
     snapshot_steps,
 )
-from cnequity.research.preview import (
+from cnequity.serve.ops.scheduled import _daily_params, _stale_params
+from cnequity.storage.bar_preview import (
     preview_symbols,
     publish_daily_bar_preview,
     retire_preview_symbols,
 )
-from cnequity.serve.ops.scheduled import _daily_params, _stale_params
 from cnequity.storage.parquet import StagingWriter
 
 
@@ -147,7 +150,7 @@ def test_sealed_daily_bars_load_by_symbol_before_publish(config):
         load("daily_bars", config=config)
 
     assert _preview_can_answer("daily_bars", ["600000.SH"], object(), None) is False
-    hidden = _with_daily_bar_preview(
+    hidden = _with_unpublished_rows(
         config,
         pl.DataFrame(),
         dataset="daily_bars",
@@ -219,6 +222,7 @@ class _Timer:
     def __init__(self, *_args, **kwargs):
         self.working_directory = kwargs.get("working_directory") or "."
         self.enabled = False
+        self.argv = [os.path.abspath(sys.executable)]
 
     def observe(self):
         return {
@@ -293,12 +297,13 @@ def test_run_daily_pack_runs_those_groups_without_events(tmp_path, monkeypatch):
 
 @pytest.mark.usefixtures("chinese_output")
 def test_check_pack_fails_an_empty_lake(config, monkeypatch):
-    @click.command()
-    @click.pass_context
-    def fake_status(ctx, **kwargs):
-        click.echo("dataset table")
-
-    monkeypatch.setattr(quality_cmds, "status", fake_status)
+    monkeypatch.setattr(
+        "cnequity.services.readiness.readiness", lambda cfg, **kw: SimpleNamespace(code=0)
+    )
+    monkeypatch.setattr(
+        quality_cmds, "_render_readiness", lambda *a, **kw: click.echo("dataset table")
+    )
+    monkeypatch.setattr("cnequity.services.readiness.record", lambda *a, **kw: None)
     result = CliRunner().invoke(
         cli, ["check", "--config", str(config.config_path), "--pack", "fundamentals"]
     )

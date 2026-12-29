@@ -1,5 +1,7 @@
 import contextlib
+import os
 import sys
+import time
 from datetime import date, datetime, timedelta, timezone
 
 import polars as pl
@@ -7,7 +9,6 @@ import pytest
 
 from cnequity.config import Config
 from cnequity.config.bootstrap import path_for_toml
-from cnequity.file_lock import exclusive_lock
 from cnequity.orchestrator.manifest import Manifest
 from cnequity.storage import StagingWriter
 from cnequity.storage.staging_cleanup import (
@@ -16,6 +17,7 @@ from cnequity.storage.staging_cleanup import (
     preview_staging_cleanup,
     run_ready_for_staging_cleanup,
 )
+from equitylake_core.lock import LockLevel, exclusive_lock
 
 
 def _bar_row(symbol: str, trade_date: date) -> dict:
@@ -94,7 +96,7 @@ def test_clean_preserves_a_locked_terminal_run_even_with_force(tmp_path):
         "batch-0",
         pl.DataFrame([_bar_row("000001.SZ", date(2024, 6, 28))]),
     )
-    with exclusive_lock(cfg.meta_root / "locks" / f"{run_id}.lock"):
+    with exclusive_lock(cfg.meta_root / "locks" / f"{run_id}.lock", level=LockLevel.JOB):
         result = preview_staging_cleanup(cfg, force=True)
     assert result.skipped_reasons == {run_id: "active_run_lock"}
     assert not result.candidate_run_ids
@@ -104,8 +106,6 @@ def test_clean_preserves_a_locked_terminal_run_even_with_force(tmp_path):
 
 def test_clean_never_deletes_failed_run_staging_without_force(tmp_path):
     """A failed run's success batches live only in staging; age must not matter."""
-    import os
-
     cfg = Config(data_root=tmp_path / "data")
     manifest = Manifest(cfg.manifest_path)
     run_id = manifest.start_run("daily", {})
@@ -155,8 +155,6 @@ def test_force_lists_unfinished_staging_and_changes_nothing(tmp_path):
 
 
 def test_preview_lists_old_orphan_staging(tmp_path):
-    import os
-
     cfg = Config(data_root=tmp_path / "data")
     run_id = "orphan-run"
     writer = StagingWriter(cfg.staging_root)
@@ -249,8 +247,6 @@ def test_clean_stale_lock_files_missing_dir_is_noop(tmp_path):
 
 
 def test_clean_stale_lock_files_removes_old_unheld_lock(tmp_path):
-    import os
-
     meta_root = tmp_path / "meta"
     lock_dir = meta_root / "locks"
     lock_dir.mkdir(parents=True)
@@ -265,9 +261,7 @@ def test_clean_stale_lock_files_removes_old_unheld_lock(tmp_path):
 
 
 def test_clean_stale_lock_files_takes_a_crashed_holders_note_along(tmp_path):
-    import os
-
-    from cnequity.file_lock import holder_path
+    from equitylake_core.lock import holder_path
 
     lock_dir = tmp_path / "meta" / "locks"
     lock_dir.mkdir(parents=True)
@@ -296,8 +290,6 @@ def test_clean_stale_lock_files_skips_recent_lock(tmp_path):
 
 
 def test_clean_stale_lock_files_skips_held_lock(tmp_path):
-    import os
-
     meta_root = tmp_path / "meta"
     lock_dir = meta_root / "locks"
     lock_dir.mkdir(parents=True)
@@ -306,15 +298,33 @@ def test_clean_stale_lock_files_skips_held_lock(tmp_path):
     old = datetime.now(timezone.utc) - timedelta(days=30)
     os.utime(lock_path, (old.timestamp(), old.timestamp()))
 
-    with exclusive_lock(lock_path):
+    with exclusive_lock(lock_path, level=LockLevel.DATA):
         removed = clean_stale_lock_files(meta_root, retention_days=7)
     assert removed == 0
     assert lock_path.exists()
 
 
-def test_clean_stale_lock_files_dry_run_keeps_file(tmp_path):
-    import os
+def test_clean_stale_lock_files_covers_the_source_cache_and_keeps_its_answers(tmp_path):
+    meta = tmp_path / "meta"
+    cache = meta / "source_cache" / "ths_year"
+    boards = meta / "locks" / "exchange_boards"
+    rates = meta / "rate_limits"
+    for folder in (cache, boards, rates):
+        folder.mkdir(parents=True)
+    paths = [cache / "a.lock", cache / "a.json", cache / "held.lock", boards / "b.lock"]
+    paths.append(rates / "ths.lock")
+    for path in paths:
+        path.touch()
+        os.utime(path, (time.time() - 10 * 86400,) * 2)
 
+    with exclusive_lock(cache / "held.lock", level=LockLevel.DATA):
+        assert clean_stale_lock_files(meta, retention_days=7, dry_run=True) == 2
+        assert clean_stale_lock_files(meta, retention_days=7) == 2
+
+    assert [p.name for p in paths if p.exists()] == ["a.json", "held.lock", "ths.lock"]
+
+
+def test_clean_stale_lock_files_dry_run_keeps_file(tmp_path):
     meta_root = tmp_path / "meta"
     lock_dir = meta_root / "locks"
     lock_dir.mkdir(parents=True)
@@ -464,19 +474,19 @@ def test_pruning_logs_is_safe_without_a_logs_directory(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot unlink an open lock file")
-def test_the_stale_lock_sweep_never_leaves_two_lake_lock_holders(tmp_path, monkeypatch):
+def test_the_stale_lock_sweep_never_leaves_two_lock_holders(tmp_path, monkeypatch):
     """A command queued on compact.lock while the sweep deletes it.
 
     The sweep used to probe the lock and unlink it afterwards; a command that
     took the lock in that gap kept it on the deleted file while the next
-    command locked a fresh one, so two processes mutated the lake at once.
+    command locked a fresh one, so two processes held the same lock at once.
     """
     import os
     import threading
     import time
 
-    from cnequity.file_lock import LockUnavailable, lake_mutation_lock
     from cnequity.storage import staging_cleanup
+    from equitylake_core.lock import LockUnavailable
 
     meta_root = tmp_path / "meta"
     lock_path = meta_root / "locks" / "compact.lock"
@@ -489,7 +499,7 @@ def test_the_stale_lock_sweep_never_leaves_two_lake_lock_holders(tmp_path, monke
     release_first = threading.Event()
 
     def first_command():
-        with lake_mutation_lock(meta_root, blocking=True, timeout=10):
+        with exclusive_lock(lock_path, blocking=True, timeout=10, level=LockLevel.DATA):
             first_holds.set()
             release_first.wait(10)
 
@@ -508,6 +518,6 @@ def test_the_stale_lock_sweep_never_leaves_two_lake_lock_holders(tmp_path, monke
     assert first_holds.wait(5)
 
     with pytest.raises(LockUnavailable):
-        with exclusive_lock(lock_path, blocking=False):
+        with exclusive_lock(lock_path, blocking=False, level=LockLevel.DATA):
             pass
     release_first.set()

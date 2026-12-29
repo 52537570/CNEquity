@@ -33,11 +33,14 @@ from datetime import date, timedelta
 
 import polars as pl
 
-from cnequity.adapters.tdx_protocol.minute_bars import SESSIONS, bars_per_session
 from cnequity.config import Config
-from cnequity.domain.canonical import dedupe_lazy_by_primary_key
+from cnequity.datasets.minute_bars.source import SESSIONS, bars_per_session
 from cnequity.domain.datasets import intraday_dataset_names, intraday_datasets
-from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+from cnequity.orchestrator.cadence import freshness_anchor
+from cnequity.query.parquet_scan import (
+    has_dataset,
+    scan_dataset,
+)
 
 # Window scanned back from the audit date — a few sessions is enough to catch a
 # regression the day it lands, and keeps the scan off the whole lake.
@@ -68,12 +71,12 @@ LOT_SHARES = 100
 
 
 def _scan_intraday(config: Config, dataset: str, start: date, end: date) -> pl.LazyFrame | None:
-    root = config.curated_root / dataset
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, dataset):
         return None
-    return dedupe_lazy_by_primary_key(
-        scan_parquet_root(root, partition_col="trade_date", start=start, end=end),
-        dataset,
+    # The key collapse is skipped where the catalog records unique keys: it
+    # sorted every bar in the window (~1.5 GB for a week of minute bars).
+    return scan_dataset(
+        config, dataset, partition_col="trade_date", start=start, end=end, canonical=dataset
     )
 
 
@@ -199,13 +202,16 @@ def daily_reconciliation_findings(
     reported as ``info`` rather than skipped silently — a reconciliation that
     never runs is indistinguishable from one that always passes.
     """
-    daily_root = config.curated_root / "daily_bars"
-    if not dataset_has_parquet(daily_root):
+    if not has_dataset(config, "daily_bars"):
         return []
 
-    daily_lf = dedupe_lazy_by_primary_key(
-        scan_parquet_root(daily_root, partition_col="trade_date", start=start, end=end),
+    daily_lf = scan_dataset(
+        config,
         "daily_bars",
+        partition_col="trade_date",
+        start=start,
+        end=end,
+        canonical="daily_bars",
     )
     daily = daily_lf.filter(
         (pl.col("data_version") == DAILY_BARS_SHARES_VERSION) & (pl.col("volume") > 0)
@@ -339,8 +345,7 @@ def missing_session_findings(
     if not config.minute_bars_enabled:
         return []
     enabled = {intraday_datasets().get(freq) for freq in config.minute_bars_frequencies}
-    root = config.curated_root / "daily_bars"
-    if dataset not in enabled or not dataset_has_parquet(root):
+    if dataset not in enabled or not has_dataset(config, "daily_bars"):
         return []
     from cnequity.query.intraday_scope import MinuteBarsScopeError, resolve_scope
 
@@ -356,9 +361,13 @@ def missing_session_findings(
             }
         ]
     expected = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(root, partition_col="trade_date", start=start, end=end),
+        scan_dataset(
+            config,
             "daily_bars",
+            partition_col="trade_date",
+            start=start,
+            end=end,
+            canonical="daily_bars",
         )
         .filter(pl.col("symbol").is_in(symbols) & (pl.col("volume") > 0))
         .select("symbol", "trade_date")
@@ -396,6 +405,33 @@ def missing_session_findings(
                 ],
             }
         )
+    # Apply cadence only to absent sessions. Even on a weekly group's rest
+    # days the shape and reconciliation checks must inspect any bars we have.
+    due = freshness_anchor(config, dataset, end)
+    if due < end:
+        pending = gaps.filter(pl.col("trade_date") > due)
+        gaps = gaps.filter(pl.col("trade_date") <= due)
+        if not pending.is_empty():
+            latest = (
+                lf.select(pl.col("trade_date").max()).collect(engine="streaming").item()
+                if lf is not None
+                else None
+            )
+            findings.append(
+                {
+                    "dataset": dataset,
+                    "severity": "info",
+                    "check": "minute_bars_not_due",
+                    "message": (
+                        f"{pending.height} traded symbol-day(s) after {due} have no minute bars "
+                        f"yet and are not due. Latest minute date in {start}..{end}: "
+                        f"{latest or 'none'}"
+                    ),
+                    "due_through": due.isoformat(),
+                    "latest_in_window": latest.isoformat() if latest is not None else None,
+                    "not_due_symbol_days": pending.height,
+                }
+            )
     if gaps.is_empty():
         return findings
     return findings + [
@@ -404,9 +440,10 @@ def missing_session_findings(
             "severity": "warning",
             "check": "minute_bars_missing_session",
             "message": (
-                f"{gaps.height} configured symbol-day(s) in {start}..{end} have positive-volume "
+                f"{gaps.height} configured symbol-day(s) in {start}..{due} have positive-volume "
                 "daily bars but no minute bars; latest dataset date does not prove coverage"
             ),
+            "due_through": due.isoformat(),
             "missing_symbol_days": gaps.height,
             "missing_symbols": gaps["symbol"].n_unique(),
             "examples": [

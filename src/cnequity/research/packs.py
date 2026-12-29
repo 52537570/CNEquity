@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from cnequity.i18n import N_, _, localize
-from cnequity.storage.atomic import write_json_atomic
+from equitylake_core.files import write_json_atomic
 
 PACK_ORDER = ("market", "fundamentals", "universe")
 
@@ -121,6 +121,23 @@ def next_command_for_dataset(dataset: str) -> str | None:
     return None
 
 
+def build_command(dataset: str, config) -> str:
+    """The command that fills *dataset* when *config*'s lake holds none of it.
+
+    A demo or sample lake is never grown by `cne init` or a pack's daily run
+    (both refuse it, or would build a whole market); only the direct command
+    fills the one dataset that is missing.
+    """
+    from cnequity.domain.datasets import DERIVE_COMMAND_DATASETS
+
+    direct = (
+        f"cne derive {dataset}" if dataset in DERIVE_COMMAND_DATASETS else f"cne backfill {dataset}"
+    )
+    if getattr(config, "lake_profile", None) in {"demo", "sample"}:
+        return direct
+    return next_command_for_dataset(dataset) or direct
+
+
 def groups_for(names: Sequence[str]) -> list[str]:
     ordered: list[str] = []
     for pack_id in normalize_packs(names):
@@ -131,7 +148,9 @@ def groups_for(names: Sequence[str]) -> list[str]:
 
 
 def packs_path(config) -> Path:
-    return Path(config.meta_root) / "state" / "research_packs.json"
+    from cnequity.meta_layout import CHECKPOINTS
+
+    return Path(config.meta_root) / CHECKPOINTS / "research_packs.json"
 
 
 def load_packs(config) -> tuple[str, ...] | None:
@@ -197,7 +216,7 @@ def assess(config, names: Sequence[str] | None = None) -> list[dict[str, Any]]:
         catalog = _catalog(config)
     except (OSError, ValueError):
         catalog = {}
-    from cnequity.research.preview import preview_symbols
+    from cnequity.storage.bar_preview import preview_symbols
 
     preview = preview_symbols(config)
     reports: list[dict[str, Any]] = []

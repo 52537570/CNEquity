@@ -1,6 +1,6 @@
 """Per-dataset steps of ``compact``, kept out of the generic publish loop.
 
-``steps.finalize._compact_locked`` merges, gates and commits every staged
+``steps.finalize.step_compact`` merges, gates and commits every staged
 dataset the same way. A few datasets need one more thing at a fixed point of
 that sequence — a cross-dataset contract before the merge, a cache to retire
 after it, evidence to confirm once the generation is current. Those used to be
@@ -16,7 +16,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import polars as pl
 
@@ -34,7 +33,7 @@ class BeforeMerge:
 
 @dataclass(frozen=True)
 class CompactHooks:
-    #: ``(config, run_id, staged_files, revisions, committed_root, files) -> BeforeMerge``;
+    #: ``(config, run_id, staged_files, files) -> BeforeMerge``;
     #: ``staged_files(dataset)`` lists that dataset's publishable staging in this run.
     before_merge: Callable[..., BeforeMerge] | None = None
     #: ``(config, merged_files) -> None``, after the mutable candidate is written.
@@ -47,35 +46,38 @@ def _daily_bar_contracts(
     config: Config,
     run_id: str,
     staged_files: Callable[[str], list[Path]],
-    revisions: Any,
-    committed_root: Path,
     files: list[Path],
 ) -> BeforeMerge:
     # Rules that need the previous close or the corporate actions
     # can only be checked where staged rows meet the committed lake.
-    from cnequity.storage.staged_contracts import enforce_daily_bar_contracts
+    from cnequity.storage.staged_contracts import (
+        enforce_daily_bar_contracts,
+        owed_bar_scope,
+        restrict_owed_rows,
+    )
 
+    wanted = owed_bar_scope(config, run_id)
+    files = restrict_owed_rows(config, run_id, "daily_bars", files, wanted)
     staged_action_files = staged_files("corporate_actions")
     staged_status_files = staged_files("trading_status")
+    status = None
+    if staged_status_files:
+        status = pl.concat(
+            [
+                pl.read_parquet(f, columns=["symbol", "trade_date", "status", "source"])
+                for f in staged_status_files
+            ],
+            how="vertical_relaxed",
+        )
+        # The bar contract may run before the status hook. Exclude incidental
+        # evidence here too, without mutating another dataset's staging.
+        if wanted is not None:
+            status = status.join(wanted, on=["symbol", "trade_date"], how="semi")
     findings = enforce_daily_bar_contracts(
         config,
         run_id,
         files,
-        committed_root=committed_root,
-        actions_root=revisions.current_root("corporate_actions"),
-        instruments_root=revisions.current_root("instruments"),
-        status_root=revisions.current_root("trading_status"),
-        staged_status=(
-            pl.concat(
-                [
-                    pl.read_parquet(f).select("symbol", "trade_date", "status", "source")
-                    for f in staged_status_files
-                ],
-                how="vertical_relaxed",
-            )
-            if staged_status_files
-            else None
-        ),
+        staged_status=status,
         staged_actions=(
             pl.concat(
                 [pl.read_parquet(f).select("symbol", "ex_date") for f in staged_action_files],
@@ -88,10 +90,25 @@ def _daily_bar_contracts(
     return BeforeMerge(files=[f for f in files if f.exists()], findings=list(findings))
 
 
+def _trading_status_scope(
+    config: Config,
+    run_id: str,
+    staged_files: Callable[[str], list[Path]],
+    files: list[Path],
+) -> BeforeMerge:
+    """A range response can stage statuses even if no bar was recovered."""
+    from cnequity.storage.staged_contracts import owed_bar_scope, restrict_owed_rows
+
+    selected = restrict_owed_rows(
+        config, run_id, "trading_status", files, owed_bar_scope(config, run_id)
+    )
+    return BeforeMerge(files=selected, findings=[])
+
+
 def _retire_daily_bar_previews(config: Config, merged_files: list[Path]) -> None:
     if not merged_files:
         return
-    from cnequity.research.preview import retire_preview_symbols
+    from cnequity.storage.bar_preview import retire_preview_symbols
 
     try:
         published_symbols = (
@@ -123,6 +140,7 @@ COMPACT_HOOKS: dict[str, CompactHooks] = {
         before_merge=_daily_bar_contracts,
         after_merge=_retire_daily_bar_previews,
     ),
+    "trading_status": CompactHooks(before_merge=_trading_status_scope),
     "futures_bars": CompactHooks(after_commit=_confirm_derivative_receipts),
     "option_bars": CompactHooks(after_commit=_confirm_derivative_receipts),
 }

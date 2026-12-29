@@ -9,7 +9,7 @@ writes to ``meta/source_snapshots`` and never to curated, so it only feeds the
 arbitration checks in `cne audit`. ``backfill`` and ``repair-bars`` change what
 the lake holds and are gated separately, on ``[sources.ths_official].backfill``.
 
-See ``docs/zh/getting-started/configuration.md`` (THS 官方接口) for the user-facing boundaries these
+See ``docs/zh/datasets/catalog.md`` for the user-facing boundaries these
 commands act on.
 """
 
@@ -32,6 +32,7 @@ from cnequity.cli._shared import (
     parse_date_option,
 )
 from cnequity.i18n import N_, _
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 
 # The service floors its history around here; earlier requests come back empty.
 _DEEP_HISTORY_START = "2005-01-01"
@@ -58,7 +59,11 @@ def _skip(reason: str) -> None:
 # snapshot` — one freezes the lake into a portable archive, the other fetches a
 # vendor's rows for the arbitration checks, and nothing but position in the
 # command line told them apart.
-@cli.group("ths-official", cls=moved_hints({"snapshot": "cne ths-official capture"}))
+@cli.group(
+    "ths-official",
+    short_help=N_("Cross-check with the THS official API (needs a key)."),
+    cls=moved_hints({"snapshot": "cne ths-official capture"}),
+)
 def ths_official_grp():
     """Cross-check and backfill against the THS (同花顺) official API (needs a key).
 
@@ -75,7 +80,7 @@ def _run_outcome(result: dict) -> tuple[str, int, int]:
         status = "success"
     failures = int(result.get("failed_symbols") or 0) + int(result.get("failed") or 0)
     if status == "success" and failures:
-        status = "warning"
+        status = "degraded"
     rows_written = int(result.get("rows_written") or 0)
     rows_read = int(result.get("rows_read") or result.get("rows_fetched") or rows_written)
     return status, rows_read, rows_written
@@ -106,7 +111,7 @@ def _staged_run(cfg, job_name: str, prefix: str, metadata: dict, *, record: bool
         # A dry run stages nothing, so there is nothing for a run to account for.
         yield run_id, outcome
         return
-    manifest = Manifest(cfg.manifest_path)
+    manifest = Manifest(cfg.manifest_path, config=cfg)
     manifest.start_run(job_name, metadata, run_id=run_id)
     try:
         yield run_id, outcome
@@ -146,7 +151,7 @@ def _publish_staged(cfg, run_id: str, result: dict, *, applied: bool = True) -> 
     "--sample", default=400, show_default=True, help=N_("Number of securities to sample for bars.")
 )
 def ths_snapshot(config_path: str, what: str, days: int, sample: int):
-    """Capture peer-source snapshots for audit arbitration, without overwriting curated data.
+    """Capture peer-source snapshots for audit arbitration, without overwriting published data.
 
     Corporate actions prefer the full-history file; daily bars are sampled per --sample.
     These operations call the configured keyed API; with no snapshot, the matching
@@ -157,7 +162,6 @@ def ths_snapshot(config_path: str, what: str, days: int, sample: int):
 
     import polars as pl
 
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
     from cnequity.steps.bars.ths_official import snapshot_daily_bars_ths_official
     from cnequity.steps.capital import snapshot_valuations_ths_official
     from cnequity.steps.fundamentals import (
@@ -177,12 +181,11 @@ def ths_snapshot(config_path: str, what: str, days: int, sample: int):
     if what in ("corporate-actions", "all"):
         out["corporate_actions"] = snapshot_corporate_actions_ths_official(cfg, run_id)
     if what in ("daily-bars", "all"):
-        root = cfg.curated_root / "daily_bars"
-        if not dataset_has_parquet(root):
+        if not has_dataset(cfg, "daily_bars"):
             out["daily_bars"] = {"status": "skipped", "reason": "no daily_bars in the lake"}
         else:
             last = (
-                scan_parquet_root(root, partition_col="trade_date")
+                scan_dataset(cfg, "daily_bars", partition_col="trade_date")
                 .select(pl.col("trade_date").max())
                 .collect()
                 .item()
@@ -395,7 +398,7 @@ def ths_resource_sectors(config_path: str, start: str, end: str | None, apply: b
     Writes to staging are compacted and published automatically.
 
     """
-    from cnequity.steps.rotation import resource_sector_bars_ths_official
+    from cnequity.steps.sector_bars import resource_sector_bars_ths_official
 
     cfg = _cfg(config_path)
     problem = _require_key(cfg)

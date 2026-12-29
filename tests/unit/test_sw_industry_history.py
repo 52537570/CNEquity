@@ -12,8 +12,8 @@ import pandas as pd
 import polars as pl
 import pytest
 
-from cnequity.adapters.sw import industry_history as sw
 from cnequity.config import Config
+from cnequity.datasets.industry_members import sw
 
 
 def test_exchange_and_code_to_symbol():
@@ -56,6 +56,7 @@ def test_fetch_sw_industry_intervals(monkeypatch):
     )
 
     class Resp:
+        status_code = 200
         content = b"xls-bytes"
 
         def raise_for_status(self):
@@ -100,9 +101,9 @@ def test_sw_history_reuses_valid_bytes_and_refreshes_damaged_cache(tmp_path, mon
     assert [frame.height for frame in results] == [1, 1]
     assert len(calls) == 1
 
-    from cnequity.domain.rate_limit import _read_json
+    from equitylake_core.rate_limit import read_state
 
-    assert _read_json(config.rate_limit_root / "reuse-sw.json")["hits"] == 1
+    assert read_state(config.rate_limit_root / "reuse-sw.json")["hits"] == 1
     path = next((config.meta_root / "source_cache" / "sw").glob("*.json"))
     # The hash protects the source bytes; a corrupt cache must trigger one
     # fresh download rather than serving a manufactured classification.

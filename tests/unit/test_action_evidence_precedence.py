@@ -11,7 +11,6 @@ from cnequity.domain.canonical import dedupe_by_primary_key
 from cnequity.orchestrator.manifest import Manifest
 from cnequity.steps.finalize import step_compact
 from cnequity.storage import StagingWriter
-from cnequity.storage.revisions import RevisionStore
 
 THEN = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
@@ -46,8 +45,10 @@ def _publish(cfg: Config, run_id: str, rows: list[dict]) -> dict:
 
 
 def _published(cfg: Config) -> dict[tuple, dict]:
-    root = RevisionStore(cfg.meta_root, cfg.curated_root).current_root("corporate_actions")
-    rows = pl.concat([pl.read_parquet(path) for path in root.rglob("*.parquet")]).to_dicts()
+    from cnequity.query import catalog_read, load
+
+    catalog_read.close_all()
+    rows = load("corporate_actions", config=cfg).to_dicts()
     return {(r["symbol"], r["ex_date"], r["action_type"]): r for r in rows}
 
 
@@ -173,9 +174,9 @@ def test_payment_before_ex_date_is_not_evidence(tmp_path, monkeypatch):
 
     # ... and one already stored is republished once a cleared row arrives.
     legacy = Config(data_root=tmp_path / "legacy")
-    import cnequity.storage.parquet as parquet
+    import cnequity.storage.staged_rows as staged_rows
 
-    monkeypatch.setattr(parquet, "clear_invalid_payment_evidence", lambda frame: frame)
+    monkeypatch.setattr(staged_rows, "clear_invalid_payment_evidence", lambda frame: frame)
     _publish(legacy, "legacy-typo", [typo])
     monkeypatch.undo()
     assert _published(legacy)[key]["payment_date"] == date(2015, 7, 6)

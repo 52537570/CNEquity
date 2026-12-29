@@ -2,9 +2,7 @@ from datetime import date, datetime, time
 
 import pytest
 
-from cnequity.adapters.tdx_protocol._wire import MAX_TICK_PAGE
-from cnequity.adapters.tdx_protocol._wire.helper import get_security_coefficient
-from cnequity.adapters.tdx_protocol.trade_ticks import (
+from cnequity.datasets.trade_ticks.tdx_records import (
     AFTER_HOURS,
     DIRECTIONS,
     MAX_SESSION_PAGES,
@@ -13,6 +11,8 @@ from cnequity.adapters.tdx_protocol.trade_ticks import (
     in_session,
     price_divisor,
 )
+from cnequity.sources.tdx_protocol._wire import MAX_TICK_PAGE
+from cnequity.sources.tdx_protocol._wire.helper import get_security_coefficient
 
 DAY = date(2026, 7, 31)
 
@@ -94,6 +94,7 @@ def test_direction_codes_cover_what_the_wire_emits():
         ("000001.SZ", 100),
         ("300750.SZ", 100),
         ("510300.SH", 1000),  # fund — the 10x trap
+        ("551000.SH", 1000),
         ("159915.SZ", 1000),
     ],
 )

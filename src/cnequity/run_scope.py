@@ -72,6 +72,11 @@ class BackfillWindow:
     workers: int = 1
     #: Re-request days the lake already holds.
     refetch: bool = False
+    #: What a planner-only backfill asks again: ``gaps`` (only what is owed),
+    #: ``empty`` (also days answered empty) or ``all`` (every day in range).
+    redo: str = "gaps"
+    #: Exact (symbol, ISO date) pairs an outstanding daily-bar pass may publish.
+    owed_bar_keys: tuple[tuple[str, str], ...] | None = None
 
     def symbol_list(self) -> list[str] | None:
         """``symbols`` as a fresh list, for callers that build on it."""
@@ -87,6 +92,8 @@ LEGACY_BACKFILL_ATTRS: dict[str, str] = {
     "_backfill_symbols": "symbols",
     "_backfill_workers": "workers",
     "_backfill_refetch": "refetch",
+    "_backfill_redo": "redo",
+    "_backfill_owed_bar_keys": "owed_bar_keys",
 }
 
 _DEFAULT_WINDOW = BackfillWindow()
@@ -110,6 +117,8 @@ def _declared(obj: Any, attr: str) -> Any:
 
 
 def _normalise(field_name: str, value: Any) -> Any:
+    if field_name == "owed_bar_keys" and value is not None:
+        return tuple((symbol, day) for symbol, day in value)
     if field_name == "symbols" and value is not None:
         return tuple(value)
     if field_name in {"active", "refetch"}:
@@ -186,6 +195,7 @@ class RunFlags:
     tdx_amount_repair: bool = False
     turnover_repair: bool = False
     turnover_peer_review: bool = False
+    ths_bar_repair: bool = False
     #: ``cne backfill sector_bars --force``: reset the checkpoint once.
     sector_bars_force: bool = False
     valuation_fill_em_outage: bool = False
@@ -193,7 +203,6 @@ class RunFlags:
     derivatives_refresh: bool = False
     option_source: str | None = None
     derivative_batch: str | None = None
-    commodity_via_eastmoney: bool = False
     #: ``cne mcp --live``: answer from live sources when there is no lake.
     mcp_live: bool = False
 
@@ -210,12 +219,12 @@ LEGACY_RUN_FLAG_ATTRS: dict[str, str] = {
     "_tdx_amount_repair": "tdx_amount_repair",
     "_turnover_repair": "turnover_repair",
     "_turnover_peer_review": "turnover_peer_review",
+    "_ths_bar_repair": "ths_bar_repair",
     "_sector_bars_force": "sector_bars_force",
     "_valuation_fill_em_outage": "valuation_fill_em_outage",
     "_derivatives_refresh": "derivatives_refresh",
     "_option_source": "option_source",
     "_derivative_batch": "derivative_batch",
-    "_commodity_via_eastmoney": "commodity_via_eastmoney",
     "_mcp_live": "mcp_live",
 }
 

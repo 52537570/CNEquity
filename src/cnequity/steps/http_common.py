@@ -8,7 +8,7 @@ import re
 import uuid
 from collections.abc import Callable
 from contextlib import nullcontext
-from datetime import date
+from datetime import UTC, date, datetime
 
 import polars as pl
 
@@ -24,10 +24,10 @@ from cnequity.storage.raw_archive import (
     RawArchiveError,
     RawArchiveEvidence,
     RawPayloadArchive,
-    _raw_archive,
     capture_is_consumed,
     capture_publish,
     captured_records,
+    raw_archive,
 )
 from cnequity.storage.raw_archive import (
     capture_nonce as active_capture_nonce,
@@ -36,7 +36,6 @@ from cnequity.storage.raw_archive import (
 # Moved to storage.raw_archive so adapters can verify a capture without the
 # step layer; steps keep importing it from here.
 from cnequity.storage.raw_archive import verify_raw_archive as verify_raw_archive
-from cnequity.storage.state import StateStore
 
 logger = logging.getLogger(__name__)
 
@@ -117,11 +116,13 @@ def _validate_raw_archive_evidence(
             if str(value).strip()
         }
         # A dataset may derive weaker-labelled rows from the same exact capture
-        # (see ``DatasetSpec.reconstructed_sources``); those keep their label.
+        # (see ``Sources.reconstructed_sources``); those keep their label.
         spec = DATASETS.get(dataset)
         allowed_sources = {str(source)} | {
             label
-            for captured, scope_prefix, label in (spec.reconstructed_sources if spec else ())
+            for captured, scope_prefix, label in (
+                spec.sources.reconstructed_sources if spec else ()
+            )
             if captured == str(source) and evidence.request_scope.startswith(scope_prefix)
         }
         if observed_sources - allowed_sources:
@@ -129,7 +130,7 @@ def _validate_raw_archive_evidence(
                 f"{dataset}: normalized rows contain source(s) {sorted(observed_sources)!r}, "
                 f"not the archived source {source!r}"
             )
-    archive = _raw_archive(config, dataset)
+    archive = raw_archive(config, dataset)
     for (metadata_path, payload_sha256), observation_id in zip(
         evidence.record_keys, evidence.observation_ids, strict=True
     ):
@@ -192,17 +193,6 @@ def call_with_run_id(
             )
         return fetch_fn(value, **kwargs)
     return fetch_fn(value, run_id=run_id, **kwargs)
-
-
-def _mark_snapshot_capture(config: Config, dataset: str, snapshot_date: date) -> None:
-    """Record a live-window capture without turning future dates into a watermark."""
-    spec = DATASETS.get(dataset)
-    if spec is not None and not spec.watermark and spec.fetch_semantics == "snapshot":
-        StateStore(config.meta_root).update_max_date(
-            dataset,
-            snapshot_date,
-            field="last_snapshot_date",
-        )
 
 
 def _archive_fetched_payload(
@@ -295,11 +285,14 @@ def write_fetched(
     url: str | None = None,
     snapshot_date: date | None = None,
     preserve_fetched_at: bool = False,
+    data_version: str | None = None,
 ) -> dict:
     df = with_provenance(
         df,
         source=source,
-        data_version=data_version_for(dataset),
+        # A writer whose rows fill a newer schema than the dataset's other
+        # writers names its own version (financial_statement_items' F10 rows).
+        data_version=data_version or data_version_for(dataset),
         preserve_fetched_at=preserve_fetched_at,
     )
     publish_context = nullcontext()
@@ -339,8 +332,6 @@ def write_fetched(
                 )
         except (OSError, ValueError, TypeError) as exc:
             logger.warning("%s: could not save passive source evidence: %s", dataset, exc)
-    if snapshot_date is not None:
-        _mark_snapshot_capture(config, dataset, snapshot_date)
     return result
 
 
@@ -389,7 +380,7 @@ def run_incremental_fetched(
         writer = StagingWriter(config.staging_root)
         missing_days = {
             row["start"]
-            for row in StateStore(config.meta_root).get_payload(dataset).get("missing_ranges", [])
+            for row in _ledger_view(config, dataset).get("missing_ranges", [])
             if row.get("last_failure") == "source_scope_incomplete"
         }
         # A day that staged only part of its rows is fetched again, not reused.
@@ -489,7 +480,6 @@ def run_incremental_fetched(
                     source=source,
                     df=df,
                 )
-            _mark_snapshot_capture(config, dataset, trade_date)
         if findings:
             out["context_updates"] = {"audit_findings": findings}
             # Snapshot coverage gaps are deliberately not promoted here: those
@@ -531,10 +521,6 @@ def run_incremental_fetched(
             request_params=request_params,
             url=url,
         )
-        rejected_days = {date.fromisoformat(day) for day in result.get("rejected_dates", [])}
-        successful_days = [day for day in successful_days if day not in rejected_days]
-    StateStore(config.meta_root).mark_staged_request_days(dataset, run_id, successful_days)
-    _mark_snapshot_capture(config, dataset, trade_date)
     if findings:
         existing = result.get("context_updates", {}).get("audit_findings", [])
         result["context_updates"] = {"audit_findings": [*existing, *findings]}
@@ -542,13 +528,50 @@ def run_incremental_fetched(
         if status is not None:
             result["status"] = status
         if checkpoint_days and status == "degraded":
-            # The missing date is in StateStore and its neighbours are durable
-            # individual files. The batch may settle while coverage remains
+            # The missing date is a gap the planner retries and its neighbours
+            # are durable individual files. The batch may settle while coverage remains
             # explicitly incomplete and the next plan retries that date.
             result["batch_settled"] = True
+    return result
+
+
+def owed_quarters(config: Config, dataset: str, trade_date: date) -> list[str]:
+    """The quarters *dataset* owes and a daily run asks for besides its open ones."""
+    from cnequity.quality.planned_coverage import owed_quarters as owed
+
+    return owed(config, dataset, trade_date)
+
+
+def with_empty_quarters(result: dict, dataset: str, owed: list[str], df) -> dict:
+    """*result*, recording the *owed* quarters a daily run asked for and got no rows for.
+
+    Recorded as empty answers, so the planner stops owing them once the answer stands.
+    """
+    seen = (
+        set(df.get_column("report_period").drop_nulls().to_list())
+        if not df.is_empty() and "report_period" in df.columns
+        else set()
+    )
+    empty = sorted(set(owed) - seen)
+    if not empty:
+        return result
+    from cnequity.quality.planned_coverage import answer_finding
+
+    finding = answer_finding(dataset, empty, datetime.now(UTC))
+    existing = result.get("context_updates", {}).get("audit_findings", [])
+    result["context_updates"] = {
+        **result.get("context_updates", {}),
+        "audit_findings": [*existing, finding],
+    }
     return result
 
 
 def empty_ok(df: pl.DataFrame, dataset: str, trade_date: date) -> None:
     if df.is_empty():
         raise SourceUnavailableError(f"{dataset}: no rows returned for {trade_date.isoformat()}")
+
+
+def _ledger_view(config, dataset: str) -> dict:
+    from cnequity.quality.planned_coverage import ledger_view
+
+    return ledger_view(config, dataset)

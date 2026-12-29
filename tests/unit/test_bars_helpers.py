@@ -191,7 +191,7 @@ def test_sweep_stock_bars_planned_abort_streak(monkeypatch):
         calls["n"] += 1
         raise RuntimeError("down")
 
-    monkeypatch.setattr("cnequity.adapters.ths.stock_bars.fetch_stock_bars", boom)
+    monkeypatch.setattr("cnequity.datasets.daily_bars.ths.fetch_stock_bars", boom)
     batches = []
     failed = bars.sweep_stock_bars_planned(
         plan,
@@ -231,7 +231,7 @@ def test_sweep_stock_bars_planned_abort_streak(monkeypatch):
 )
 def test_sweep_stock_bars_planned_rejects_out_of_scope_rows(monkeypatch, row):
     monkeypatch.setattr(
-        "cnequity.adapters.ths.stock_bars.fetch_stock_bars",
+        "cnequity.datasets.daily_bars.ths.fetch_stock_bars",
         lambda symbol, start, end, *, config=None: [row],
     )
     batches = []
@@ -247,7 +247,7 @@ def test_sweep_stock_bars_planned_rejects_out_of_scope_rows(monkeypatch, row):
 
 def test_sweep_stock_bars_planned_rejects_empty_symbol_result(monkeypatch):
     monkeypatch.setattr(
-        "cnequity.adapters.ths.stock_bars.fetch_stock_bars",
+        "cnequity.datasets.daily_bars.ths.fetch_stock_bars",
         lambda symbol, start, end, *, config=None: [],
     )
     batches = []
@@ -268,7 +268,7 @@ def test_daily_bars_no_trade_amount_is_exactly_zero():
     ``int()`` hid it on ``volume``; ``amount`` is a float and kept it, so
     ``amount > 0`` came to mean "was quoted" rather than "traded".
     """
-    from cnequity.adapters.tdx_protocol.bars import _parse_bar_rows
+    from cnequity.datasets.daily_bars.tdx import _parse_bar_rows
 
     denormal = 2.0**-127
     pdf = pl.DataFrame(
@@ -290,7 +290,7 @@ def test_daily_bars_no_trade_amount_is_exactly_zero():
 
 
 def test_daily_bars_real_quantities_are_untouched_by_the_zero_snap():
-    from cnequity.adapters.tdx_protocol.bars import _parse_bar_rows
+    from cnequity.datasets.daily_bars.tdx import _parse_bar_rows
 
     pdf = pl.DataFrame(
         [
@@ -312,7 +312,7 @@ def test_daily_bars_real_quantities_are_untouched_by_the_zero_snap():
 
 
 def test_daily_bars_skip_missing_or_malformed_quantities():
-    from cnequity.adapters.tdx_protocol.bars import _parse_bar_rows
+    from cnequity.datasets.daily_bars.tdx import _parse_bar_rows
 
     base = {
         "date": date(2024, 6, 28),
@@ -331,7 +331,7 @@ def test_daily_bars_skip_missing_or_malformed_quantities():
 
 
 def test_daily_bars_skip_invalid_date_rows_without_losing_valid_rows():
-    from cnequity.adapters.tdx_protocol.bars import _parse_bar_rows
+    from cnequity.datasets.daily_bars.tdx import _parse_bar_rows
 
     pdf = pl.DataFrame(
         [
@@ -360,7 +360,7 @@ def test_daily_bars_skip_invalid_date_rows_without_losing_valid_rows():
 
 
 def test_daily_bars_skip_int64_overflow_volume():
-    from cnequity.adapters.tdx_protocol.bars import _parse_bar_rows
+    from cnequity.datasets.daily_bars.tdx import _parse_bar_rows
 
     pdf = pl.DataFrame(
         [
@@ -423,6 +423,20 @@ def test_named_symbols_are_never_classified_as_pre_listing_placeholders(monkeypa
 
     named = SimpleNamespace(_backfill_symbols=["000001.SZ"])
     assert bars.bar_scope._placeholder_bar_universe(named, spans) is None
+
+
+def test_only_a_full_sweep_of_a_lake_without_traded_bars_probes_undated_funds(monkeypatch):
+    spans = {"158002.SZ": (None, None, "etf")}
+    universe: set[str] = set()
+    monkeypatch.setattr("cnequity.steps.bars.bar_scope.load_bar_universe", lambda config: universe)
+    swept = SimpleNamespace(_backfill_symbols=None)
+    named = SimpleNamespace(_backfill_symbols=["158002.SZ"])
+
+    assert bars.bar_scope._probe_undated_funds(swept, spans, None) is True
+    assert bars.bar_scope._probe_undated_funds(named, spans, None) is False
+    assert bars.bar_scope._probe_undated_funds(swept, spans, {"600519.SH"}) is False
+    universe.add("600519.SH")
+    assert bars.bar_scope._probe_undated_funds(swept, spans, None) is False
 
 
 def test_every_backfill_end_reader_means_the_same_session(tmp_path, monkeypatch):

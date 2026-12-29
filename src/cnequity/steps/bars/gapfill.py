@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterable
-from datetime import date
+from datetime import date, timedelta
 
 import polars as pl
 
@@ -15,209 +15,13 @@ from cnequity.domain.symbols import (
     is_baostock_stock,
     parse_symbol,
 )
-from cnequity.steps.bars import bar_scope, staging
+from cnequity.query.parquet_scan import scan_dataset
+from cnequity.steps.bars import bar_scope
 from cnequity.steps.bars._base import _EXCHANGE_BULK_GAPFILL_MAX_SESSIONS, logger
 from cnequity.steps.common import (
     list_trading_dates,
     load_curated_trading_status,
 )
-
-
-def _gapfill_tip_via_clist(
-    config: Config,
-    trade_date: date,
-    run_id: str,
-    *,
-    expected_symbols: list[str],
-) -> dict:
-    """Route missing tip keys through one EastMoney clist snapshot (ADR-0005)."""
-    import polars as pl
-
-    from cnequity.adapters.eastmoney.bars import fetch_daily_bars_clist
-    from cnequity.domain.schemas import data_version_for, with_provenance
-    from cnequity.orchestrator.manifest import Manifest
-    from cnequity.quality.failover import failover_spec, snapshot_daily_bars_clist
-    from cnequity.storage import StagingWriter
-
-    if not expected_symbols:
-        return {
-            "rows_read": 0,
-            "rows_written": 0,
-            "filled": False,
-            "source_outcomes": {"eastmoney": {"status": "not_needed", "requests": 0}},
-        }
-    staged = staging._staged_daily_bar_symbols(config, run_id, trade_date)
-    missing = [s for s in expected_symbols if s not in staged]
-    if not missing:
-        return {
-            "rows_read": 0,
-            "rows_written": 0,
-            "filled": False,
-            "source_outcomes": {"eastmoney": {"status": "not_needed", "requests": 0}},
-        }
-
-    spec = failover_spec(config, "daily_bars")
-    if spec is None or not config.sources.get(spec.backup, True):
-        return {
-            "rows_read": 0,
-            "rows_written": 0,
-            "filled": False,
-            "source_outcomes": {"eastmoney": {"status": "disabled", "requests": 0}},
-            "audit_findings": [
-                {
-                    "dataset": "daily_bars",
-                    "severity": "warning",
-                    "check": "daily_bars_clist_gapfill",
-                    "message": (
-                        f"{len(missing)} tip key(s) missing after TDX but eastmoney "
-                        "backup is disabled; curated tip stays sparse"
-                    ),
-                }
-            ],
-        }
-
-    # One full clist pull, then keep only missing keys so compact cannot
-    # overwrite successful TDX rows for the same PK (keep=last by fetched_at).
-    try:
-        full = fetch_daily_bars_clist(trade_date, config=config)
-    except Exception as exc:  # noqa: BLE001 — continue the independent recovery chain
-        from cnequity.adapters.eastmoney.host_guard import EastMoneyHostBlockedError
-
-        blocked = isinstance(exc, EastMoneyHostBlockedError)
-        logger.warning("daily_bars clist gap-fill unavailable: %s", exc)
-        return {
-            "rows_read": 0,
-            "rows_written": 0,
-            "filled": False,
-            "source_outcomes": {
-                "eastmoney": {
-                    "status": "blocked" if blocked else "error",
-                    "requests": 0 if blocked else 1,
-                }
-            },
-            "audit_findings": [
-                {
-                    "dataset": "daily_bars",
-                    "severity": "warning",
-                    "check": "daily_bars_clist_gapfill",
-                    "message": (
-                        f"EastMoney clist unavailable ({type(exc).__name__}); "
-                        f"{len(missing)} missing tip key(s) continue through historical fallbacks"
-                    ),
-                }
-            ],
-        }
-    if full.is_empty():
-        return {
-            "rows_read": 0,
-            "rows_written": 0,
-            "filled": False,
-            "source_outcomes": {
-                "eastmoney": {"status": "empty", "requests": 1, "empty_symbols": len(missing)}
-            },
-            "audit_findings": [
-                {
-                    "dataset": "daily_bars",
-                    "severity": "warning",
-                    "check": "daily_bars_clist_gapfill",
-                    "message": (
-                        f"{len(missing)} tip key(s) missing after TDX; "
-                        "EastMoney clist returned no rows"
-                    ),
-                }
-            ],
-        }
-
-    snapshot_daily_bars_clist(
-        config,
-        trade_date=trade_date,
-        run_id=run_id,
-        batch_id="em-clist-snapshot",
-        df=full,
-    )
-    missing_set = set(missing)
-    gap_df = full.filter(pl.col("symbol").is_in(list(missing_set)))
-    if gap_df.is_empty():
-        return {
-            "rows_read": full.height,
-            "rows_written": 0,
-            "filled": False,
-            "source_outcomes": {
-                "eastmoney": {
-                    "status": "source_missing_keys",
-                    "requests": 1,
-                    "empty_symbols": len(missing),
-                }
-            },
-            "audit_findings": [
-                {
-                    "dataset": "daily_bars",
-                    "severity": "warning",
-                    "check": "daily_bars_clist_gapfill",
-                    "message": (
-                        f"clist had {full.height} rows but none of the "
-                        f"{len(missing)} missing tip key(s)"
-                    ),
-                }
-            ],
-        }
-
-    gap_df = with_provenance(
-        gap_df, source=spec.backup, data_version=data_version_for("daily_bars")
-    )
-    batch_id = "em-clist-gapfill"
-    filled_syms = sorted(set(gap_df["symbol"].to_list()))
-    manifest = Manifest(config.manifest_path)
-    manifest.start_batch(
-        run_id,
-        batch_id,
-        task_id="daily_bars",
-        dataset="daily_bars",
-        symbols=filled_syms,
-        window_start=trade_date.isoformat(),
-        window_end=trade_date.isoformat(),
-    )
-    StagingWriter(config.staging_root).write_batch("daily_bars", run_id, batch_id, gap_df)
-    manifest.finish_batch(
-        run_id,
-        batch_id,
-        "success",
-        rows_read=gap_df.height,
-        rows_written=gap_df.height,
-    )
-    logger.warning(
-        "daily_bars tip gap-fill: staged %s EastMoney clist row(s) for %s missing key(s)",
-        gap_df.height,
-        len(missing),
-    )
-    return {
-        "rows_read": gap_df.height,
-        "rows_written": gap_df.height,
-        "filled": True,
-        "complete": len(filled_syms) == len(missing),
-        "source_outcomes": {
-            "eastmoney": {
-                "status": "success" if len(filled_syms) == len(missing) else "partial",
-                "requests": 1,
-                "rows_written": gap_df.height,
-                "empty_symbols": len(missing) - len(filled_syms),
-            }
-        },
-        "audit_findings": [
-            {
-                "dataset": "daily_bars",
-                "severity": "warning",
-                "check": "daily_bars_clist_gapfill",
-                "message": (
-                    f"routed {gap_df.height} tip key(s) through EastMoney clist "
-                    f"after TDX left {len(missing)} missing (ADR-0005 routing)"
-                ),
-                "missing_requested": len(missing),
-                "rows_written": gap_df.height,
-                "complete": len(filled_syms) == len(missing),
-            }
-        ],
-    }
 
 
 def _stage_daily_gap_batch(
@@ -285,7 +89,7 @@ def _gapfill_complete_symbols_via_exchange(
     """
     import polars as pl
 
-    from cnequity.adapters.exchange.daily_quotes import fetch_sse_daily_quotes
+    from cnequity.datasets.daily_bars.exchange import fetch_sse_daily_quotes
     from cnequity.storage import StagingWriter
 
     requested = set(dict.fromkeys(symbols))
@@ -426,6 +230,27 @@ def _gapfill_complete_symbols_via_exchange(
 
 #: Per-fund requests a single gap-fill may spend on exchange day k-lines.
 _EXCHANGE_DAYK_MAX_SYMBOLS = 20
+# The two exchanges together regularly exceed the history sweep's budget.
+_RECENT_FUND_MAX_SYMBOLS = 80
+
+
+def _recent_fund_keys(
+    config: Config, wanted: dict[str, set[date]], first: date, last: date
+) -> set[tuple[str, date]]:
+    if not any(first <= day <= last for days in wanted.values() for day in days):
+        return set()
+    spans = bar_scope._instrument_spans(config)
+    recent = set()
+    for symbol, days in wanted.items():
+        listed, retired, kind = spans.get(symbol, (None, None, None))[:3]
+        if kind not in {"etf", "lof"} or listed is None:
+            continue
+        recent.update(
+            (symbol, day)
+            for day in days
+            if first <= day <= last and listed <= day and (retired is None or day < retired)
+        )
+    return recent
 
 
 def _gapfill_fund_keys_via_exchange_dayk(
@@ -435,19 +260,31 @@ def _gapfill_fund_keys_via_exchange_dayk(
     missing: set[tuple[str, date]],
     start: date,
     end: date,
+    primary_answered: frozenset[str] = frozenset(),
 ) -> dict:
     """Stage exact missing exchange-fund keys from the exchange's own day k-line.
 
     For the sub-lot sessions TDX leaves unpublished (zero lots, positive
-    turnover; ``adapters/tdx_protocol/bars.py``). The vendor fallbacks behind
+    turnover; ``datasets/daily_bars/tdx.py``). The vendor fallbacks behind
     this one are EastMoney, which bans an address after heavy use, and THS,
     which may not have the day yet: 501217.SH traded 15 shares on 2026-10-26
     and stayed unresolved through both while the SSE published the bar.
+
+    On recent listed funds, only matching, explicit zero prints on both
+    feeds settle a session without a bar. Older history retains the
+    primary_answered omission rule.
     """
     import httpx
 
-    from cnequity.adapters.exchange.fund_volume import fetch_fund_dayk
-    from cnequity.domain.symbols import is_etf_symbol, parse_symbol
+    from cnequity.datasets.daily_bars.exchange_history import (
+        fetch_fund_dayk_answer,
+        no_trade_sessions,
+    )
+    from cnequity.datasets.daily_bars.tdx import confirm_quiet_funds
+    from cnequity.domain.symbols import is_etf_symbol
+    from cnequity.quality.planned_coverage import SYNC_DAYS, record_cell_answers
+    from cnequity.steps.bars.staging import _published_daily_bar_keys
+    from cnequity.storage.fund_no_print import DUAL_ZERO_RUN
 
     def is_fund(symbol: str) -> bool:
         try:
@@ -460,22 +297,73 @@ def _gapfill_fund_keys_via_exchange_dayk(
     for symbol, day in missing:
         if is_fund(symbol):
             wanted.setdefault(symbol, set()).add(day)
-    if not wanted or not config.sources.get("exchange", False):
+    if not wanted:
         return {"rows_read": 0, "rows_written": 0, "source_outcomes": {}}
-    symbols = sorted(wanted)[:_EXCHANGE_DAYK_MAX_SYMBOLS]
-    frames, failed = [], []
+    last = bar_scope._last_final_session()
+    first = last - timedelta(days=SYNC_DAYS) if config.ingest_listed_funds else date.max
+    recent = _recent_fund_keys(config, wanted, first, last)
+    # Empty responses from other vendors do not override conflicting or
+    # unavailable evidence for a recent listed fund.
+    needs_proof = {s for s, _ in recent}
+    if not config.sources.get("exchange", False):
+        return {
+            "rows_read": 0,
+            "rows_written": 0,
+            "source_outcomes": {},
+            "funds_requiring_proof": needs_proof,
+        }
+    # A range answer may omit a whole run of quiet sessions already in
+    # the lake. Only pay for a fresh request when a real hole remains.
+    published = (
+        recent & _published_daily_bar_keys(config, sorted(needs_proof), max(first, start), end)
+        if recent
+        else set()
+    )
+    for symbol, day in published:
+        wanted[symbol].remove(day)
+    wanted = {s: days for s, days in wanted.items() if days}
+    recent -= published
+    # Rotate oversubscribed runs so the same low codes cannot starve the
+    # remainder every time. Deep history retains its own request ceiling.
+    recent_names = {s for s, _ in recent}
+    selected = sorted(
+        recent_names, key=lambda s: hashlib.sha256(f"{run_id}:{s}".encode()).digest()
+    )[:_RECENT_FUND_MAX_SYMBOLS]
+    selected += sorted(wanted.keys() - recent_names)[
+        : max(0, _EXCHANGE_DAYK_MAX_SYMBOLS - len(selected))
+    ]
+    frames, failed, symbols = [], [], []
+    consecutive_failures = 0
+    unprinted: set[tuple[str, date]] = set()
+    quiet: dict[str, dict[date, float]] = {}
     with httpx.Client(timeout=30.0) as client:
-        for symbol in symbols:
+        for symbol in selected:
+            symbols.append(symbol)
             try:
-                frame = fetch_fund_dayk(
-                    symbol, trade_dates=wanted[symbol], client=client, config=config
-                )
-            except (httpx.HTTPError, OSError, ValueError) as exc:
+                answer = fetch_fund_dayk_answer(symbol, client=client, config=config)
+            except (httpx.HTTPError, OSError, ValueError, RuntimeError) as exc:
+                # RuntimeError: the core fetch's FetchError for a refusal or no answer.
                 logger.warning("exchange dayk %s failed: %s", symbol, exc)
                 failed.append(symbol)
+                consecutive_failures += 1
+                if consecutive_failures >= 3:
+                    break
                 continue
+            consecutive_failures = 0
+            frame = answer.bars.filter(pl.col("trade_date").is_in(sorted(wanted[symbol])))
             if not frame.is_empty():
                 frames.append(frame)
+            for day in wanted[symbol]:
+                if (symbol, day) in recent and day in answer.quiet_closes:
+                    quiet.setdefault(symbol, {})[day] = answer.quiet_closes[day]
+            if symbol in primary_answered:
+                # The parsed primary omits both zero prints and sub-lot
+                # trades. Require explicit agreement on recent fund gaps.
+                unprinted.update(
+                    (symbol, day)
+                    for day in no_trade_sessions(wanted[symbol], answer)
+                    if day < first
+                )
     fetched = pl.concat(frames, how="vertical_relaxed") if frames else pl.DataFrame()
     rows_written = 0
     if not fetched.is_empty():
@@ -489,19 +377,35 @@ def _gapfill_fund_keys_via_exchange_dayk(
             start=start,
             end=end,
         )
+    confirmed = confirm_quiet_funds(config, quiet)
+    for keys, tag in ((confirmed, DUAL_ZERO_RUN), (unprinted, "step:no_trade")):
+        if not keys:
+            continue
+        try:
+            record_cell_answers(
+                config, "daily_bars", sorted((d.isoformat(), s) for s, d in keys), run=tag
+            )
+        except Exception as exc:  # noqa: BLE001 - an unrecorded answer is only asked again
+            logger.warning("daily_bars: could not record %d no-trade answers: %s", len(keys), exc)
+            keys.clear()
+    unprinted.update(confirmed)
     outcome = {
         "status": "success"
-        if rows_written and not failed
+        if (rows_written or unprinted) and not failed
         else "partial"
-        if rows_written
+        if rows_written or unprinted
         else "empty",
         "requests": len(symbols),
         "rows": fetched.height,
+        "no_trade_sessions": len(unprinted),
         "failed_symbols": failed,
     }
     return {
         "rows_read": fetched.height,
         "rows_written": rows_written,
+        "no_trade_keys": confirmed,
+        "published_keys": published,
+        "funds_requiring_proof": needs_proof,
         "audit_findings": [
             {
                 "dataset": "daily_bars",
@@ -513,9 +417,152 @@ def _gapfill_fund_keys_via_exchange_dayk(
                 ),
                 "symbols": symbols,
                 "rows_written": rows_written,
+                "confirmed_zero_prints": [
+                    {"symbol": s, "trade_date": d.isoformat(), "close": quiet[s][d]}
+                    for s, d in sorted(confirmed)
+                ],
             }
         ],
         "source_outcomes": {"exchange_dayk": outcome},
+    }
+
+
+# A THS bar for a session still being settled can stop mid-session: on
+# 2026-12-02 its year files served 144 bars at 18:00 Shanghai with a fraction of
+# the day's volume (worst close 897 bps off); the same files were final hours
+# later. Sina's after-close quotes for the session settle it.
+_THS_CLOSE_TOLERANCE = 0.001
+_THS_DEAD_STREAK = 12
+_THS_MIN_VOLUME_SHARE = 0.99
+
+
+def _confirmed_ths_rows(
+    config: Config, rows: list[dict], *, today: date | None = None
+) -> tuple[list[dict], list[tuple[str, date]]]:
+    """THS rows the session's Sina quotes agree with, and the keys set aside.
+
+    A row with a Sina quote must match its close and carry its volume. A row
+    without one is kept for a past session and set aside for today's, which
+    nothing can vouch for yet.
+    """
+    from cnequity.domain.market_time import shanghai_today
+    from cnequity.storage.source_snapshots import SnapshotStore
+
+    store = SnapshotStore(config.meta_root)
+    today = today or shanghai_today()
+    quotes: dict[date, dict[str, tuple[float, float]]] = {}
+    kept: list[dict] = []
+    dropped: list[tuple[str, date]] = []
+    for row in rows:
+        day = row["trade_date"]
+        if day not in quotes:
+            try:
+                frame = store.read_session("daily_bars", source="sina", trade_date=day)
+            except Exception:  # noqa: BLE001 — unreadable quotes are no quotes
+                frame = pl.DataFrame()
+            quotes[day] = (
+                {
+                    symbol: (float(close), float(volume or 0))
+                    for symbol, close, volume in frame.select(
+                        "symbol", "close", "volume"
+                    ).iter_rows()
+                    if close
+                }
+                if {"symbol", "close", "volume"} <= set(frame.columns)
+                else {}
+            )
+        quote = quotes[day].get(row["symbol"])
+        if quote is None:
+            ok = day < today
+        else:
+            close, volume = quote
+            ok = (
+                row.get("close") is not None
+                and abs(row["close"] / close - 1) <= _THS_CLOSE_TOLERANCE
+                and float(row.get("volume") or 0) >= _THS_MIN_VOLUME_SHARE * volume
+            )
+        if ok:
+            kept.append(row)
+        else:
+            dropped.append((row["symbol"], day))
+    return kept, sorted(dropped)
+
+
+def repair_unfinished_ths_bars(
+    config: Config,
+    start: date,
+    end: date,
+    run_id: str,
+    symbols: list[str] | None,
+) -> dict:
+    """Replace stored THS bars that the session's Sina quotes contradict.
+
+    Before the gap-fill checked them, THS bars fetched hours after the close
+    could still stop mid-session. Each one the saved Sina quotes contradict is
+    fetched from THS again and replaced only when the new bar passes the same
+    check; the rest keep their stored value and are counted.
+    """
+    from cnequity.datasets.daily_bars.ths import fetch_stock_bars
+
+    stored = scan_dataset(
+        config, "daily_bars", partition_col="trade_date", start=start, end=end, symbols=symbols
+    ).collect()
+    stored = (
+        dedupe_by_primary_key(stored, "daily_bars").filter(pl.col("source") == "ths")
+        if not stored.is_empty()
+        else stored
+    )
+    rows = stored.select("symbol", "trade_date", "close", "volume").to_dicts()
+    # Every stored session is past, so only a contradicting quote sets a row aside.
+    _, contradicted = _confirmed_ths_rows(config, rows, today=date.max)
+    by_symbol: dict[str, set[date]] = {}
+    for symbol, day in contradicted:
+        by_symbol.setdefault(symbol, set()).add(day)
+    fresh: list[dict] = []
+    failed: dict[str, str] = {}
+    for symbol, days in sorted(by_symbol.items()):
+        try:
+            fetched = fetch_stock_bars(symbol, min(days), max(days), config=config)
+        except Exception as exc:  # noqa: BLE001 — one symbol's failure keeps its stored bar
+            failed[symbol] = type(exc).__name__
+            logger.warning("THS bar repair failed for %s: %s", symbol, exc)
+            continue
+        fresh.extend(row for row in fetched if row["trade_date"] in days)
+    confirmed, still_wrong = _confirmed_ths_rows(config, fresh, today=date.max)
+    frame = pl.DataFrame(confirmed) if confirmed else pl.DataFrame()
+    written = _stage_daily_gap_batch(
+        config,
+        run_id,
+        batch_id="ths-bar-repair",
+        source="ths",
+        frame=frame,
+        symbols=sorted(by_symbol),
+        start=start,
+        end=end,
+    )
+    left = len(contradicted) - len(confirmed)
+    findings = [
+        {
+            "dataset": "daily_bars",
+            "severity": "warning" if left else "info",
+            "check": "daily_bars_ths_bar_repair",
+            "message": (
+                f"{len(contradicted)} stored THS bar(s) contradicted by Sina; replaced "
+                f"{len(confirmed)}, left {left} (still unconfirmed {len(still_wrong)}, "
+                f"failed symbols {len(failed)})"
+            ),
+            "rows_checked": len(rows),
+            "rows_contradicted": len(contradicted),
+            "rows_replaced": len(confirmed),
+            "rows_left": left,
+            "failed_symbols": sorted(failed),
+        }
+    ]
+    return {
+        "rows_read": len(fresh),
+        "rows_written": written,
+        "context_updates": {"audit_findings": findings},
+        **({"status": "warning"} if left else {}),
     }
 
 
@@ -528,7 +575,7 @@ def _gapfill_missing_keys_via_ths(
     end: date,
 ) -> dict:
     """Use THS only for exact keys still absent after cheaper batch routes."""
-    from cnequity.adapters.ths.stock_bars import fetch_stock_bars
+    from cnequity.datasets.daily_bars.ths import fetch_stock_bars
     from cnequity.domain.market_profile import serves
 
     # A key THS is not trusted for stays missing for a source that is.
@@ -556,7 +603,20 @@ def _gapfill_missing_keys_via_ths(
     rows: list[dict] = []
     empty: list[str] = []
     failed: dict[str, str] = {}
-    for symbol, required_dates in sorted(by_symbol.items()):
+    streak = 0
+    queue = sorted(by_symbol.items())
+    for index, (symbol, required_dates) in enumerate(queue):
+        if streak >= _THS_DEAD_STREAK:
+            # THS stopped answering; the rest stay missing for the retry run
+            # instead of each waiting out its own connection failure.
+            left = [name for name, _ in queue[index:]]
+            failed.update(dict.fromkeys(left, "CircuitOpen"))
+            logger.warning(
+                "THS final fallback: stopping after %d consecutive failures; %d symbol(s) left",
+                streak,
+                len(left),
+            )
+            break
         try:
             fetched = fetch_stock_bars(
                 symbol,
@@ -566,14 +626,17 @@ def _gapfill_missing_keys_via_ths(
             )
         except Exception as exc:  # noqa: BLE001 — final fallback is isolated per symbol
             failed[symbol] = type(exc).__name__
+            streak += 1
             logger.warning("THS final daily-bar fallback failed for %s: %s", symbol, exc)
             continue
+        streak = 0
         selected = [row for row in fetched if (symbol, row.get("trade_date")) in missing_keys]
         if not selected:
             empty.append(symbol)
             continue
         rows.extend(selected)
 
+    rows, unconfirmed = _confirmed_ths_rows(config, rows)
     frame = pl.DataFrame(rows) if rows else pl.DataFrame()
     written = _stage_daily_gap_batch(
         config,
@@ -587,6 +650,21 @@ def _gapfill_missing_keys_via_ths(
     )
     status = "success" if written else ("failed" if failed else "empty")
     findings: list[dict] = []
+    if unconfirmed:
+        findings.append(
+            {
+                "dataset": "daily_bars",
+                "severity": "warning",
+                "check": "daily_bars_ths_unfinished",
+                "message": (
+                    f"THS served {len(unconfirmed)} bar(s) the session's Sina quotes do not "
+                    "confirm; left missing for a later run instead of storing a bar that "
+                    "may stop mid-session"
+                ),
+                "keys": [f"{symbol}@{day.isoformat()}" for symbol, day in unconfirmed[:20]],
+                "count": len(unconfirmed),
+            }
+        )
     if written or failed or empty:
         findings.append(
             {
@@ -660,7 +738,9 @@ def _gapfill_missing_keys_via_baostock(
     """
     # Named for the recovery path it was written for; it is an ordinary
     # per-symbol bar fetch and carries the same fields the THS link stages.
-    from cnequity.adapters.baostock.delisted_bars import fetch_delisted_bars as fetch_baostock_bars
+    from cnequity.datasets.daily_bars.baostock_delisted import (
+        fetch_delisted_bars as fetch_baostock_bars,
+    )
 
     # Default off like the THS link: a chain that reaches a network vendor
     # nobody enabled is a chain that reaches out from a unit test. Every
@@ -857,9 +937,7 @@ def _expected_session_keys(
 
     keys: set[tuple[str, date]] = set()
     for symbol in symbols:
-        list_date, delist_date = spans.get(symbol, (None, None, None))[:2]
-        first = max(start, list_date) if list_date is not None else start
-        last = min(end, delist_date) if delist_date is not None else end
+        first, last = bar_scope._bar_window(spans.get(symbol, (None, None)), start, end)
         closed = halted.get(symbol, set())
         keys.update(
             (symbol, session)
@@ -892,7 +970,7 @@ def _learn_suspensions_from_baostock(
     Returns the (symbol, session) pairs it confirmed suspended, and an outcome
     record for the receipt.
     """
-    from cnequity.adapters.baostock.st_history import fetch_st_history
+    from cnequity.datasets.trading_status.baostock_st import fetch_st_history
     from cnequity.steps.http_common import write_fetched
 
     if not missing or not config.sources.get("baostock", False):

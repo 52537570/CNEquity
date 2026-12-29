@@ -12,8 +12,8 @@ import httpx
 import polars as pl
 import pytest
 
-from cnequity.adapters.cni import index_constituents_history as cni
 from cnequity.config import Config
+from cnequity.datasets.index_constituents import cni_history as cni
 
 
 def test_member_symbol_filters_non_a():
@@ -25,6 +25,7 @@ def test_member_symbol_filters_non_a():
 
 def test_fetch_cni_rejects_empty_payload_and_parse_error(monkeypatch):
     class Resp:
+        status_code = 200
         content = b"x" * 10  # too short
 
         def raise_for_status(self):
@@ -37,6 +38,7 @@ def test_fetch_cni_rejects_empty_payload_and_parse_error(monkeypatch):
         cni.fetch_cni_index_adjustments("399001.SZ", client=client)
 
     class BadResp:
+        status_code = 200
         content = b"x" * 200
 
         def raise_for_status(self):
@@ -69,6 +71,7 @@ def test_publisher_missing_history_is_not_a_successful_empty_book():
     for code in ("399001", "399006"):
 
         class Resp:
+            status_code = 200
             content = f"{code}的样本历史调样文件不存在！".encode()
 
             def raise_for_status(self):
@@ -114,6 +117,7 @@ def test_fetch_cni_parses_xlsx_rows(monkeypatch):
     )
 
     class Resp:
+        status_code = 200
         content = b"x" * 200
 
         def raise_for_status(self):
@@ -171,9 +175,9 @@ def test_cni_validated_cache_reuses_per_index_and_refreshes(tmp_path, monkeypatc
     assert "indexcode=399001" in calls[0]
     assert "indexcode=399006" in calls[1]
 
-    from cnequity.domain.rate_limit import _read_json
+    from equitylake_core.rate_limit import read_state
 
-    assert _read_json(cfg.rate_limit_root / "reuse-cni.json")["hits"] == 1
+    assert read_state(cfg.rate_limit_root / "reuse-cni.json")["hits"] == 1
     cached = cfg.meta_root / "source_cache" / "cni" / "adjustments-399001-"
     path = next(cached.parent.glob(cached.name + "*.json"))
     saved = json.loads(path.read_text())

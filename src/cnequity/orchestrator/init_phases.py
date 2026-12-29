@@ -21,13 +21,6 @@ INIT_PHASE_STEPS: dict[str, list[str]] = {
     "phase5_derive_and_publish": ["trading_status_derive", "compact"],
 }
 
-#: The Sina factor prefetch runs in the background from the first of these
-#: phases until the finalize phase, where the derive takes over. It is not a
-#: step, so it is never part of what an init owes.
-FACTOR_PREFETCH_PHASES = frozenset({"phase2c_daily_bars_backfill", "phase2a_corporate_actions"})
-FACTOR_PREFETCH_STOP_PHASE = "phase4_finalize"
-
-
 INIT_BACKFILL_PHASES = frozenset(
     {
         # trading_calendar must span the full bar history (2016+) or historical
@@ -44,18 +37,22 @@ INIT_BACKFILL_PHASES = frozenset(
     }
 )
 
-#: Phases whose failure must not stop a first build. Without corporate actions
-#: or index/status rows the lake is thinner but its bars still publish and
-#: query; stopping here left a new user with nothing after an hour of work.
-#: The failed steps stay owed, so the next ``cne init`` resumes only them.
-NON_BLOCKING_INIT_PHASES = frozenset({"phase2a_corporate_actions", "phase3_index_and_status"})
-
-#: Steps inside blocking phases that run after ``compact`` has published the
-#: bars. Each derives or checks what is already in the lake, and a later run
-#: redoes it; letting one of them fail a first build reported a lake with
-#: published, queryable bars as unusable and skipped the phase after it.
+#: Steps whose failure must not stop a first build; every other step does.
+#: Without corporate actions or index/status rows the lake is thinner but its
+#: bars still publish and query; stopping there left a new user with nothing
+#: after an hour of work. The derive, audit and reconstruction steps run after
+#: ``compact`` has published the bars and only derive from or check them.
+#: A failed step stays owed, so the next ``cne init`` resumes only it.
 NON_BLOCKING_INIT_STEPS = frozenset(
-    {"derive_adj_factors", "derive_industry_index", "audit", "trading_status_derive"}
+    {
+        "corporate_actions",
+        "index_bars",
+        "trading_status",
+        "derive_adj_factors",
+        "derive_industry_index",
+        "audit",
+        "trading_status_derive",
+    }
 )
 
 FINALIZE_STEPS = frozenset({"compact", "derive_adj_factors", "derive_industry_index", "audit"})
@@ -96,25 +93,6 @@ def configured_init_phases(configured: list[str] | None) -> list[str]:
     if not configured or tuple(configured) == LEGACY_DEFAULT_INIT_PHASES:
         return list(DEFAULT_INIT_PHASES)
     return list(configured)
-
-
-def scheduled_later(step: str, dep: str, phases: list[str]) -> bool:
-    """Whether *phases* deliberately run *dep* after *step*.
-
-    The phase list is the init's own ordering contract. A declared dependency
-    it schedules later (``daily_bars`` on ``corporate_actions``, which exists
-    for daily-wave ordering) cannot gate *step*, or a retry would wait for a
-    phase that only starts once *step* is done.
-    """
-
-    def first(name: str) -> int | None:
-        for index, phase in enumerate(phases):
-            if name in INIT_PHASE_STEPS.get(phase, []):
-                return index
-        return None
-
-    step_at, dep_at = first(step), first(dep)
-    return step_at is not None and dep_at is not None and dep_at > step_at
 
 
 def expected_steps(phases: list[str]) -> list[str]:
@@ -159,7 +137,12 @@ def step_batches(batches: list[Any], step: str) -> list[Any]:
 
 def step_succeeded(batches: list[Any], step: str) -> bool:
     rows = step_batches(batches, step)
-    return bool(rows) and all(r["status"] in RESOLVED_BATCH_STATUSES for r in rows)
+    return bool(rows) and all(
+        r["status"] in RESOLVED_BATCH_STATUSES
+        # Skipped because the planner found nothing owed: there was nothing to do.
+        or dict(r).get("reason_code") == "nothing_owed"
+        for r in rows
+    )
 
 
 def step_completed(batches: list[Any], step: str) -> bool:
@@ -202,40 +185,6 @@ def missing_steps(phases: list[str], batches: list[Any]) -> list[str]:
     return [s for s in expected_steps(phases) if s not in present]
 
 
-def missing_steps_within_phase_order(phases: list[str], batches: list[Any]) -> list[str]:
-    """Never-started steps, stopping after the first phase that still owes work.
-
-    Init phases are ordered because each reads what the one before it
-    published: `daily_bars` needs the instrument list, `trading_status` needs
-    the calendar. Starting a later phase while an earlier one is unresolved
-    builds on input already known to be incomplete.
-
-    `cne init` has refused to do that since it learned to resume, but
-    `cne run retry --run-id <init run>` reached the same run through a
-    different door and used only the dependency graph, which is a weaker
-    claim: nothing *declares* that `index_bars` depends on
-    `corporate_actions`, so retry happily advanced past a phase that resume
-    would have stopped at. One ordering rule, both doors.
-
-    Never-started steps of the blocking phase are returned: running them moves
-    that phase toward done. It is the phases after it that must wait.
-    """
-    present = datasets_in_run(batches)
-    out: list[str] = []
-    seen: set[str] = set()
-    for phase in phases:
-        steps = INIT_PHASE_STEPS.get(phase, [])
-        if not steps:
-            continue
-        for step in steps:
-            if step not in present and step not in seen:
-                seen.add(step)
-                out.append(step)
-        if not all(step_completed(batches, step) for step in steps):
-            break
-    return out
-
-
 def pending_phases(phases: list[str], batches: list[Any]) -> list[str]:
     """Phases that are not fully successful yet."""
     out: list[str] = []
@@ -264,24 +213,18 @@ def needs_finalize(phases: list[str], batches: list[Any]) -> bool:
     return not all(step_completed(batches, step) for step in FINALIZE_STEPS)
 
 
-def blocking_phase(phase: str) -> bool:
-    return phase not in NON_BLOCKING_INIT_PHASES
-
-
-def blocking_step(phase: str, step: str) -> bool:
-    """Whether *step* failing in *phase* must stop a first build."""
-    return blocking_phase(phase) and step not in NON_BLOCKING_INIT_STEPS
+def blocking_step(step: str) -> bool:
+    """Whether *step* left unfinished must stop a first build."""
+    return step not in NON_BLOCKING_INIT_STEPS
 
 
 def blocks_init(phase: str, steps: set[str] | list[str]) -> bool:
     """Whether any of *steps*, left unfinished in *phase*, must stop the init.
 
     No step to blame (a phase that failed without per-step results) blocks
-    exactly as its phase does.
+    when any step of *phase* would.
     """
-    if not steps:
-        return blocking_phase(phase)
-    return any(blocking_step(phase, step) for step in steps)
+    return any(blocking_step(step) for step in (steps or INIT_PHASE_STEPS.get(phase, [])))
 
 
 def owed_steps(phases: list[str], batches: list[Any]) -> list[str]:
@@ -298,10 +241,4 @@ def only_non_blocking_owed(phases: list[str], batches: list[Any]) -> bool:
     owed = set(owed_steps(phases, batches))
     if not owed:
         return False
-    blocking = {
-        step
-        for phase in phases
-        for step in INIT_PHASE_STEPS.get(phase, [])
-        if blocking_step(phase, step)
-    }
-    return not (owed & blocking)
+    return not any(blocking_step(step) for step in owed)

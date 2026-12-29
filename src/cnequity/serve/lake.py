@@ -2,9 +2,8 @@
 
 Every value here comes from something already on disk — the registry, the
 directory layout, ``meta/stats``, ``meta/quality/health-latest.json``, the
-manifest. **Nothing in this module scans curated.** A request that reads parquet
-is a request that gets slower as the lake grows, which is the failure mode the
-stats tables exist to prevent.
+manifest. Summary requests use measured stats; detail and coverage views
+can also read a bounded range of published rows.
 
 Two things this deliberately does *not* do:
 
@@ -20,13 +19,18 @@ Two things this deliberately does *not* do:
 
 from __future__ import annotations
 
+import contextvars
+import hashlib
 import json
 import logging
+import os
+import pickle
 import threading
 import time
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import polars as pl
@@ -39,23 +43,57 @@ from cnequity.domain.datasets import (
     history_mode_for,
 )
 from cnequity.domain.market_time import shanghai_today
-from cnequity.domain.partitions import parse_partition
 from cnequity.i18n import _, current_language
+from cnequity.orchestrator.run_table import RUNS
 from cnequity.orchestrator.run_window import current_anchor
 from cnequity.quality.freshness import dataset_freshness
+from cnequity.services.readiness import latest as latest_readiness
 from cnequity.sqlite_readonly import connect_readonly
+from cnequity.storage.lake_version import lake_version
 from cnequity.storage.stats import (
     load_partition_stats,
     load_provenance_stats,
+    merged_partition_values,
     refresh_stats_if_stale,
     stats_freshness,
 )
+from equitylake_core.files import replace_with_retry
+from equitylake_core.partitions import parse_partition
 
 logger = logging.getLogger(__name__)
 
-# The catalog walks partition directories. Cheap, but the overview page fans out
-# to several endpoints at once and they would each redo it.
-_CACHE_TTL_SECONDS = 30.0
+# Summaries are kept until the lake moves (see `lake_version`), not for a fixed
+# time: building the dataset catalog walks every table and costs tens of
+# seconds on a full lake, while the lake changes only when a run publishes.
+# How long one `lake_version` answer is reused: a page fans out to several
+# endpoints at once, and each would otherwise reopen the catalog database.
+_VERSION_REUSE_SECONDS = 1.0
+# A background rebuild of one summary starts at most this often while the lake
+# keeps moving (a running backfill publishes every few seconds).
+_REBUILD_MIN_INTERVAL = 30.0
+# How often the warm-up thread looks at the lake.
+_WATCH_INTERVAL_SECONDS = 5.0
+# Bump when a persisted summary's shape changes, so an old file is ignored.
+_DISK_FORMAT = 1
+# Summaries kept on disk so a restarted server answers from its last build.
+_PERSISTED_KEYS = ("dataset-rows-raw", "bar-coverage")
+
+# Per thread. ``force``: set in the warm-up and background rebuilds, where an
+# out-of-date input is rebuilt rather than reused, since nobody is waiting.
+# ``tainted``: a build in this thread used an out-of-date input, so its own
+# result must not be taken as current.
+_building = threading.local()
+# Keys served stale in the current request; the app turns it into a header.
+STALE_KEYS: contextvars.ContextVar[list | None] = contextvars.ContextVar(
+    "cne_serve_stale_keys", default=None
+)
+
+
+def _disk_cache_path(config: Config) -> Path:
+    """Where this lake's last summaries are kept: the user's cache, never the lake."""
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    digest = hashlib.sha256(str(Path(config.data_root).resolve()).encode()).hexdigest()[:16]
+    return Path(base).expanduser() / "cnequity" / "serve" / f"{digest}.pkl"
 
 
 # Heatmap cell alphabet. One char per (dataset, day) keeps a 40x250 grid a few
@@ -69,6 +107,7 @@ CELL_UNPARTITIONED = "-"
 @dataclass
 class _Cached:
     value: Any
+    version: tuple
     at: float
 
 
@@ -79,24 +118,22 @@ RUN_STATUSES = frozenset(
         "success",
         "failed",
         "degraded",
-        "warning",
         "interrupted",
         "skipped",
-        "skipped_non_trading_day",
     }
 )
 # The runs page "needs attention" count. A later attempt of the same job
 # replaces an older one, so only the latest non-skip run of each scope can
 # still be open, and only when it is one of these.
-_OPEN_ATTENTION_STATUSES = ("failed", "degraded", "warning", "interrupted")
+_OPEN_ATTENTION_STATUSES = ("failed", "degraded", "interrupted")
 # A skip is not an attempt. It must not hide the failure that came before it.
-_NON_ATTEMPT_STATUSES = ("skipped", "skipped_non_trading_day")
+_NON_ATTEMPT_STATUSES = ("skipped",)
 # These job names are shared across datasets. The first planned step is the
 # scope, so a later backfill of one dataset does not close another.
 _STEP_SCOPED_JOBS = ("backfill", "derivatives-rebuild")
 # Batch rows that still need an operator. Success (including a recovered
 # attempt that kept its error text), superseded, and stale are closed.
-_ACTIONABLE_BATCH_STATUSES = ("failed", "warning", "degraded", "interrupted", "blocked")
+_ACTIONABLE_BATCH_STATUSES = ("failed", "degraded", "interrupted", "blocked")
 
 
 def _launch_id(metadata_json: str | None) -> str | None:
@@ -143,9 +180,15 @@ def _gap_meaning(spec) -> str:
       ``fetch_semantics`` exists — see ``domain/datasets.py``.
 
     Only a ``by_date`` dataset on a daily cadence can be honestly said to be
-    missing a day it should have.
+    missing a day it should have. Weekly statistics such as ``pledge_stats``
+    land on one session a week; the other sessions are the feed's shape.
     """
-    if spec.fetch_semantics == "snapshot" or spec.max_staleness_days > 1:
+    grain = spec.coverage.grain if spec.coverage is not None else None
+    if (
+        spec.fetch_semantics == "snapshot"
+        or spec.max_staleness_days > 1
+        or (grain is not None and grain not in {"session", "day"})
+    ):
         return "cadence"
     return "fault"
 
@@ -169,25 +212,66 @@ def _next_period_start(day: date, granularity: str) -> date:
 class LakeView:
     """Answers the dashboard's questions about one lake. Thread-safe."""
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, *, persist: bool = False):
         self.config = config
         self._lock = threading.Lock()
         self._cache: dict[str, _Cached] = {}
         self._inflight: dict[str, threading.Event] = {}
+        self._background: set[str] = set()
+        self._cache_generation = 0
+        self._version: tuple | None = None
+        self._version_at = 0.0
         self._session_days_cache: dict[str, tuple[object, frozenset[date]]] = {}
+        self._merged_partition_cache: dict[str, tuple[object, frozenset[str]]] = {}
+        self._stats_cache: dict[str, tuple[tuple[int, int] | None, pl.DataFrame]] = {}
         self._refresh_lock = threading.Lock()
         self._refreshing = False
+        self._watcher: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._persist = persist
         self.maintenance_gate = None
+        if persist:
+            self._load_disk_cache()
 
     # --- caching -----------------------------------------------------------
 
-    def _cached(self, key: str, build):
-        # Cached payloads carry display text, so one per language.
-        key = f"{key}@{current_language()}"
+    def version(self) -> tuple:
+        """:func:`lake_version` plus this view's own generation, reused for a second."""
         now = time.monotonic()
         with self._lock:
+            if self._version is not None and now - self._version_at < _VERSION_REUSE_SECONDS:
+                return self._version
+            generation = self._cache_generation
+        version = (*lake_version(self.config), generation)
+        with self._lock:
+            if generation == self._cache_generation:
+                self._version, self._version_at = version, time.monotonic()
+        return version
+
+    def _cached(self, key: str, build, *, localized: bool = True):
+        """The summary *key* for the lake as it is now.
+
+        Built once per lake version. When the lake has moved since the last
+        build, the last value is answered at once and a rebuild runs in the
+        background (stale-while-revalidate): a page never waits tens of
+        seconds because a run published a row. Only a summary never built
+        before is built while the request waits.
+        """
+        if localized:
+            # Cached payloads carry display text, so one per language.
+            key = f"{key}@{current_language()}"
+        version = self.version()
+        force = getattr(_building, "force", False)
+        with self._lock:
             hit = self._cache.get(key)
-            if hit is not None and now - hit.at < _CACHE_TTL_SECONDS:
+            if hit is not None and hit.version == version:
+                return hit.value
+            if hit is not None and not force:
+                self._rebuild_later(key, build, hit)
+                stale = STALE_KEYS.get()
+                if stale is not None:
+                    stale.append(key)
+                _building.tainted = True
                 return hit.value
             event = self._inflight.get(key)
             if event is None:
@@ -203,25 +287,175 @@ class LakeView:
             event.wait()
             with self._lock:
                 hit = self._cache.get(key)
-            if hit is not None and time.monotonic() - hit.at < _CACHE_TTL_SECONDS:
+            if hit is not None:
                 return hit.value
-            return self._cached(key, build)
+            return self._cached(key, build, localized=False)
+        return self._build(key, build, version, event)
+
+    def _build(self, key: str, build, version: tuple, event: threading.Event):
+        from equitylake_core.catalog import pinned_snapshots
+
+        outer_tainted = getattr(_building, "tainted", False)
+        _building.tainted = False
         try:
-            value = build()
+            with pinned_snapshots():
+                value = build()
         except BaseException:
             with self._lock:
                 self._inflight.pop(key, None)
             event.set()
+            _building.tainted = outer_tainted
             raise
+        tainted = _building.tainted
+        _building.tainted = outer_tainted or tainted
         with self._lock:
-            self._cache[key] = _Cached(value, time.monotonic())
+            # A build that raced an invalidate() is not kept; one that raced
+            # the lake moving is kept with the version it started from, and
+            # the next request refreshes it in the background. One made from
+            # an out-of-date input is kept as out of date for the same reason.
+            if version[-1] == self._cache_generation:
+                kept = ("stale", *version) if tainted else version
+                self._cache[key] = _Cached(value, kept, 0.0 if tainted else time.monotonic())
             self._inflight.pop(key, None)
         event.set()
+        if self._persist and key.split("@", 1)[0] in _PERSISTED_KEYS:
+            self._save_disk_cache()
         return value
 
+    def _rebuild_later(self, key: str, build, hit: _Cached) -> None:
+        """Start one background rebuild of *key*; called with ``self._lock`` held."""
+        if key in self._inflight or key in self._background:
+            return
+        if time.monotonic() - hit.at < _REBUILD_MIN_INTERVAL and hit.at > 0:
+            return
+        self._background.add(key)
+        context = contextvars.copy_context()  # keeps the request's language
+
+        def _run() -> None:
+            _building.force = True
+            try:
+                with self._lock:
+                    if key in self._inflight:
+                        return
+                    event = threading.Event()
+                    self._inflight[key] = event
+                self._build(key, build, self.version(), event)
+            except Exception:
+                logger.exception("background rebuild of %s failed", key)
+            finally:
+                with self._lock:
+                    self._background.discard(key)
+
+        threading.Thread(target=context.run, args=(_run,), name=f"serve-{key}", daemon=True).start()
+
+    def summary(self, key: str, build):
+        """Any other per-language payload that depends only on the lake, cached like the rest."""
+        return self._cached(f"extra:{key}", build)
+
     def invalidate(self) -> None:
+        """Forget every summary: the next request builds it again while waiting."""
         with self._lock:
+            self._cache_generation += 1
+            self._version = None
             self._cache.clear()
+
+    def mark_changed(self) -> None:
+        """The lake or the config moved: keep answering the old summaries, rebuild them."""
+        with self._lock:
+            self._cache_generation += 1
+            self._version = None
+            for entry in self._cache.values():
+                entry.at = 0.0
+
+    # --- warm-up -----------------------------------------------------------
+
+    def warm(self) -> None:
+        """Build the summaries every page opens with, for the lake as it is now."""
+        from cnequity.i18n import use_language
+
+        # Built here, in this thread, even when an older answer exists: the
+        # point is that no request finds the summary out of date.
+        _building.force = True
+        try:
+            for language in ("zh_CN", "en"):
+                with use_language(language):
+                    for build in (
+                        self.health,
+                        self.recent_bar_coverage,
+                        lambda: self.heatmap(days=90),
+                    ):
+                        build()
+        except Exception:
+            logger.exception("warming the dashboard failed")
+        finally:
+            _building.force = False
+
+    def start_watcher(self) -> None:
+        """Keep the summaries current in the background while the server runs."""
+        if self._watcher is not None:
+            return
+
+        def _loop() -> None:
+            seen = None
+            warmed_at = float("-inf")
+            while not self._stop.is_set():
+                try:
+                    version = self.version()
+                    # A running backfill publishes every few seconds; rebuilding
+                    # after each publish would keep a core busy for nothing.
+                    due = time.monotonic() - warmed_at >= _REBUILD_MIN_INTERVAL
+                    if version != seen and due:
+                        self.refresh_stats_in_background()
+                        self.warm()
+                        seen, warmed_at = version, time.monotonic()
+                except Exception:
+                    logger.exception("dashboard watcher failed")
+                self._stop.wait(_WATCH_INTERVAL_SECONDS)
+
+        self._watcher = threading.Thread(target=_loop, name="serve-watcher", daemon=True)
+        self._watcher.start()
+
+    def stop_watcher(self) -> None:
+        self._stop.set()
+
+    def _load_disk_cache(self) -> None:
+        path = _disk_cache_path(self.config)
+        try:
+            with open(path, "rb") as handle:
+                stored = pickle.load(handle)
+        except (OSError, EOFError, pickle.UnpicklingError, AttributeError, ImportError):
+            return
+        if not isinstance(stored, dict) or stored.get("format") != _DISK_FORMAT:
+            return
+        if stored.get("data_root") != str(self.config.data_root):
+            return
+        for key, (value, version) in (stored.get("entries") or {}).items():
+            # Loaded as old: answered at once, rebuilt in the background.
+            self._cache[key] = _Cached(value, (*version[:-1], -1), 0.0)
+
+    def _save_disk_cache(self) -> None:
+        with self._lock:
+            entries = {
+                key: (entry.value, entry.version)
+                for key, entry in self._cache.items()
+                if key.split("@", 1)[0] in _PERSISTED_KEYS
+            }
+        path = _disk_cache_path(self.config)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(f".{os.getpid()}.tmp")
+            with open(tmp, "wb") as handle:
+                pickle.dump(
+                    {
+                        "format": _DISK_FORMAT,
+                        "data_root": str(self.config.data_root),
+                        "entries": entries,
+                    },
+                    handle,
+                )
+            replace_with_retry(tmp, path, sync_dir=False)
+        except OSError:
+            logger.debug("could not keep the dashboard summaries on disk", exc_info=True)
 
     # --- background stats refresh -----------------------------------------
 
@@ -256,7 +490,7 @@ class LakeView:
                         len(result.datasets),
                         result.rows,
                     )
-                    self.invalidate()
+                    self.mark_changed()
             except Exception:
                 logger.exception("background stats refresh failed")
             finally:
@@ -282,7 +516,47 @@ class LakeView:
 
     def anchor(self) -> date:
         """Last trading day, the date freshness is judged against (``current_anchor``)."""
-        return self._cached("anchor", lambda: current_anchor(self.config))
+        return self._cached("anchor", lambda: current_anchor(self.config), localized=False)
+
+    def recent_bar_coverage(self) -> dict:
+        """Summarize the same recent coverage window that drives bar catch-up."""
+        from cnequity.domain.datasets import is_dataset_enabled
+        from cnequity.quality.planned_coverage import SYNC_DAYS, ledger, planned
+        from cnequity.query.reader import read_scope
+        from cnequity.storage.catalog_bridge import lake_root
+        from equitylake_core.catalog import CATALOG_FILE
+        from equitylake_core.plan import Scope
+
+        def _build() -> dict:
+            end = self.anchor()
+            start = end - timedelta(days=SYNC_DAYS)
+            result: dict[str, Any] = {"start": start, "end": end, "datasets": []}
+            if self.config.lake_profile in {"demo", "sample"}:
+                return {**result, "status": "sample"}
+            if not (lake_root(self.config) / CATALOG_FILE).is_file():
+                return {**result, "status": "unavailable"}
+            names = [
+                name
+                for name in ("daily_bars", "index_bars")
+                if is_dataset_enabled(name, self.config)
+            ]
+            with read_scope(config=self.config), ledger(self.config) as catalog:
+                plan = planned(self.config, catalog, Scope(start, end), names)
+            for name in names:
+                dataset = plan[name]
+                periods = dataset.cells.filter(pl.col("state") == "gap")["period"]
+                result["datasets"].append(
+                    {
+                        "dataset": name,
+                        "counts": dataset.counts() if not dataset.cells.is_empty() else None,
+                        "gap_days": periods.n_unique(),
+                        "first_gap": periods.min(),
+                        "last_gap": periods.max(),
+                    }
+                )
+            return {**result, "status": "planned"}
+
+        return self._cached("bar-coverage", _build, localized=False)
 
     def _catalog(self) -> pl.DataFrame:
         """``list_datasets()`` joined with the measured rows and bytes."""
@@ -291,7 +565,7 @@ class LakeView:
             from cnequity.query.reader import list_datasets
 
             catalog = list_datasets(config=self.config)
-            stats = load_partition_stats(self.config)
+            stats = self._partition_stats()
             if stats.is_empty():
                 return catalog.with_columns(
                     pl.lit(None, dtype=pl.Int64).alias("row_count"),
@@ -305,7 +579,7 @@ class LakeView:
             )
             return catalog.join(rollup, on="dataset", how="left")
 
-        return self._cached("catalog", _build)
+        return self._cached("catalog", _build, localized=False)
 
     def _health_findings(self) -> dict:
         """The audit's last written health snapshot, or an empty stand-in."""
@@ -320,7 +594,7 @@ class LakeView:
             except (OSError, json.JSONDecodeError):
                 return {}
 
-        return self._cached("health_findings", _build)
+        return self._cached("health_findings", _build, localized=False)
 
     def _freshness_of(self, row: dict, anchor: date) -> str:
         """The label ``cne status --datasets`` prints, in lower case."""
@@ -328,6 +602,27 @@ class LakeView:
 
     def _rows(self) -> list[dict]:
         """One enriched dict per registered dataset."""
+
+        def _label(row: dict) -> str:
+            tier = row.get("tier")
+            return _(TIER_LABELS[tier])
+
+        def _build() -> list[dict]:
+            return [
+                {**row, "tier_label": _label(row)}
+                for row in self._cached("dataset-rows-raw", self._build_rows, localized=False)
+            ]
+
+        return self._cached("dataset-rows", _build)
+
+    def _overview_rows(self) -> list[dict]:
+        """Rows the overview counts. Demo and sample lakes keep only what they hold."""
+        rows = self._rows()
+        if getattr(self.config, "lake_profile", None) in {"demo", "sample"}:
+            return [row for row in rows if row.get("has_data")]
+        return rows
+
+    def _build_rows(self) -> list[dict]:
         anchor = self.anchor()
         out = []
         for row in self._catalog().iter_rows(named=True):
@@ -336,7 +631,6 @@ class LakeView:
                 {
                     **row,
                     "tier": spec.tier,
-                    "tier_label": _(TIER_LABELS[spec.tier]),
                     "required": spec.required,
                     "intraday": spec.intraday_frequency,
                     # What one row covers. Carried separately from `intraday`
@@ -351,8 +645,15 @@ class LakeView:
 
     # --- endpoint payloads -------------------------------------------------
 
+    def stale_datasets(self, rows: list[dict] | None = None) -> list[str]:
+        return sorted(
+            row["dataset"]
+            for row in (self._rows() if rows is None else rows)
+            if row["freshness"] == "stale"
+        )
+
     def health(self) -> dict:
-        rows = self._rows()
+        rows = self._overview_rows()
         findings = self._health_findings()
         historical = findings.get("historical_universe_validity") or {}
         blockers = historical.get("blockers") or []
@@ -380,7 +681,7 @@ class LakeView:
             "retired": counts.get("retired", 0),
             "removed": counts.get("removed", 0),
             "sample": counts.get("sample", 0),
-            "stale_datasets": sorted(r["dataset"] for r in rows if r["freshness"] == "stale"),
+            "stale_datasets": self.stale_datasets(rows),
             # Empty is not automatically a problem: an opt-in dataset nobody
             # enabled and a required one that failed look identical on disk.
             "empty_optional": sorted(
@@ -392,6 +693,9 @@ class LakeView:
             "rows": sum(r["row_count"] or 0 for r in rows),
             "bytes": sum(r["bytes"] or 0 for r in rows),
             "findings_by_severity": findings.get("findings_by_severity", {}),
+            # The freshness and coverage gate `cne status --gate` and
+            # `cne check` last judged, with `judged_at`; None before the first.
+            "readiness": latest_readiness(self.config),
             "audit_trade_date": findings.get("trade_date"),
             # Operational health and research readiness are separate contracts:
             # a fresh lake can still be unsafe for a long all-A backtest. Keep
@@ -420,7 +724,7 @@ class LakeView:
         }
 
     def tiers(self) -> list[dict]:
-        rows = self._rows()
+        rows = self._overview_rows()
         out = []
         for tier in TIERS:
             members = [r for r in rows if r["tier"] == tier]
@@ -447,9 +751,32 @@ class LakeView:
             rows = [r for r in rows if r["tier"] == tier]
         return rows
 
+    def _load_stats_cached(self, filename: str, loader) -> pl.DataFrame:
+        """Read a small Parquet stats table once per (mtime_ns, size) stamp."""
+        path = self.config.meta_root / "stats" / filename
+        try:
+            st = path.stat()
+            stamp: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = None
+        with self._lock:
+            hit = self._stats_cache.get(filename)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+        frame = loader(self.config)
+        with self._lock:
+            self._stats_cache[filename] = (stamp, frame)
+        return frame
+
+    def _partition_stats(self) -> pl.DataFrame:
+        return self._load_stats_cached("partition_stats.parquet", load_partition_stats)
+
+    def _provenance_stats(self) -> pl.DataFrame:
+        return self._load_stats_cached("provenance_stats.parquet", load_provenance_stats)
+
     def provenance(self, dataset: str) -> list[dict]:
         """Source mix for one dataset, newest ``fetched_at`` first."""
-        stats = load_provenance_stats(self.config)
+        stats = self._provenance_stats()
         if stats.is_empty():
             return []
         rolled = (
@@ -468,7 +795,7 @@ class LakeView:
 
     def partitions(self, dataset: str) -> list[dict]:
         """Per-partition rows and bytes, oldest first — the size/volume series."""
-        stats = load_partition_stats(self.config)
+        stats = self._partition_stats()
         if stats.is_empty():
             return []
         rows = stats.filter(pl.col("dataset") == dataset)
@@ -493,7 +820,7 @@ class LakeView:
         judged_per_session = spec.session_rows or spec.coverage_mode == "session_dense"
         if not judged_per_session or spec.partition_granularity == "day":
             return None
-        from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+        from cnequity.query.parquet_scan import has_dataset, scan_dataset
         from cnequity.storage.locator import logical_root
         from cnequity.storage.revisions import RevisionStore
 
@@ -504,21 +831,18 @@ class LakeView:
             self.config.derived_root,
             create=False,
         ).current_pointer(spec.name)
-        key = (pointer or {}).get("revision_id") or (
-            root.stat().st_mtime_ns if root.exists() else None
-        )
+        revision = (pointer or {}).get("revision_id")
+        key = revision or (root.stat().st_mtime_ns if root.exists() else None)
         with self._lock:
             hit = self._session_days_cache.get(spec.name)
         if hit is not None and hit[0] == key:
             return hit[1]
-        if not dataset_has_parquet(root):
+        if not has_dataset(self.config, spec.name, revision=revision):
             days: frozenset[date] = frozenset()
         else:
             column = spec.partition_col
             frame = (
-                scan_parquet_root(
-                    root, partition_col=column, dataset=spec.name, meta_root=self.config.meta_root
-                )
+                scan_dataset(self.config, spec.name, revision=revision, partition_col=column)
                 .select(column)
                 .unique()
                 .collect()
@@ -528,6 +852,29 @@ class LakeView:
             self._session_days_cache[spec.name] = (key, days)
         return days
 
+    def _merged_partitions(self, spec) -> frozenset[str]:
+        """Partition labels still published after compaction moved them to ``merged/``."""
+        from cnequity.storage.locator import logical_root
+        from cnequity.storage.revisions import RevisionStore
+
+        root = logical_root(self.config, spec)
+        pointer = RevisionStore(
+            self.config.meta_root,
+            self.config.curated_root,
+            self.config.derived_root,
+            create=False,
+        ).current_pointer(spec.name)
+        revision = (pointer or {}).get("revision_id")
+        key = revision or (root.stat().st_mtime_ns if root.exists() else None)
+        with self._lock:
+            hit = self._merged_partition_cache.get(spec.name)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        values = merged_partition_values(self.config, spec)
+        with self._lock:
+            self._merged_partition_cache[spec.name] = (key, values)
+        return values
+
     def _gaps(self, spec, parts: list[dict]) -> dict:
         """Periods inside the covered span that hold no partition.
 
@@ -536,17 +883,45 @@ class LakeView:
         and reporting it that way would drown the real gaps.
         """
         dated = [p for p in parts if p["period_start"] is not None]
-        if len(dated) < 2:
+        merged = self._merged_partitions(spec) if spec.partition_col else frozenset()
+        if not dated and not merged:
             return {"missing": [], "total": 0, "unit": spec.partition_granularity}
 
-        present = {p["partition"] for p in dated}
-        first, last = dated[0]["period_start"], max(p["period_end"] for p in dated)
+        present = {p["partition"] for p in dated} | set(merged)
+        periods = [
+            parse_partition(value)
+            for value in present
+            if value is not None and parse_partition(value) is not None
+        ]
+        if not periods:
+            return {"missing": [], "total": 0, "unit": spec.partition_granularity}
+        first, last = min(period.start for period in periods), max(period.end for period in periods)
         missing: list[str] = []
         session_days = self._session_days(spec)
         if session_days is not None:
+            if len(session_days) < 2:
+                return {"missing": [], "total": 0, "unit": "day"}
             present = {day.isoformat() for day in session_days}
-            if session_days:
-                first, last = min(session_days), max(session_days)
+            first, last = min(session_days), max(session_days)
+        elif len(present) < 2:
+            return {"missing": [], "total": 0, "unit": spec.partition_granularity}
+
+        if spec.coverage is not None and spec.coverage.grain == "week" and session_days is None:
+            present_weeks = set()
+            for value in present:
+                part = parse_partition(str(value)) if value is not None else None
+                if part is not None:
+                    present_weeks.add(part.start.isocalendar()[:2])
+            seen: set[tuple[int, int]] = set()
+            cursor = first
+            while cursor <= last:
+                key = cursor.isocalendar()[:2]
+                if key not in seen:
+                    seen.add(key)
+                    if key not in present_weeks:
+                        missing.append(f"{key[0]}-W{key[1]:02d}")
+                cursor += timedelta(days=1)
+            return {"missing": missing[:60], "total": len(missing), "unit": "week"}
 
         if spec.partition_granularity == "day" or session_days is not None:
             # Only sessions count as missing; a weekend is not a gap.
@@ -566,7 +941,7 @@ class LakeView:
                 if day.isoformat() not in present:
                     missing.append(day.isoformat())
         else:
-            from cnequity.domain.partitions import partition_value
+            from equitylake_core.partitions import partition_value
 
             cursor = first
             while cursor <= last:
@@ -596,12 +971,21 @@ class LakeView:
     ) -> list[dict]:
         """What to run, and why. ``op`` is set only when the operations page can start it."""
         from cnequity.domain.datasets import RESAMPLED_MINUTE_DATASETS
-        from cnequity.ops.catalog import DERIVE_NAMES, backfill_datasets
+        from cnequity.ops.catalog import DERIVE_NAMES, backfill_datasets, catchup_datasets
 
         name = spec.name
         out: list[dict] = []
+        if freshness == "stale" and name in catchup_datasets(self.config):
+            out.append(
+                {
+                    "cmd": f"cne run daily --stale-only --datasets {name}",
+                    "why": _("re-fetch datasets that still lag"),
+                    "op": "daily.stale",
+                    "params": {"datasets": [name]},
+                }
+            )
         if spec.layer == "derived":
-            why = _("recomputed from curated")
+            why = _("recomputed from published data")
             if name in RESAMPLED_MINUTE_DATASETS:
                 why = _("not computed by default; resampled from 1m / 5m into the lake")
                 if resample and resample["derived"]:
@@ -617,12 +1001,12 @@ class LakeView:
                 command["op"] = "derive.run"
                 command["params"] = {"name": name}
             out.append(command)
-        elif spec.backfill_source or spec.fetch_semantics == "by_date":
+        elif spec.sources.backfill_source or spec.fetch_semantics == "by_date":
             why = (
                 _("dedicated history source: {backfill_source}").format(
-                    backfill_source=spec.backfill_source
+                    backfill_source=spec.sources.backfill_source
                 )
-                if spec.backfill_source
+                if spec.sources.backfill_source
                 else _("fill gaps by date")
             )
             command = {"cmd": f"cne backfill {name}", "why": why}
@@ -635,15 +1019,6 @@ class LakeView:
                 command["op"] = "backfill.run"
                 command["params"] = params
             out.append(command)
-        if freshness == "stale":
-            out.append(
-                {
-                    "cmd": "cne run daily --stale-only",
-                    "why": _("re-fetch datasets that still lag"),
-                    "op": "daily.stale",
-                    "params": {},
-                }
-            )
         out.append(
             {"cmd": f"cne stats show --dataset {name}", "why": _("rows and size per partition")}
         )
@@ -773,10 +1148,30 @@ class LakeView:
             "on_demand": self._on_demand(),
         }
 
+    def _quality_file(self, kind: str, run_id: str) -> dict | None:
+        """Read one per-run quality payload directly by its UUID stem."""
+        if (
+            len(run_id) != 36
+            or run_id.count("-") != 4
+            or "/" in run_id
+            or "\\" in run_id
+            or ".." in run_id
+        ):
+            return None
+        path = self.config.meta_root / "quality" / kind / f"{run_id}.json"
+        if not path.is_file():
+            return None
+        try:
+            with open(path, encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, json.JSONDecodeError):
+            return None
+        return payload if isinstance(payload, dict) else None
+
     def quality_run(self, run_id: str) -> dict | None:
         """One run's findings and cross-source diffs, in full."""
-        findings = dict(self._quality_files("findings", 200)).get(run_id)
-        diffs = dict(self._quality_files("source_diffs", 200)).get(run_id)
+        findings = self._quality_file("findings", run_id)
+        diffs = self._quality_file("source_diffs", run_id)
         if findings is None and diffs is None:
             return None
         return {
@@ -893,14 +1288,14 @@ class LakeView:
             where = f" WHERE {status} IN ({','.join('?' * len(chosen))})"
             bound = (*status_params, *chosen)
         counted = self._manifest_rows(
-            f"SELECT COUNT(*) AS n FROM ingestion_runs{where}",
+            f"SELECT COUNT(*) AS n FROM {RUNS}{where}",
             bound,
         )
         total = int(counted[0]["n"]) if counted else 0
         runs = self._manifest_rows(
             f"""SELECT run_id, job_name, {status} AS status, started_at, finished_at,
                       rows_read, rows_written, error_message, metadata_json
-               FROM ingestion_runs{where} ORDER BY started_at DESC LIMIT ? OFFSET ?""",
+               FROM {RUNS}{where} ORDER BY started_at DESC LIMIT ? OFFSET ?""",
             (*status_params, *bound, limit, offset),
         )
         return total, self._decorate_runs(runs), None
@@ -920,7 +1315,7 @@ class LakeView:
             WITH dated AS (
                 SELECT run_id, job_name, {status} AS status, started_at, finished_at,
                        rows_written, json_extract(metadata_json, '$.trade_date') AS trade_date
-                FROM ingestion_runs
+                FROM {RUNS}
                 WHERE job_name LIKE 'daily:%'
             ),
             attempts AS (
@@ -984,7 +1379,7 @@ class LakeView:
             f"""
             WITH effective AS (
                 SELECT run_id, job_name, {status} AS status, started_at, metadata_json
-                FROM ingestion_runs
+                FROM {RUNS}
             ),
             scoped AS (
                 SELECT run_id, job_name, status, started_at, metadata_json,
@@ -1061,7 +1456,7 @@ class LakeView:
         rows = self._manifest_rows(
             """
             SELECT 1 AS ok FROM ingestion_batches b
-            JOIN ingestion_runs r ON r.run_id = b.run_id
+            JOIN runs r ON r.run_id = b.run_id
             WHERE b.dataset = ? AND b.status = 'success' AND r.started_at > ?
             LIMIT 1
             """,
@@ -1076,7 +1471,7 @@ class LakeView:
         rows = self._manifest_rows(
             f"""SELECT run_id, job_name, {status} AS status, started_at, finished_at,
                       rows_read, rows_written, error_message, metadata_json
-               FROM ingestion_runs WHERE run_id IN ({",".join("?" * len(run_ids))})""",
+               FROM {RUNS} WHERE run_id IN ({",".join("?" * len(run_ids))})""",
             (*status_params, *run_ids),
         )
         by_id = {row["run_id"]: row for row in rows}
@@ -1099,7 +1494,8 @@ class LakeView:
             run["batches"] = sum(counts.values())
             run["batch_status"] = counts
             run["datasets"] = []
-            run["failures"] = failures.get(run["run_id"], [])
+            # A run that got its day has nothing to handle; older gaps are the lake's.
+            run["failures"] = [] if run["status"] == "success" else failures.get(run["run_id"], [])
             run["launch_id"] = _launch_id(run.pop("metadata_json", None))
             run["has_staging"] = self._has_staging(run["run_id"])
         return runs
@@ -1159,7 +1555,7 @@ class LakeView:
         rows = self._manifest_rows(
             f"""SELECT run_id, job_name, {status} AS status, started_at, finished_at,
                       rows_read, rows_written, error_message, metadata_json
-               FROM ingestion_runs WHERE run_id = ?""",
+               FROM {RUNS} WHERE run_id = ?""",
             (*status_params, run_id),
         )
         if not rows:
@@ -1219,7 +1615,7 @@ class LakeView:
         )
         status, status_params = self._status_sql(self._orphaned_runs())
         state = self._manifest_rows(
-            f"SELECT {status} AS status FROM ingestion_runs WHERE run_id = ?",
+            f"SELECT {status} AS status FROM runs WHERE run_id = ?",
             (*status_params, run_id),
         )
         head = rows[0] if rows else {}
@@ -1263,11 +1659,14 @@ class LakeView:
 
         return {
             **row,
+            # The day freshness is judged against, so the page needs no
+            # second request (it used to wait on /api/health for this alone).
+            "anchor": self.anchor(),
             "layer": spec.layer,
             "partition_col": spec.partition_col,
             "max_staleness_days": spec.max_staleness_days,
-            "backfill_chunk_days": spec.backfill_chunk_days,
-            "backfill_chunk_symbols": getattr(spec, "backfill_chunk_symbols", None),
+            "backfill_chunk_days": spec.backfill.backfill_chunk_days,
+            "backfill_chunk_symbols": spec.backfill.backfill_chunk_symbols,
             # The source's own floor, not this lake's backlog: earlier windows
             # return nothing rather than less, and no backfill reaches past it.
             "earliest_available": spec.earliest_available(shanghai_today()),
@@ -1308,8 +1707,8 @@ class LakeView:
         chosen width is returned rather than applied silently: a caller that
         does not know it is looking at months cannot label the axis honestly.
         """
-        stats = load_provenance_stats(self.config)
-        partitions = load_partition_stats(self.config)
+        stats = self._provenance_stats()
+        partitions = self._partition_stats()
         empty = {"bucket": "day", "points": []}
         if stats.is_empty() or partitions.is_empty():
             return empty
@@ -1527,6 +1926,10 @@ class LakeView:
         )
 
     def heatmap(self, *, days: int = 90) -> dict:
+        """Coverage grid: see :meth:`_build_heatmap`; built once per lake version."""
+        return self._cached(f"heatmap-{int(days)}", lambda: self._build_heatmap(days=days))
+
+    def _build_heatmap(self, *, days: int = 90) -> dict:
         """Coverage grid: one row per dataset, one cell per recent trading day.
 
         Cells answer "does a partition covering this day exist", which for a
@@ -1550,7 +1953,7 @@ class LakeView:
                 .to_list()[-days:]
             )
 
-        stats = load_partition_stats(self.config)
+        stats = self._partition_stats()
         spans: dict[str, list[tuple[date, date]]] = {}
         if not stats.is_empty():
             for row in stats.iter_rows(named=True):
@@ -1561,12 +1964,18 @@ class LakeView:
                 )
 
         rows = []
-        for row in self._rows():
+        for row in self._overview_rows():
             name = row["dataset"]
             intervals = sorted(spans.get(name, []))
             session_days = self._session_days(DATASETS[name])
             if session_days is not None:
                 intervals = sorted((day, day) for day in session_days)
+            else:
+                for value in self._merged_partitions(DATASETS[name]):
+                    period = parse_partition(value)
+                    if period is not None:
+                        intervals.append((period.start, period.end))
+                intervals = sorted(intervals)
             if row["granularity"] is None:
                 cells = CELL_UNPARTITIONED * len(trading_days)
             elif not intervals:

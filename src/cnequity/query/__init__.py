@@ -1,3 +1,4 @@
+from cnequity.domain.adjustment import ExchangeAdjustment
 from cnequity.domain.pit import PitMode, PitQuality
 from cnequity.domain.universe_profiles import (
     UniverseProfile,
@@ -8,11 +9,24 @@ from cnequity.domain.universe_profiles import (
     scope_hash,
     show_universe_profile,
 )
+from cnequity.query.breadth import (
+    MARKET_BREADTH_METRICS,
+    compute_market_breadth,
+    market_breadth_from_frames,
+    market_breadth_symbols,
+)
+from cnequity.query.market import (
+    register_adjustment,
+    register_read_scope,
+    register_unpublished_rows,
+)
+from cnequity.query.prior_close import previous_close
 from cnequity.query.profile import ProfileError, load_profile
 from cnequity.query.reader import (
     dataset_schema,
     list_datasets,
     load,
+    read_scope,
     resolve_config,
     scan,
 )
@@ -25,8 +39,20 @@ from cnequity.query.state import (
     dataset_revisions,
     dataset_state,
 )
+from cnequity.query.universe import ExchangeReadScope
+from cnequity.storage.bar_preview import read_daily_bar_preview
+
+# How this market adjusts prices; the reader asks it for every adjust= load.
+register_adjustment(ExchangeAdjustment())
+register_read_scope(ExchangeReadScope())
+# Daily bars a sweep has sealed per symbol, before the market-wide publish.
+register_unpublished_rows("daily_bars", read_daily_bar_preview)
 
 __all__ = [
+    "MARKET_BREADTH_METRICS",
+    "compute_market_breadth",
+    "market_breadth_from_frames",
+    "market_breadth_symbols",
     "DatasetState",
     "dataset_schema",
     "dataset_state",
@@ -37,6 +63,8 @@ __all__ = [
     "load",
     "load_profile",
     "load_with_receipt",
+    "previous_close",
+    "read_scope",
     "ProfileError",
     "ReadReceiptError",
     "ReadResult",
@@ -54,12 +82,3 @@ __all__ = [
     "scope_hash",
     "show_universe_profile",
 ]
-
-
-def __getattr__(name: str):
-    # Deprecated second names of the profile functions, removed in 0.25.0.
-    from cnequity.domain import universe_profiles
-
-    if name in universe_profiles.DEPRECATED_ALIASES:
-        return universe_profiles.deprecated_alias(name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

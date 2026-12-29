@@ -32,9 +32,11 @@ from typing import Any
 import polars as pl
 
 from cnequity.config import Config
+from cnequity.config.resources import resources_for
 from cnequity.domain.datasets import DATASETS, RESAMPLED_MINUTE_DATASETS, TIER_LABELS
+from cnequity.domain.universe_profiles import profile_for_legacy_universe
 from cnequity.mcp_server import live
-from cnequity.query.read_budget import SCAN_BUDGET_ROWS, SYMBOL_SCAN_EXEMPT, oversized_read
+from cnequity.query.read_budget import SYMBOL_SCAN_EXEMPT, oversized_read
 from cnequity.query.reader import ReaderError, load
 from cnequity.query.universe import UniverseCoverageError
 
@@ -50,6 +52,9 @@ MAX_LIMIT = 2000
 PROVENANCE_COLS = ("source", "data_version", "fetched_at")
 
 # The 15m/30m/60m datasets exist only after a user runs `cne derive` for them.
+#: Minute datasets ``include_now`` extends, and the frequency of their bars.
+MINUTE_NOW = {"minute_bars": "1m", "minute_bars_5m": "5m"}
+NOW_DATASETS = ("daily_bars", "index_bars", *MINUTE_NOW)
 BAR_DATASETS = (
     "daily_bars",
     "index_bars",
@@ -180,6 +185,13 @@ def _read(
         raise ToolError(str(exc)) from exc
 
 
+def _lake_has_data(config: Config) -> bool:
+    """Whether any dataset has published rows."""
+    from cnequity.query.parquet_scan import has_dataset
+
+    return any(has_dataset(config, name) for name in DATASETS)
+
+
 def _live_only(config: Config, tool: str, reason: str) -> None:
     """Refuse a tool that live mode cannot serve honestly, and say why.
 
@@ -268,9 +280,14 @@ def describe_lake(config: Config, *, include_empty: bool = False) -> dict:
             "honour adjustment, universe or point-in-time. A lake is what makes "
             "the rest of this contract true.",
         )
+    from cnequity.services.readiness import latest
+
     return {
         "data_root": str(config.data_root),
         "live_mode": live.enabled(config),
+        # The last `cne status --gate` / `cne check` verdict and when it was
+        # judged: usable, failing (a repair) or unproven (a setup problem).
+        "readiness": latest(config),
         "contract": contract,
         "datasets": rows,
         "summary": {
@@ -364,6 +381,7 @@ def query_bars(
     limit: int | None = None,
     offset: int = 0,
     include_provenance: bool = False,
+    include_now: bool = False,
 ) -> dict:
     """Price bars with the adjustment and universe contract applied.
 
@@ -379,6 +397,16 @@ def query_bars(
         raise ToolError(f"adjust must be 'qfq', 'hfq', 'total_return' or omitted, got {adjust!r}")
     if universe not in (None, "all_a", "all_a_sh_sz"):
         raise ToolError(f"universe must be 'all_a', 'all_a_sh_sz' or omitted, got {universe!r}")
+    if include_now:
+        if dataset not in NOW_DATASETS:
+            raise ToolError(f"include_now adds today's session to {', '.join(NOW_DATASETS)} only")
+        if universe:
+            raise ToolError(
+                "include_now cannot honour universe: today's trading_status is not "
+                "known until the lake updates. Drop one of the two."
+            )
+        if not _symbols(symbols):
+            raise ToolError("include_now needs symbols: it fetches one quote per symbol")
 
     origin = "lake"
     read_receipt = {}
@@ -391,11 +419,11 @@ def query_bars(
             end=end,
             symbols=_symbols(symbols),
             adjust=adjust,
-            universe=universe,
+            profile=profile_for_legacy_universe(universe).name if universe else None,
             # MCP is an agent-facing research surface: opting into all-A must
             # fail closed when the lake cannot prove historical ST coverage.
             # The Python API keeps its permissive default for exploratory use.
-            strict_universe=universe in {"all_a", "all_a_sh_sz"},
+            strict_universe=universe is not None,
         )
     except LakeEmpty:
         if not live.enabled(config):
@@ -412,9 +440,14 @@ def query_bars(
             ) from None
         origin = "live"
         try:
-            df = live.daily_bars(config, symbols=_symbols(symbols), start=start, end=end)
+            df = live.daily_bars(
+                config, symbols=_live_symbols(_symbols(symbols)), start=start, end=end
+            )
         except live.LiveUnavailable as exc:
             raise ToolError(str(exc)) from exc
+    now_rows = 0
+    if include_now and origin == "lake":
+        df, now_rows = _with_now(config, df, symbols, adjust=adjust, end=end, dataset=dataset)
     payload = _frame_payload(
         df, limit=_clamp_limit(limit), offset=offset, include_provenance=include_provenance
     )
@@ -427,6 +460,19 @@ def query_bars(
     if origin == "live":
         payload["warning"] = live.LIVE_WARNING
         return payload
+    if now_rows:
+        payload["realtime_rows"] = now_rows
+        payload["realtime_note"] = (
+            f"{now_rows} row(s) with origin='realtime' are today's session so far. "
+            + (
+                "Built from the live quote: close is the latest price, volume and "
+                "amount are running totals."
+                if dataset in ("daily_bars", "index_bars")
+                else "TDX's minute bars, the source the lake's are written from; the "
+                "last may still be forming."
+            )
+            + " The lake replaces them after the close."
+        )
     if adjust is None and not df.is_empty():
         payload["warning"] = (
             "Unadjusted prices. Any comparison across an ex-dividend or split "
@@ -440,6 +486,42 @@ def query_bars(
                 "1.0 (adj_is_exact=false). Treat those prices as unadjusted."
             )
     return payload
+
+
+def _live_symbols(symbols: list[str] | None) -> list[str] | None:
+    from cnequity.domain.symbols import lake_symbols
+
+    try:
+        return lake_symbols(symbols) if symbols else symbols
+    except ValueError as exc:
+        raise ToolError(str(exc)) from None
+
+
+def _with_now(
+    config: Config, df, symbols: Any, *, adjust: str | None, end: str | None, dataset: str
+):
+    """*df* plus each symbol's live session bars (``origin`` marks which is which)."""
+    from cnequity.mcp_server.realtime import _client
+    from cnequity.realtime.bars import _day, with_minutes_now
+    from cnequity.realtime.bars import _with_now as with_daily_now
+    from equitylake_core.realtime import RealtimeUnavailable, UnknownSymbol
+
+    client = _client(config)
+    try:
+        resolved = list(dict.fromkeys(client._market.resolve(_symbols(symbols) or [])))
+        marked = df.with_columns(origin=pl.lit("lake"))
+        if dataset in MINUTE_NOW:
+            out = with_minutes_now(
+                client, marked, resolved, MINUTE_NOW[dataset], adjust=adjust, end=_day(end)
+            )
+        else:
+            out = with_daily_now(client, marked, resolved, adjust=adjust, end=_day(end))
+    except (RealtimeUnavailable, UnknownSymbol) as exc:
+        raise ToolError(f"include_now: no live quote ({exc})") from exc
+    if out.height:
+        order = "bar_time" if dataset in MINUTE_NOW else "trade_date"
+        out = out.sort("symbol", order, maintain_order=True)
+    return out, out.height - marked.height
 
 
 # ---------------------------------------------------------------------------
@@ -581,9 +663,6 @@ def query_dataset(
     return payload
 
 
-#: The shared read budget (``query/read_budget.py``), kept here so a test can
-#: shrink it for this tool alone.
-QUERY_SCAN_BUDGET_ROWS = SCAN_BUDGET_ROWS
 _SYMBOL_SCAN_EXEMPT = SYMBOL_SCAN_EXEMPT
 
 
@@ -610,9 +689,7 @@ def _refuse_oversized_read(
         start_d, end_d = _parse_window_date(start), _parse_window_date(end)
     except ValueError:
         return  # load() reports the bad date in its own words
-    over = oversized_read(
-        config, dataset, start=start_d, end=end_d, symbols=symbols, budget=QUERY_SCAN_BUDGET_ROWS
-    )
+    over = oversized_read(config, dataset, start=start_d, end=end_d, symbols=symbols)
     if over is None:
         return
     size = f"{over.selected_rows:,} rows"
@@ -657,25 +734,12 @@ def _guard_sql(sql: str) -> str:
     The connection is opened read-only as well; this catches what read-only does
     not, notably `COPY ... TO`, which writes outside the database file.
     """
-    import duckdb
+    from cnequity.query.views import single_select
 
-    text = str(sql or "").strip()
-    if not text:
-        raise ToolError("sql must be a non-empty query")
     try:
-        statements = duckdb.extract_statements(text)
-    except Exception as exc:  # noqa: BLE001 — a parse failure is the agent's to fix
-        raise ToolError(f"could not parse SQL: {exc}") from exc
-
-    if len(statements) != 1:
-        raise ToolError(f"expected one statement, got {len(statements)}. Send a single SELECT.")
-    kind = statements[0].type
-    if kind != duckdb.StatementType.SELECT:
-        raise ToolError(
-            f"only SELECT is allowed here, got {kind.name}. This tool reads the "
-            "lake; ingestion and maintenance are `cne` commands."
-        )
-    return text
+        return single_select(sql)
+    except ReaderError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 def _configure_sql_connection(con: Any, config: Config) -> None:
@@ -684,12 +748,11 @@ def _configure_sql_connection(con: Any, config: Config) -> None:
     ``read_only=True`` protects the DuckDB catalog, not the host filesystem:
     DuckDB SELECT table functions can still read local files or fetch remote
     resources.  The views created by :func:`views_connection` read only the
-    directories :func:`view_read_roots` names — committed generations under
-    ``meta/revisions/data``, plus the logical root of a dataset that has no
-    pointer yet — so make those the sole allowed directories and disable all
-    other external access before locking the settings. Nothing else under
-    ``meta`` is reachable, and neither is the mutable ``curated/`` candidate
-    tree of a dataset that already publishes generations.
+    directories :func:`view_read_roots` names — a lake's catalog data
+    directory, or each dataset's folder when there is no catalog — so make
+    those the sole allowed directories and disable all other external access
+    before locking the settings. Nothing under ``meta`` is reachable, and on a
+    lake neither are its ``curated/`` and ``derived/`` folders.
     """
     from cnequity.query.views import view_read_roots
 
@@ -699,12 +762,12 @@ def _configure_sql_connection(con: Any, config: Config) -> None:
     # This must be configured before enable_external_access is disabled.  Use
     # a bound list parameter so paths containing quotes cannot alter SQL.
     con.execute("SET allowed_directories = ?", [allowed])
+    resources_for(config, "read").apply(con)
     con.execute("SET enable_external_access = false")
     con.execute("SET autoinstall_known_extensions = false")
     con.execute("SET autoload_known_extensions = false")
     con.execute("SET allow_community_extensions = false")
-    con.execute("SET memory_limit = ?", [config.duckdb_memory_limit])
-    con.execute("SET threads = ?", [config.duckdb_threads])
+
     # Prevent a query from re-enabling filesystem, extension, or network
     # capabilities after this function returns.
     con.execute("SET lock_configuration = true")
@@ -716,39 +779,50 @@ def run_sql(config: Config, *, sql: str, limit: int | None = None) -> dict:
     The tool the other five cannot replace: ranking, aggregation, and joins
     across datasets happen here rather than by paging rows into the agent's
     context and having it add them up. ``daily_bars_adj`` is a view with hfq_*
-    and open-lake qfq_* columns already computed; for a bounded historical qfq
-    window use the ``daily_bars_qfq(start_date, end_date)`` table macro.
+    and open-lake qfq_* columns already computed; for a bounded window use the
+    ``daily_bars_qfq(start_date, end_date)`` or ``daily_bars_hfq(start_date,
+    end_date)`` table macro, with ``symbols := [...]`` to read only those symbols;
+    minute bars and trade_ticks have ``<dataset>_hfq``/``_qfq`` macros alike.
     """
-    from cnequity.query.views import views_connection
+    from cnequity.query.views import require_published_sql, views_connection
 
     text = _guard_sql(sql)
     limit = _clamp_limit(limit)
-    if live.enabled(config) and not any(config.curated_root.rglob("*.parquet")):
+    if live.enabled(config) and not _lake_has_data(config):
         _live_only(
             config,
             "run_sql",
             "it queries the parquet on disk, and in live mode nothing is written there.",
         )
 
-    con = views_connection(config)
+    from contextlib import closing
+
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core.lock import lake_read
+
     try:
-        _configure_sql_connection(con, config)
-        relation = con.sql(text)
-        # Only the page is materialised. Fetching the whole result and slicing
-        # it afterwards let one `SELECT * FROM minute_bars` claim the entire
-        # DuckDB memory limit and then copy it again into Polars, to return
-        # 200 rows. The count runs as its own aggregate, which DuckDB can
-        # answer with projection pushdown instead of carrying every column.
-        df = pl.from_arrow(relation.limit(limit).to_arrow_table())
-        # DuckDB 2 removed Relation.fetchone(): a relation keeps no result
-        # between calls. limit(1).fetchall() is the replacement and still
-        # works on 1.5, which is what Python 3.10 resolves.
-        counted = relation.aggregate("count(*)").limit(1).fetchall()
-        total = int(counted[0][0])
+        with lake_read(lake_root(config)), closing(views_connection(config)) as con:
+            try:
+                require_published_sql(config, text)
+            except ReaderError as exc:
+                raise ToolError(str(exc)) from exc
+            _configure_sql_connection(con, config)
+            relation = con.sql(text)
+            # Only the page is materialised. Fetching the whole result and slicing
+            # it afterwards let one `SELECT * FROM minute_bars` claim the entire
+            # DuckDB memory limit and then copy it again into Polars, to return
+            # 200 rows. The count runs as its own aggregate, which DuckDB can
+            # answer with projection pushdown instead of carrying every column.
+            df = pl.from_arrow(relation.limit(limit).to_arrow_table())
+            # DuckDB 2 removed Relation.fetchone(): a relation keeps no result
+            # between calls. limit(1).fetchall() is the replacement and still
+            # works on 1.5, which is what Python 3.10 resolves.
+            counted = relation.aggregate("count(*)").limit(1).fetchall()
+            total = int(counted[0][0])
+    except ToolError:
+        raise
     except Exception as exc:  # noqa: BLE001 — surfaced as a fixable tool error
         raise ToolError(f"query failed: {exc}") from exc
-    finally:
-        con.close()
 
     payload = _frame_payload(df, limit=limit, include_provenance=True, total=total)
     payload["sql"] = text

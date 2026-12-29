@@ -12,22 +12,40 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from cnequity.config import load_config
-from cnequity.config.upgrade import _table_span, tomllib
-from cnequity.file_lock import LockUnavailable, exclusive_lock
+from cnequity.config.upgrade import set_assignment, tomllib
 from cnequity.i18n import _, current_language, normalize_language
+from cnequity.meta_layout import SCHEDULER_SETTINGS, WEB_SCHEDULER
+from cnequity.ops import scheduler_backend
 from cnequity.ops.catalog import OpsError, config_file
 from cnequity.ops.records import atomic_write, read_record
 from cnequity.ops.scheduler_backend import SchedulerBackend
-from cnequity.orchestrator.scheduler_lock import lock_directory
-from cnequity.storage.atomic import replace_with_retry
+from equitylake_core.files import replace_with_retry
+from equitylake_core.lock import LockLevel, LockUnavailable, exclusive_lock
+
+
+def _observe_failure(native: dict) -> str:
+    """Why a just-registered task is not confirmed active."""
+    bits = [
+        _("The system task was registered but could not be confirmed active."),
+        _("installed={installed}, active={active}, matches={matches}").format(
+            installed=native.get("installed"),
+            active=native.get("active"),
+            matches=native.get("matches"),
+        ),
+    ]
+    if native.get("state"):
+        bits.append(str(native["state"]))
+    if native.get("error"):
+        bits.append(str(native["error"]))
+    return " ".join(bits)
 
 
 def state_dir(config) -> Path:
-    return Path(config.meta_root) / "state" / "web_scheduler"
+    return Path(config.meta_root) / WEB_SCHEDULER
 
 
 def settings(config) -> dict:
-    path = state_dir(config) / "settings.json"
+    path = config.meta_root / SCHEDULER_SETTINGS
     if not path.exists():
         return {"daily": False, "stale": False}
     value = read_record(path)
@@ -78,7 +96,7 @@ def settings(config) -> dict:
 
 
 def _settings_bytes(config) -> bytes:
-    path = state_dir(config) / "settings.json"
+    path = config.meta_root / SCHEDULER_SETTINGS
     return path.read_bytes() if path.exists() else b""
 
 
@@ -91,23 +109,7 @@ def edit_times(text: str, daily: str, stale: str) -> str:
     expected = copy.deepcopy(original)
     for name, value in (("daily", daily), ("stale", stale)):
         expected.setdefault("job", {}).setdefault(name, {})["run_at"] = value
-        lines = text.splitlines(keepends=True)
-        span = _table_span(lines, f"job.{name}")
-        if span is None:
-            text = text.rstrip() + f'\n\n[job.{name}]\nrun_at = "{value}"\n'
-            continue
-        start, end = span
-        for index in range(start + 1, end):
-            match = re.match(
-                r"""^(\s*(?:run_at|"run_at"|'run_at')\s*=\s*)(["'])([^"']*)\2(\s*(?:#.*)?)(\r?\n)?$""",
-                lines[index],
-            )
-            if match:
-                lines[index] = f'{match[1]}"{value}"{match[4]}{match[5] or chr(10)}'
-                break
-        else:
-            lines.insert(start + 1, f'run_at = "{value}"\n')
-        text = "".join(lines)
+        text = set_assignment(text, f"job.{name}", "run_at", f'"{value}"')
     try:
         parsed = tomllib.loads(text)
     except ValueError as exc:
@@ -150,7 +152,6 @@ class ScheduleService:
             path,
             Path(config.meta_root),
             working_directory=saved.get("working_directory"),
-            scheduler_lock_dir=str(lock_directory(config)),
         )
         self.previews: dict[str, dict] = {}
 
@@ -164,7 +165,7 @@ class ScheduleService:
             )
         return config
 
-    def home(self) -> dict:
+    def home(self, *, include_backup_choices: bool = True) -> dict:
         from cnequity.ops.backups import stored_datasets
 
         # Show what the timer will actually load, including external edits.
@@ -196,7 +197,7 @@ class ScheduleService:
             "backup": bool(state.get("backup")),
             "backup_run_at": state.get("backup_run_at", "23:00"),
             "backup_datasets": state.get("backup_datasets", []),
-            "backup_choices": stored_datasets(config),
+            "backup_choices": stored_datasets(config) if include_backup_choices else [],
             "backup_root": state.get("backup_root") or str(Path(config.meta_root) / "snapshots"),
             "events": bool(state.get("events")),
             "events_group": state.get("events_group"),
@@ -389,7 +390,9 @@ class ScheduleService:
         if not acknowledged:
             raise OpsError(_("First confirm the scope the scheduled tasks will run."))
         try:
-            with exclusive_lock(state_dir(self.config) / "control.lock", blocking=False):
+            with exclusive_lock(
+                state_dir(self.config) / "control.lock", blocking=False, level=LockLevel.JOB
+            ):
                 plan = self.previews.pop(token, None)
                 if plan is None or plan["expires"] <= time.monotonic():
                     raise OpsError(_("The schedule settings preview has expired; preview again."))
@@ -414,7 +417,7 @@ class ScheduleService:
                     "backup": False,
                     "events": False,
                 }
-                destination = state_dir(self.config) / "settings.json"
+                destination = self.config.meta_root / SCHEDULER_SETTINGS
                 # Fail closed before unregistering/reloading a timer. A failed
                 # OS command must never leave background ingestion enabled.
                 atomic_write(destination, state)
@@ -431,12 +434,23 @@ class ScheduleService:
                             handle.write(plan["raw"])
                     replace_config(self.path, plan["text"])
                 try:
-                    self.backend.apply(plan["enabled"], plan["artifact"])
+                    artifact = plan["artifact"]
+                    if plan["enabled"]:
+                        python = scheduler_backend.scheduled_python()
+                        if python != self.backend.argv[0]:
+                            # A new pin is a new command: take the old entry away first.
+                            if self.backend.observe()["installed"]:
+                                self.backend.apply(False, "")
+                            self.backend.use_python(python)
+                            artifact = self.backend.render()
+                    self.backend.apply(plan["enabled"], artifact)
                     native = self.backend.observe()
                     if plan["enabled"] and not (native["active"] and native["matches"]):
-                        raise OpsError(
-                            _("The system task was registered but could not be confirmed active.")
-                        )
+                        try:
+                            self.backend.apply(False, "")
+                        except Exception:
+                            pass
+                        raise OpsError(_observe_failure(native))
                 except OpsError as exc:
                     if plan["enabled"]:
                         raise OpsError(

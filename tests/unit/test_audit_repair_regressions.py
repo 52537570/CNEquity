@@ -26,6 +26,54 @@ def test_pk_audit_checks_cross_partition_duplicates(tmp_path, layout):
     assert _partitioned_pk_duplicate_count([first, second], dataset, pcol, tmp_path) == 1
 
 
+def test_merged_files_are_checked_one_at_a_time_when_their_dates_are_disjoint(
+    tmp_path, monkeypatch
+):
+    """Compaction's merged files sit outside partition folders. Lumped into one
+    query, minute_bars' 258M merged rows overran the audit's memory."""
+    import duckdb
+
+    def bars(days, symbols=("600000.SH",)):
+        return pl.DataFrame(
+            {
+                "symbol": [s for _ in days for s in symbols],
+                "trade_date": [d for d in days for _ in symbols],
+            }
+        )
+
+    merged = tmp_path / "merged"
+    merged.mkdir()
+    early, late = merged / "merged-a.parquet", merged / "merged-b.parquet"
+    bars([date(2026, 1, 1), date(2026, 1, 2)]).write_parquet(early)
+    # One duplicate inside the second merged file.
+    pl.concat([bars([date(2026, 1, 5)]), bars([date(2026, 1, 5), date(2026, 1, 6)])]).write_parquet(
+        late
+    )
+    day = tmp_path / "trade_date=2026-01-07" / "part.parquet"
+    day.parent.mkdir()
+    bars([date(2026, 1, 7)]).write_parquet(day)
+
+    asked = []
+    connect = duckdb.connect
+
+    class Spy:
+        def __init__(self, con):
+            self._con = con
+
+        def execute(self, query, *args):
+            if "COUNT(DISTINCT" in query:
+                asked.append(len(args[0][0]))
+            return self._con.execute(query, *args)
+
+        def __getattr__(self, name):
+            return getattr(self._con, name)
+
+    monkeypatch.setattr(duckdb, "connect", lambda *a, **k: Spy(connect(*a, **k)))
+    files = [early, late, day]
+    assert _partitioned_pk_duplicate_count(files, "daily_bars", "trade_date", tmp_path) == 1
+    assert asked == [1, 1, 1]
+
+
 def test_offline_audit_never_calls_live_close_check(tmp_path, monkeypatch):
     import cnequity.quality.audit as audit
 
@@ -43,7 +91,8 @@ def test_scoped_full_audit_reads_changed_partitions_but_checks_foreign_keys_glob
 
     # event_id is the whole key, so a changed partition can collide with an
     # unchanged one; the scoped audit must still see both.
-    root = tmp_path / "regulatory_events"
+    config = Config(data_root=tmp_path)
+    root = config.curated_root / "regulatory_events"
     for day in ("2026-01-01", "2026-01-02"):
         path = root / f"event_date={day[:4]}" / f"part-{day}.parquet"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -64,10 +113,11 @@ def test_scoped_full_audit_reads_changed_partitions_but_checks_foreign_keys_glob
     pl.read_parquet(root / "event_date=2026" / "part-2026-01-01.parquet").with_columns(
         pl.lit(date(2025, 6, 1)).alias("event_date")
     ).write_parquet(other)
+
     findings = audit_curated_dataset(
+        config,
         "regulatory_events",
         "event_date",
-        root,
         date(2026, 1, 2),
         full=True,
         partitions=frozenset({"event_date=2026"}),
@@ -83,7 +133,7 @@ def test_lake_findings_scope_skips_datasets_outside_it(tmp_path, monkeypatch):
 
     seen = []
 
-    def record(dataset, *args, partitions=None, **kwargs):
+    def record(config, dataset, *args, partitions=None, **kwargs):
         seen.append((dataset, partitions))
         return []
 
@@ -117,7 +167,7 @@ def test_source_label_check_reads_only_scoped_datasets(tmp_path, monkeypatch):
     import cnequity.quality.cross_checks as checks
 
     seen = []
-    monkeypatch.setattr(checks, "dataset_has_parquet", lambda root: seen.append(root.name))
+    monkeypatch.setattr(checks, "has_dataset", lambda config, dataset, **kw: seen.append(dataset))
     checks.undeclared_source_findings(Config(data_root=tmp_path), {"daily_bars"})
     assert seen == ["daily_bars"]
 
@@ -148,7 +198,12 @@ def test_share_count_lagging_the_vendor_is_reported(tmp_path):
                 "total_mv_basis": "vendor_reported",
                 **provenance,
             }
-            for s, mv in (("603014.SH", 31.15 * 694_798_783), ("600000.SH", 10.0 * 1e9))
+            for s, mv in (
+                ("603014.SH", 31.15 * 694_798_783),
+                ("600000.SH", 10.0 * 1e9),
+                # The vendor still caps on the count before the lake's change of 3 days ago.
+                ("920309.BJ", 20.0 * 104_240_582),
+            )
         ],
     )
     write(
@@ -156,7 +211,7 @@ def test_share_count_lagging_the_vendor_is_reported(tmp_path):
         f"trade_date={day}",
         [
             {"symbol": s, "trade_date": day, "close": c, **provenance}
-            for s, c in (("603014.SH", 31.15), ("600000.SH", 10.0))
+            for s, c in (("603014.SH", 31.15), ("600000.SH", 10.0), ("920309.BJ", 20.0))
         ],
     )
     write(
@@ -170,6 +225,19 @@ def test_share_count_lagging_the_vendor_is_reported(tmp_path):
                 "announce_date": date(2026, 5, 12),
                 **provenance,
             },
+            *(
+                {
+                    "symbol": "920309.BJ",
+                    "change_date": changed,
+                    "total_shares": shares,
+                    "announce_date": changed,
+                    **provenance,
+                }
+                for changed, shares in (
+                    (date(2026, 8, 17), 104_240_582.0),
+                    (date(2026, 9, 25), 106_004_243.0),
+                )
+            ),
             {
                 "symbol": "600000.SH",
                 "change_date": date(2026, 1, 5),

@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import closing
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 
 import polars as pl
 import pytest
 from click.testing import CliRunner
+from tests.catalog_seed import publish_folders, publish_rows
+from tests.coverage_fakes import covered
 
 from cnequity.cli.main import cli
 from cnequity.config import Config
@@ -26,10 +28,19 @@ from cnequity.orchestrator.outcomes import (
     step_outcome,
 )
 from cnequity.orchestrator.registry import StepEntry
+from cnequity.quality.planned_coverage import (
+    ANSWER_CHECK,
+    answer_finding,
+    answered_cells,
+    partial_days,
+    record_answers,
+    record_cell_answers,
+    settled_days,
+)
 from cnequity.run_scope import set_backfill
+from cnequity.storage.derived_output import DerivedOutput
 from cnequity.storage.parquet import StagingWriter
 from cnequity.storage.revisions import RevisionStore
-from cnequity.storage.state import StateStore
 
 DAY = date(2024, 6, 28)
 
@@ -57,6 +68,16 @@ def _config(tmp_path):
     return Config(data_root=tmp_path / "data", publication_gate="off", audit_gate="off")
 
 
+def _lake(cfg):
+    """A lake with a catalog, for a test that records answers before its first publish."""
+    breadth = pl.DataFrame(
+        {"trade_date": [date(2020, 1, 2)], "metric_id": ["advance_ratio"], "value": [0.5]}
+    )
+    publish_rows(
+        cfg, "market_breadth", with_provenance(breadth, source="derived", data_version="v1")
+    )
+
+
 @pytest.mark.parametrize(
     ("status", "out", "execution", "coverage"),
     [
@@ -76,9 +97,41 @@ def test_result_axes_do_not_infer_coverage_from_success(status, out, execution, 
     assert result.result_schema_version == 2
 
 
+def test_run_aggregates_coverage_and_publication_independently(tmp_path):
+    manifest = Manifest(_config(tmp_path).manifest_path)
+    run = manifest.start_run("backfill")
+    manifest.record_dataset_result(
+        run, "daily_bars", "fetch", "success", coverage_status="complete"
+    )
+    manifest.record_dataset_result(run, "index_bars", "fetch", "success", coverage_status="unknown")
+    manifest.record_dataset_result(
+        run, "daily_bars", "publish_revision", "success", revision_id="r1"
+    )
+    manifest.record_dataset_result(
+        run, "index_bars", "publish_revision", "blocked", publication_status="rejected"
+    )
+    result = manifest.aggregate_run_status(run)
+    assert result["execution_status"] == "failed"
+    assert result["coverage_status"] == "unknown"
+    assert result["publication_status"] == "partial"
+
+
 def test_unknown_errors_are_not_source_outages():
     assert error_kind(RuntimeError("network timeout in my buggy computation")) == "execution_error"
     assert error_kind(OSError("disk full")) == "storage_failure"
+
+
+def test_an_engine_fetch_error_is_the_source_not_the_program():
+    from equitylake_core.source import BudgetExhausted, FetchError, Request
+
+    request = Request("sina_bars", "sina_kline:000961.SZ:1112", "https://example.test")
+    no_answer = FetchError(request, "OSError: RemoteProtocolError: Server disconnected")
+    assert error_kind(no_answer) == "source_transient"
+    assert error_kind(FetchError(request, "HTTP 503", 503)) == "source_transient"
+    # The source answered 200 with something unusable.
+    assert error_kind(FetchError(request, "retry: empty", 200)) == "source_payload_invalid"
+    # Asking again in the same run cannot help.
+    assert error_kind(BudgetExhausted(request, "spent")) == "source_unavailable"
 
 
 def test_network_errors_that_subclass_oserror_are_source_transient():
@@ -125,8 +178,8 @@ def test_capability_warning_without_usable_results_finishes_degraded(tmp_path):
 
 
 def test_source_cooling_defers_unswept_days_without_failed_request_counts(tmp_path):
-    from cnequity.domain.http_policy import SourceCoolingDown
     from cnequity.steps.common import walk_day_backfill
+    from equitylake_core.http_policy import SourceCoolingDown
 
     cfg = _config(tmp_path)
     set_backfill(cfg, start=date(2024, 6, 24), end=DAY)
@@ -144,9 +197,10 @@ def test_source_cooling_defers_unswept_days_without_failed_request_counts(tmp_pa
     assert result["failed_days"] == 0
     assert result["days_deferred"] == 4
     assert result["days_fetched"] == 1
-    gaps = StateStore(cfg.meta_root).get_payload("market_breadth")["missing_ranges"]
-    assert [row["start"] for row in gaps] == [f"2024-06-{day}" for day in (25, 26, 27, 28)]
-    assert all(row["last_failure"] == "source_cooling_down" for row in gaps)
+    # A deferred day is not an answer: nothing is recorded, so the planner still owes it.
+    findings = result.get("context_updates", {}).get("audit_findings", [])
+    assert not [item for item in findings if item["check"] == ANSWER_CHECK]
+    assert settled_days(cfg, "market_breadth", date(2024, 6, 24), DAY) == set()
 
 
 @pytest.mark.parametrize(
@@ -231,7 +285,7 @@ def test_old_receipts_migrate_without_inventing_completion(tmp_path):
         assert len(manifest.get_dataset_results("old")) == 1
 
 
-def test_partial_publication_keeps_missing_keys_and_retry_attempts(tmp_path):
+def test_partial_publication_keeps_the_failed_batch_and_settles_nothing(tmp_path):
     cfg = _config(tmp_path)
     engine = JobEngine(cfg)
     run = engine.manifest.start_run("backfill")
@@ -251,10 +305,6 @@ def test_partial_publication_keeps_missing_keys_and_retry_attempts(tmp_path):
         rows_written=1,
         reason_code="source_unavailable",
     )
-    state = StateStore(cfg.meta_root)
-    state.record_outstanding_keys(
-        "daily_bars", [("000001.SZ", DAY)], run_id=run, reason="source_unavailable"
-    )
     writer = StagingWriter(cfg.staging_root)
     sealed = writer.write_batch("daily_bars", run, "valid", _bars())
     unsealed = sealed.with_name("part-unknown.parquet")
@@ -262,14 +312,16 @@ def test_partial_publication_keeps_missing_keys_and_retry_attempts(tmp_path):
     assert publication_files(engine.manifest, run, "daily_bars") == [sealed]
     result = engine.run_step("compact", DAY, run)
     receipt = engine.manifest.get_dataset_result(run, "daily_bars", "publish_revision")
-    assert result["status"] == "warning"
+    assert result["status"] == "degraded"
     assert receipt["publication_status"] == "partial"
     assert receipt["revision_id"]
     assert engine.manifest.get_batch(run, "source")["status"] == "failed"
-    assert len(state.get_outstanding_keys("daily_bars")) == 1
-    root = RevisionStore(cfg.meta_root, cfg.curated_root).current_root("daily_bars")
-    assert pl.read_parquet(next(root.rglob("*.parquet")))["symbol"].to_list() == ["600519.SH"]
-    assert state.get_payload("daily_bars")["complete_through"] < DAY.isoformat()
+    from cnequity.query import catalog_read, load
+
+    catalog_read.close_all()
+    assert load("daily_bars", config=cfg)["symbol"].to_list() == ["600519.SH"]
+    # The failed fetch answered nothing, so the ledger holds no answer for it.
+    assert answered_cells(cfg, "daily_bars", outcome="complete") == set()
 
 
 def test_active_and_unsealed_legacy_units_stay_blocked(tmp_path):
@@ -297,47 +349,43 @@ def test_corrupt_sealed_bytes_never_replace_current(tmp_path):
     assert RevisionStore(cfg.meta_root, cfg.curated_root).current_pointer("daily_bars") is None
 
 
-def test_published_repair_clears_only_matching_keys(tmp_path):
+def test_published_repair_settles_only_the_days_answered_cleanly(tmp_path):
     cfg = _config(tmp_path)
     engine = JobEngine(cfg)
     run = engine.manifest.start_run("backfill")
-    state = StateStore(cfg.meta_root)
-    state.record_outstanding_keys(
-        "daily_bars",
-        [("600519.SH", DAY), ("000001.SZ", DAY)],
-        run_id=run,
-        reason="source_unavailable",
-    )
+    earlier = date(2024, 6, 27)
+    short = answer_finding("daily_bars", [earlier, DAY], datetime.now(UTC), "partial")
+    _lake(cfg)
+    record_answers(cfg, "earlier", [short])
     StagingWriter(cfg.staging_root).write_batch("daily_bars", run, "valid", _bars())
-    engine.run_step("compact", DAY, run)
-    assert [(r["symbol"], r["trade_date"]) for r in state.get_outstanding_keys("daily_bars")] == [
-        ("000001.SZ", DAY.isoformat())
+    clean = answer_finding("daily_bars", [DAY], datetime.now(UTC), "complete")
+    engine.run_step("compact", DAY, run, {"audit_findings": [clean]})
+    assert partial_days(cfg, "daily_bars") == {earlier}
+    latest = RevisionStore(cfg.meta_root, cfg.curated_root).latest("daily_bars")
+    coverage = latest.metadata["coverage"]
+    assert coverage["status"] == "partial"
+    assert coverage["gaps_source"] == "coverage_ledger"
+    assert coverage["gaps"]["counts"]["missing_ranges"] == 1
+    assert [r["start"] for r in coverage["gaps"]["sample"]["missing_ranges"]] == [
+        earlier.isoformat()
     ]
-    pointer = RevisionStore(cfg.meta_root, cfg.curated_root).current_pointer("daily_bars")
-    receipt = json.loads((cfg.meta_root / pointer["receipt"]).read_text())
-    coverage = receipt["metadata"]["coverage"]
-    assert coverage["resolved_outstanding_keys"] == 1
-    assert coverage["gaps_source"] == "dataset_state"
-    assert coverage["gaps"]["counts"]["outstanding_keys"] == 1
-    assert [r["symbol"] for r in coverage["gaps"]["sample"]["outstanding_keys"]] == ["000001.SZ"]
 
 
 def test_receipt_bounds_the_gap_index_it_records(tmp_path):
     cfg = _config(tmp_path)
     engine = JobEngine(cfg)
     run = engine.manifest.start_run("backfill")
-    keys = [(f"{index:06d}.SZ", DAY) for index in range(1, 501)]
-    StateStore(cfg.meta_root).record_outstanding_keys(
-        "daily_bars", keys, run_id=run, reason="source_unavailable"
+    days = [DAY - timedelta(days=offset) for offset in range(1, 501)]
+    _lake(cfg)
+    record_answers(
+        cfg, "earlier", [answer_finding("daily_bars", days, datetime.now(UTC), "partial")]
     )
     StagingWriter(cfg.staging_root).write_batch("daily_bars", run, "valid", _bars())
     engine.run_step("compact", DAY, run)
-    pointer = RevisionStore(cfg.meta_root, cfg.curated_root).current_pointer("daily_bars")
-    gaps = json.loads((cfg.meta_root / pointer["receipt"]).read_text())["metadata"]["coverage"][
-        "gaps"
-    ]
-    assert gaps["counts"]["outstanding_keys"] == 500
-    assert len(gaps["sample"]["outstanding_keys"]) == 20
+    latest = RevisionStore(cfg.meta_root, cfg.curated_root).latest("daily_bars")
+    gaps = latest.metadata["coverage"]["gaps"]
+    assert gaps["counts"]["missing_ranges"] == 500
+    assert len(gaps["sample"]["missing_ranges"]) == 20
     assert gaps["truncated"] is True
 
 
@@ -397,7 +445,7 @@ def test_status_reports_failed_run_without_failing_the_read(tmp_path):
     config = tmp_path / "cnequity.toml"
     config.write_text(f'[data]\nroot = "{cfg.data_root.as_posix()}"\n')
     runner = CliRunner()
-    result = runner.invoke(cli, ["status", "--run", "latest", "--config", str(config)])
+    result = runner.invoke(cli, ["status", "--json", "--run", "latest", "--config", str(config)])
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["status"] == "failed"
     gated = runner.invoke(cli, ["status", "--gate", "--run", "latest", "--config", str(config)])
@@ -409,10 +457,12 @@ def test_single_derive_with_no_input_finishes_with_a_skip_receipt(tmp_path):
     config = tmp_path / "cnequity.toml"
     config.write_text(f'[data]\nroot = "{cfg.data_root.as_posix()}"\n')
     result = CliRunner().invoke(cli, ["derive", "trading_status", "--config", str(config)])
-    assert result.exit_code == 0, result.output
+    assert result.exit_code != 0, result.output
     summary = json.loads(result.stdout)
+    assert summary["status"] == "degraded"
     assert summary["execution_status"] == "completed"
     assert summary["coverage_status"] == "partial"
+    assert summary.get("error_message")
     assert summary["fallback"][0]["retry_command"].startswith("cne derive trading_status")
     receipt = Manifest(cfg.manifest_path).get_dataset_result(
         summary["run_id"], "trading_status_derive", "fetch"
@@ -436,58 +486,47 @@ def _factor_frame():
     )
 
 
-def test_derived_publication_records_partial_input_identity(tmp_path):
-    from cnequity.steps.finalize import _capture_derive_inputs, _publish_derived_revision
+def _derive_factors(cfg, inputs):
+    from cnequity.domain.datasets import DATASETS
+    from cnequity.steps.finalize import publish_derived_revision
+
+    label = f"trade_date={DATASETS['adj_factors'].partition_for(DAY)}"
+    with DerivedOutput(cfg, "adj_factors", "derive") as output:
+        output.write(label, _factor_frame(), "part.parquet")
+        return publish_derived_revision(
+            cfg, "adj_factors", "derive", DAY, output, input_revisions=inputs
+        )
+
+
+def test_derived_publication_records_partial_input_identity(tmp_path, monkeypatch):
+    from cnequity.steps.finalize import capture_derive_inputs
 
     cfg = _config(tmp_path)
-    root = cfg.curated_root / "daily_bars"
-    root.mkdir(parents=True)
-    _bars().write_parquet(root / "part.parquet")
-    StateStore(cfg.meta_root).record_outstanding_keys(
-        "daily_bars", [("000001.SZ", DAY)], run_id="source", reason="source_unavailable"
-    )
-    inputs = _capture_derive_inputs(cfg, "adj_factors")
-    target = cfg.derived_root / "adj_factors"
-    target.mkdir(parents=True)
-    _factor_frame().write_parquet(target / "part.parquet")
-    result = _publish_derived_revision(
-        cfg, "adj_factors", "derive", DAY, {}, input_revisions=inputs
-    )
+    publish_rows(cfg, "daily_bars", _bars())
+    # The planner still owes daily_bars a day, so the input is only partial.
+    covered(monkeypatch, "daily_bars", DAY, gaps=[DAY])
+    inputs = capture_derive_inputs(cfg, "adj_factors")
+    result = _derive_factors(cfg, inputs)
     assert result["coverage_status"] == "partial"
     assert result["publication_status"] == "partial"
     store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root)
-    pointer = store.current_pointer("adj_factors")
-    receipt = json.loads((cfg.meta_root / pointer["receipt"]).read_text())
-    assert receipt["metadata"]["input_revisions"] == inputs
+    assert store.latest("adj_factors").metadata["input_revisions"] == inputs
 
 
 def test_changed_input_revision_cannot_publish_derived_candidate(tmp_path):
-    from cnequity.steps.finalize import _capture_derive_inputs, _publish_derived_revision
+    from cnequity.steps.finalize import capture_derive_inputs
 
     cfg = _config(tmp_path)
-    root = cfg.curated_root / "daily_bars"
-    root.mkdir(parents=True)
-    path = root / "part.parquet"
-    _bars().write_parquet(path)
-    inputs = _capture_derive_inputs(cfg, "adj_factors")
+    publish_rows(cfg, "daily_bars", _bars())
+    inputs = capture_derive_inputs(cfg, "adj_factors")
     store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root)
-    _bars("000001.SZ").write_parquet(path)
-    from cnequity.domain.contracts import contract_fingerprint, dataset_contract
-
-    contract = dataset_contract("daily_bars")
-    store.commit(
-        "daily_bars",
-        run_id="new-input",
-        changed_files=[path],
-        schema_version=contract["schema_version"],
-        contract_fingerprint=contract_fingerprint(contract),
-    )
-    target = cfg.derived_root / "adj_factors"
-    target.mkdir(parents=True)
-    _factor_frame().write_parquet(target / "part.parquet")
-    with pytest.raises(InputUnavailableError, match="changed during calculation"):
-        _publish_derived_revision(cfg, "adj_factors", "derive", DAY, {}, input_revisions=inputs)
+    publish_rows(cfg, "daily_bars", _bars("000001.SZ"), run_id="new-input")
+    with pytest.raises(InputUnavailableError, match="changed during calculation") as raised:
+        _derive_factors(cfg, inputs)
     assert store.current_pointer("adj_factors") is None
+    # A lost race is retried, unlike an input that is missing outright.
+    assert error_kind(raised.value) == "execution_error"
+    assert error_kind(InputUnavailableError("no bars")) == "input_unavailable"
 
 
 def test_storage_failure_stops_later_writes(tmp_path, monkeypatch):
@@ -538,6 +577,7 @@ def test_unknown_missing_bar_key_is_not_a_suspension_fact(tmp_path):
 
     cfg = _config(tmp_path)
     days = [date(2024, 6, d) for d in (26, 27, 28)]
+    _lake(cfg)
     for dataset in ("daily_bars", "instruments", "trading_calendar"):
         (cfg.curated_root / dataset).mkdir(parents=True)
     bars = pl.concat(
@@ -550,69 +590,38 @@ def test_unknown_missing_bar_key_is_not_a_suspension_fact(tmp_path):
     pl.DataFrame(
         {
             "symbol": ["600519.SH", "000001.SZ"],
+            "name": ["贵州茅台", "平安银行"],
             "list_date": [date(2010, 1, 1)] * 2,
             "delist_date": [None] * 2,
         },
         schema_overrides={"delist_date": pl.Date},
     ).write_parquet(cfg.curated_root / "instruments" / "part.parquet")
-    StateStore(cfg.meta_root).record_outstanding_keys(
-        "daily_bars", [("600519.SH", days[1])], run_id="fetch", reason="source_unavailable"
-    )
+    publish_folders(cfg, "daily_bars", "instruments", "trading_calendar")
+    # The source answered 000001.SZ empty that day; no fetch answered 600519.SH.
+    record_cell_answers(cfg, "daily_bars", [(days[1].isoformat(), "000001.SZ")], run="fetch")
     assert _suspended_pairs(cfg).rows() == [("000001.SZ", days[1])]
     with pytest.raises(InputUnavailableError, match="no daily bars in the requested window"):
         derive_suspension_history(cfg, "derive", start=days[1], end=days[1])
 
 
-def test_monthly_repair_does_not_count_other_scopes_as_attempted(tmp_path):
-    from cnequity.cli.backfill_cmds import _settle_outstanding
-
-    cfg = _config(tmp_path)
-    root = cfg.curated_root / "daily_bars"
-    root.mkdir(parents=True)
-    _bars().write_parquet(root / "part.parquet")
-    state = StateStore(cfg.meta_root)
-    state.record_outstanding_keys(
-        "daily_bars",
-        [("000001.SZ", DAY), ("000001.SZ", date(2024, 5, 28))],
-        run_id="fetch",
-        reason="source_unavailable",
-    )
-    result = _settle_outstanding(
-        cfg, "daily_bars", attempted_scope=({"000001.SZ"}, "2024-06-01", "2024-06-30")
-    )
-    assert result["still_owed"] == 2
-    rows = {row["trade_date"]: row for row in state.get_outstanding_keys("daily_bars")}
-    assert rows[DAY.isoformat()]["attempts"] == 1
-    assert rows["2024-05-28"].get("attempts", 0) == 0
-
-
 def test_share_structure_change_blocks_adj_factors_publication(tmp_path):
     """The share-reform step reads share_structure, so publication must pin it."""
-    from cnequity.domain.contracts import contract_fingerprint, dataset_contract
-    from cnequity.steps.finalize import _capture_derive_inputs, _publish_derived_revision
+    from cnequity.steps.finalize import capture_derive_inputs
 
     cfg = _config(tmp_path)
-    root = cfg.curated_root / "share_structure"
-    root.mkdir(parents=True)
-    path = root / "part.parquet"
-    pl.DataFrame({"symbol": ["600000.SH"], "float_a_shares": [1.0]}).write_parquet(path)
-    inputs = _capture_derive_inputs(cfg, "adj_factors")
+
+    def shares(value: float) -> pl.DataFrame:
+        return pl.DataFrame(
+            {"symbol": ["600000.SH"], "change_date": [DAY], "float_a_shares": [value]}
+        )
+
+    publish_rows(cfg, "share_structure", shares(1.0))
+    inputs = capture_derive_inputs(cfg, "adj_factors")
     assert "share_structure" in inputs
-    pl.DataFrame({"symbol": ["600000.SH"], "float_a_shares": [2.0]}).write_parquet(path)
-    contract = dataset_contract("share_structure")
-    store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root)
-    store.commit(
-        "share_structure",
-        run_id="new-input",
-        changed_files=[path],
-        schema_version=contract["schema_version"],
-        contract_fingerprint=contract_fingerprint(contract),
-    )
-    target = cfg.derived_root / "adj_factors"
-    target.mkdir(parents=True)
-    _factor_frame().write_parquet(target / "part.parquet")
+    publish_rows(cfg, "share_structure", shares(2.0), run_id="new-input")
     with pytest.raises(InputUnavailableError, match="share_structure changed"):
-        _publish_derived_revision(cfg, "adj_factors", "derive", DAY, {}, input_revisions=inputs)
+        _derive_factors(cfg, inputs)
+    store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root)
     assert store.current_pointer("adj_factors") is None
 
 
@@ -626,3 +635,81 @@ def test_derive_publication_pins_the_inputs_each_derive_reads():
     assert DERIVE_INPUTS["option_greeks"] is option_greeks.INPUTS
     for name in RESAMPLED_MINUTE_DATASETS:
         assert DERIVE_INPUTS[name] is minute_resample.INPUTS
+
+
+def test_factor_append_separates_historical_bar_debt_from_active_gaps(tmp_path, monkeypatch):
+    from cnequity.derive.adj_factors import AdjFactorsResult
+    from cnequity.quality import planned_coverage
+    from cnequity.steps.finalize import capture_derive_inputs, scope_factor_inputs
+    from cnequity.storage.coverage import GAP_SAMPLE_LIMIT
+
+    cfg = _config(tmp_path)
+    _lake(cfg)
+    engine = JobEngine(cfg)
+    run = engine.manifest.start_run("daily:core")
+    earlier = DAY - timedelta(days=100)
+    days = {earlier - timedelta(days=i) for i in range(GAP_SAMPLE_LIMIT + 1)}
+    planned_coverage.record_cell_answers(
+        cfg,
+        "daily_bars",
+        [(d.isoformat(), "600000.SH") for d in days],
+        run="prior",
+        outcome="partial",
+    )
+    StagingWriter(cfg.staging_root).write_batch("daily_bars", run, "valid", _bars())
+    engine.run_step("compact", DAY, run, {})
+    store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root)
+    coverage = store.latest("daily_bars").metadata["coverage"]
+    assert coverage["status"] == "partial"
+    assert coverage["gaps"]["truncated"]
+    assert coverage["ledger_only_through"] == str(earlier)
+    covered(monkeypatch, "corporate_actions", DAY)
+    for mark, history, expected in [
+        (None, (), "partial"),
+        (earlier, (), "partial"),
+        (DAY, ("600000.SH",), "partial"),
+        (DAY, ("600519.SH",), "unknown"),
+    ]:
+        inputs = capture_derive_inputs(cfg, "adj_factors", trade_date=DAY)
+        result = AdjFactorsResult(1, 1, [], [], watermark=mark, history_symbols=frozenset(history))
+        scope_factor_inputs(cfg, inputs, result, DAY)
+        assert inputs["daily_bars"]["coverage_status"] == expected
+    receipt = _derive_factors(cfg, inputs)
+    assert receipt["publication_status"] == "published"
+    assert (
+        store.latest("adj_factors").metadata["input_revisions"]["daily_bars"][
+            "revision_coverage_status"
+        ]
+        == "partial"
+    )
+    assert planned_coverage.partial_days(cfg, "daily_bars") == days
+
+    monkeypatch.setattr(
+        planned_coverage,
+        "gap_keys",
+        lambda _cfg, name, day: [("920001.BJ", day)] if name == "daily_bars" else [],
+    )
+    active = capture_derive_inputs(cfg, "adj_factors", trade_date=DAY)
+    scope_factor_inputs(cfg, active, result, DAY)
+    assert active["daily_bars"]["coverage_status"] == "partial"
+    assert active["daily_bars"]["missing_keys"] == 1
+    assert active["daily_bars"]["sample_keys"] == [{"symbol": "920001.BJ", "trade_date": str(DAY)}]
+
+
+def test_current_partial_batch_is_not_excused_by_old_daily_bar_debt(tmp_path):
+    from cnequity.quality.planned_coverage import record_cell_answers
+
+    cfg = _config(tmp_path)
+    _lake(cfg)
+    engine = JobEngine(cfg)
+    run = engine.manifest.start_run("daily:core")
+    record_cell_answers(
+        cfg, "daily_bars", [("2001-01-03", "600000.SH")], run="past", outcome="partial"
+    )
+    engine.manifest.record_dataset_result(run, "daily_bars", "fetch", "degraded")
+    StagingWriter(cfg.staging_root).write_batch("daily_bars", run, "valid", _bars())
+    engine.run_step("compact", DAY, run, {})
+    coverage = (
+        RevisionStore(cfg.meta_root, cfg.curated_root).latest("daily_bars").metadata["coverage"]
+    )
+    assert coverage["status"] == "partial" and "ledger_only_through" not in coverage

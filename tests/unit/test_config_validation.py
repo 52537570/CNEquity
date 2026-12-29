@@ -26,7 +26,7 @@ def test_validate_config_rejects_unknown_group_step(tmp_path):
         data_root=tmp_path / "data",
         daily_waves=[WaveConfig(name="core", parallel=True, steps=["instruments"])],
         schedule_groups={
-            "capital": ScheduleGroup(at="16:30", steps=["not_a_dataset_step"]),
+            "capital": ScheduleGroup(steps=["not_a_dataset_step"]),
         },
     )
     errors = validate_config(cfg)
@@ -151,7 +151,7 @@ def test_example_config_validates(monkeypatch):
     # AkShare is retired — shipping a [sources.akshare] section would advertise
     # a source no adapter reads (issue #3).
     assert "akshare" not in cfg.sources
-    assert cfg.tdx_min_interval_ms == 100
+    assert cfg.tdx_min_interval_ms == 20
     assert cfg.tdx_lock_timeout_sec == 15.0
     # Every schedule group we ship must be defined and pass validation. This
     # replaced four per-group tests that each re-asserted validate_config == []
@@ -169,6 +169,8 @@ def test_example_config_validates(monkeypatch):
         # Ticks get their own group rather than a fourth step in `intraday`,
         # so enabling minute bars cannot drag transaction records along.
         "ticks",
+        # Publishes what `cne realtime record` spooled; [quote_snapshots] gates it.
+        "realtime",
         # Futures and options; every step is a no-op until [futures].enabled.
         "derivatives",
         # Weekly TDX catch-net for corporate actions the daily detection misses.
@@ -504,3 +506,19 @@ def test_ths_official_is_absent_by_default(tmp_path):
     cfg = load_config(str(_write_config(tmp_path, "")))
     assert cfg.ths_official_api_key is None
     assert "ths_official" not in cfg.sources
+
+
+def test_a_group_at_loads_and_is_flagged_once(tmp_path, caplog, monkeypatch):
+    from cnequity.config import loader
+
+    monkeypatch.setattr(loader, "_WARNED_RENAMES", set())
+    path = tmp_path / "cnequity.toml"
+    path.write_text(
+        '[job.daily.groups.core]\nat = "16:00"\nsteps = ["instruments"]\n'
+        '[job.daily.groups.capital]\nat = "17:00"\nsteps = ["margin_trading"]\n',
+        encoding="utf-8",
+    )
+    with caplog.at_level("WARNING", logger="cnequity.config.loader"):
+        cfg = load_config(path)
+    assert cfg.schedule_groups["core"].steps == ["instruments"]
+    assert sum("at no longer does anything" in r.message for r in caplog.records) == 1

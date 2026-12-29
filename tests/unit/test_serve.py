@@ -7,7 +7,9 @@ from datetime import date, datetime, timedelta, timezone
 import polars as pl
 import pytest
 from fastapi.testclient import TestClient
+from tests.catalog_seed import commit_tree, publish_rows
 
+from cnequity.meta_layout import lake_dir
 from cnequity.serve.app import create_app
 from cnequity.storage.stats import rebuild_stats
 
@@ -119,6 +121,10 @@ def lake(config, monkeypatch):
                 symbol="600519.SH",
                 report_period="2026Q1",
                 announce_date=date(2026, 4, 20),
+                # Written before schema v2: evidence follows the source.
+                consolidation=None,
+                vintage_kind=None,
+                evidence=None,
             )
         ],
     )
@@ -154,11 +160,109 @@ def test_health_counts_every_registered_dataset(client):
     assert body["rows"] == 7
 
 
+def test_sample_health_counts_only_datasets_the_profile_holds(lake):
+    from dataclasses import replace
+
+    from fastapi.testclient import TestClient
+
+    from cnequity.domain.datasets import DATASETS
+    from cnequity.serve.app import create_app
+
+    sample = replace(lake, lake_profile="sample")
+    client = TestClient(create_app(sample), base_url="http://127.0.0.1")
+    body = client.get("/api/health").json()
+    held = TestClient(create_app(lake), base_url="http://127.0.0.1").get("/api/datasets").json()
+    held_names = {row["dataset"] for row in held if row.get("has_data")}
+    assert body["datasets"] == len(held_names)
+    assert body["datasets"] < len(DATASETS)
+    assert {row["dataset"] for row in client.get("/api/heatmap").json()["rows"]} == held_names
+    assert sum(tier["datasets"] for tier in client.get("/api/tiers").json()) == len(held_names)
+
+
+def test_ops_recognizes_a_catalog_only_lake_and_an_external_writer(config):
+    from cnequity.serve.ops.routes import accept_data_root
+    from equitylake_core.lock import lake_mutation_lock
+
+    with TestClient(create_app(config, read_only=True), base_url="http://127.0.0.1") as client:
+        assert client.get("/api/ops").json()["occupancy"]["lake_empty"] is True
+        publish_rows(
+            config,
+            "daily_bars",
+            pl.DataFrame([_full_row("daily_bars", trade_date=FROZEN_TODAY, symbol="600519.SH")]),
+        )
+        assert not config.curated_root.exists()
+        assert accept_data_root(str(config.data_root))[1]
+        with lake_mutation_lock(lake_dir(config.meta_root)):
+            occupancy = client.get("/api/ops").json()["occupancy"]
+            assert occupancy["lake_empty"] is False
+            assert occupancy["lake_write_locked"] is True
+            assert occupancy["slot"] is None
+        assert client.get("/api/ops").json()["occupancy"]["lake_write_locked"] is False
+
+
+def test_recent_ops_coverage_finds_a_hole_before_the_latest_bar(config, monkeypatch):
+    from cnequity.quality.planned_coverage import SYNC_DAYS, record_cell_answers
+
+    end = FROZEN_TODAY
+    first, missing = end - timedelta(days=2), end - timedelta(days=1)
+    start = end - timedelta(days=SYNC_DAYS)
+    monkeypatch.setattr("cnequity.serve.lake.current_anchor", lambda config: end)
+    symbol = "600519.SH"
+    publish_rows(
+        config,
+        "instruments",
+        pl.DataFrame([_full_row("instruments", symbol=symbol, list_date=first, delist_date=None)]),
+    )
+    publish_rows(
+        config,
+        "trading_calendar",
+        pl.DataFrame(
+            [
+                _full_row("trading_calendar", trade_date=day, is_trading=first <= day)
+                for day in (start + timedelta(days=offset) for offset in range(SYNC_DAYS + 1))
+            ]
+        ),
+    )
+    publish_rows(
+        config,
+        "daily_bars",
+        pl.DataFrame([_full_row("daily_bars", trade_date=end, symbol=symbol)]),
+    )
+    publish_rows(
+        config,
+        "index_bars",
+        pl.DataFrame(
+            [_full_row("index_bars", trade_date=day, symbol="000001.SH") for day in (first, end)]
+        ),
+    )
+    record_cell_answers(config, "daily_bars", [(first.isoformat(), symbol)], run="empty")
+    rebuild_stats(config)
+    with TestClient(create_app(config, read_only=True), base_url="http://127.0.0.1") as client:
+        response = client.get("/api/coverage/recent")
+        detail = client.get("/api/datasets/index_bars")
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert report["start"] == start.isoformat()
+    assert report["end"] == end.isoformat()
+    rows = {row["dataset"]: row for row in report["datasets"]}
+    assert rows["daily_bars"] == {
+        "dataset": "daily_bars",
+        "counts": {"covered": 1, "empty": 1, "lost": 0, "gap": 1, "blocked": 0, "not_due": 0},
+        "gap_days": 1,
+        "first_gap": missing.isoformat(),
+        "last_gap": missing.isoformat(),
+    }
+    assert rows["index_bars"]["first_gap"] == missing.isoformat()
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["gaps"] == {"missing": [missing.isoformat()], "total": 1, "unit": "day"}
+
+
 def test_http_read_returns_a_replayable_receipt_for_the_exact_rows(lake):
     from cnequity.storage.revisions import RevisionStore
 
     files = sorted((lake.curated_root / "daily_bars").rglob("*.parquet"))
-    committed = RevisionStore(lake.meta_root, lake.curated_root).commit(
+    committed = commit_tree(
+        RevisionStore(lake.meta_root, lake.curated_root),
         "daily_bars",
         run_id="http-receipt-fixture",
         changed_files=files,
@@ -419,9 +523,12 @@ def test_every_snapshot_dataset_is_exempt_from_fault_gaps(client):
 
     rows = {r["dataset"]: r for r in client.get("/api/heatmap").json()["rows"]}
     for name, spec in DATASETS.items():
+        grain = spec.coverage.grain if spec.coverage is not None else None
         expected = (
             "cadence"
-            if spec.fetch_semantics == "snapshot" or spec.max_staleness_days > 1
+            if spec.fetch_semantics == "snapshot"
+            or spec.max_staleness_days > 1
+            or (grain is not None and grain not in {"session", "day"})
             else "fault"
         )
         assert rows[name]["gap_meaning"] == expected, name
@@ -576,6 +683,8 @@ def test_only_storage_review_and_confirmation_allow_post(client):
         ("/api/ops/settings/preview", "POST"),
         ("/api/ops/settings/apply", "POST"),
         ("/api/ops/sources/{source}/check-key", "POST"),
+        ("/api/ops/sources/{source}/key", "PUT"),
+        ("/api/ops/sources/{source}/key", "DELETE"),
         ("/api/setup/config", "POST"),
     }
 
@@ -982,8 +1091,8 @@ def test_a_run_whose_process_is_gone_reads_as_interrupted(config):
     orphaned.
     """
     from cnequity.orchestrator.manifest import Manifest
-    from cnequity.orchestrator.run_lock import run_lock
     from cnequity.serve.lake import LakeView
+    from equitylake_core.runs import run_lock
 
     manifest = Manifest(config.manifest_path)
     dead = manifest.start_run("daily:core")
@@ -1017,7 +1126,7 @@ def _stamp_run(path, run_id: str, started: str) -> None:
 
     with sqlite3.connect(path) as conn:
         conn.execute(
-            "UPDATE ingestion_runs SET started_at = ? WHERE run_id = ?",
+            "UPDATE runs SET started_at = ? WHERE run_id = ?",
             (started, run_id),
         )
 
@@ -1142,6 +1251,108 @@ def test_open_runs_omit_handled_and_outdated(config):
     assert history["total"] == 8
     assert history["failed_daily_groups"] is None
     assert init_id in {row["run_id"] for row in history["runs"]}
+
+
+def test_compacted_day_partitions_are_not_heatmap_gaps(tmp_path, monkeypatch):
+    """Compaction moves settled days into merged/; the overview must still see them."""
+    from datetime import datetime, timezone
+
+    from tests.catalog_seed import publish_rows
+
+    from cnequity.config import Config
+    from cnequity.storage import compaction
+    from cnequity.storage.compaction import compact_dataset
+    from cnequity.storage.stats import (
+        PARTITION_STATS_SCHEMA,
+        load_partition_stats,
+        partition_stats_path,
+    )
+    from equitylake_core.files import write_parquet_atomic
+
+    monkeypatch.setattr(compaction, "MIN_GROUP_FILES", 2)
+    monkeypatch.setattr("cnequity.serve.lake.current_anchor", lambda config: date(2024, 12, 19))
+    cfg = Config(
+        data_root=tmp_path / "lake",
+        minute_bars_enabled=True,
+        minute_bars_frequencies=["1m"],
+    )
+    old = [date(2024, 10, 8), date(2024, 10, 9), date(2024, 10, 10)]
+    recent = [date(2024, 12, 18), date(2024, 12, 19)]
+    fetched = datetime(2024, 12, 19, 8, 0, tzinfo=timezone.utc)
+    publish_rows(
+        cfg,
+        "trading_calendar",
+        pl.DataFrame(
+            [
+                {
+                    "trade_date": day,
+                    "is_trading": True,
+                    "source": "exchange_calendar",
+                    "data_version": "v1",
+                    "fetched_at": fetched,
+                }
+                for day in old + recent
+            ]
+        ),
+    )
+    publish_rows(
+        cfg,
+        "minute_bars",
+        pl.DataFrame(
+            [
+                _full_row(
+                    "minute_bars",
+                    symbol="600519.SH",
+                    trade_date=day,
+                    bar_time=datetime(day.year, day.month, day.day, 9, 31),
+                    frequency="1m",
+                )
+                for day in old + recent
+            ]
+        ),
+    )
+    compact_dataset(cfg, "minute_bars", apply=True, today=date(2024, 12, 20))
+    rebuild_stats(cfg)
+
+    client = TestClient(create_app(cfg, read_only=True), base_url="http://127.0.0.1")
+    heat = client.get("/api/heatmap", params={"days": 90}).json()
+    row = next(item for item in heat["rows"] if item["dataset"] == "minute_bars")
+    covered = {day for day, cell in zip(heat["days"], row["cells"], strict=True) if cell == "#"}
+    assert {day.isoformat() for day in old + recent} <= covered
+    assert client.get("/api/datasets/minute_bars").json()["gaps"]["total"] == 0
+
+    # Lakes compacted before this fix still have stats that omit merged days.
+    stats = load_partition_stats(cfg)
+    recent_labels = {day.isoformat() for day in recent}
+    kept = stats.filter(
+        (pl.col("dataset") != "minute_bars") | pl.col("partition").is_in(list(recent_labels))
+    )
+    stale = pl.DataFrame(
+        [
+            {
+                "dataset": "minute_bars",
+                "partition": None,
+                "granularity": None,
+                "period_start": None,
+                "period_end": None,
+                "row_count": 3,
+                "file_count": 1,
+                "bytes": 1,
+            }
+        ],
+        schema=PARTITION_STATS_SCHEMA,
+    )
+    write_parquet_atomic(
+        partition_stats_path(cfg), pl.concat([kept, stale], how="vertical_relaxed")
+    )
+    stale_client = TestClient(create_app(cfg, read_only=True), base_url="http://127.0.0.1")
+    stale_heat = stale_client.get("/api/heatmap", params={"days": 90}).json()
+    stale_row = next(item for item in stale_heat["rows"] if item["dataset"] == "minute_bars")
+    stale_covered = {
+        day for day, cell in zip(stale_heat["days"], stale_row["cells"], strict=True) if cell == "#"
+    }
+    assert {day.isoformat() for day in old} <= stale_covered
+    assert stale_client.get("/api/datasets/minute_bars").json()["gaps"]["total"] == 0
 
 
 def test_daily_bar_gaps_start_at_the_history_floor(lake, config, monkeypatch):

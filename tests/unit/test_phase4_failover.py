@@ -196,46 +196,71 @@ def test_read_latest_uses_logical_time_after_directory_restore(tmp_path):
     assert out["close"][0] == 1900.0
 
 
-def test_clean_source_snapshots_keeps_newest_and_recent(tmp_path):
-    meta = tmp_path / "meta"
-    store = SnapshotStore(meta)
-    store.write(
-        "daily_bars",
-        _bars_df("600519.SH", 1800.0),
-        source="eastmoney",
-        data_version="v1",
-        run_id="run-stale",
-        trade_date=date(2024, 6, 1),
-    )
-    store.write(
-        "daily_bars",
-        _bars_df("600519.SH", 1900.0),
-        source="eastmoney",
-        data_version="v1",
-        run_id="run-fresh",
-        trade_date=date(2024, 6, 28),
-    )
-    stale = (
+def _age_snapshot_run(meta, run_id: str, days: int = 30) -> Path:
+    run = (
         meta
         / "source_snapshots"
         / "daily_bars"
         / "source=eastmoney"
         / "data_version=v1"
-        / "run_id=run-stale"
+        / f"run_id={run_id}"
     )
-    old_ts = (datetime.now(timezone.utc) - timedelta(days=30)).timestamp()
-    metadata = stale / "_snapshot.json"
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=days)).timestamp()
+    metadata = run / "_snapshot.json"
     payload = json.loads(metadata.read_text(encoding="utf-8"))
     payload["updated_at"] = datetime.fromtimestamp(old_ts, timezone.utc).isoformat()
     metadata.write_text(json.dumps(payload), encoding="utf-8")
-    for path in [stale, *stale.rglob("*")]:
+    for path in [run, *run.rglob("*")]:
         os.utime(path, (old_ts, old_ts))
+    return run
+
+
+def test_clean_source_snapshots_removes_only_runs_a_newer_run_repeats(tmp_path):
+    meta = tmp_path / "meta"
+    store = SnapshotStore(meta)
+    session = date(2024, 6, 28)
+    for run_id, fetched in (("run-repeated", "06-28"), ("run-fresh", "06-29")):
+        store.write(
+            "daily_bars",
+            _bars_df("600519.SH", 1900.0).with_columns(
+                fetched_at=pl.lit(f"2024-{fetched}T00:00:00+00:00")
+            ),
+            source="eastmoney",
+            data_version="v1",
+            run_id=run_id,
+            trade_date=session,
+        )
+    # A later fetch time alone does not make a reading new.
+    repeated = _age_snapshot_run(meta, "run-repeated")
 
     result = clean_source_snapshots(meta, retention_days=14, dry_run=False)
-    assert any("run-stale" in p for p in result.removed_run_dirs)
+    assert any("run-repeated" in p for p in result.removed_run_dirs)
     assert any("run-fresh" in p for p in result.kept_run_dirs)
-    assert not stale.exists()
+    assert not repeated.exists()
     assert store.read_latest("daily_bars", source="eastmoney")["close"][0] == 1900.0
+
+
+def test_clean_source_snapshots_keeps_a_reading_no_newer_run_repeats(tmp_path):
+    """Some readings cannot be fetched again: age alone never deletes one."""
+    meta = tmp_path / "meta"
+    store = SnapshotStore(meta)
+    for run_id, close, day in (
+        ("run-stale", 1800.0, date(2024, 6, 1)),
+        ("run-fresh", 1900.0, date(2024, 6, 28)),
+    ):
+        store.write(
+            "daily_bars",
+            _bars_df("600519.SH", close),
+            source="eastmoney",
+            data_version="v1",
+            run_id=run_id,
+            trade_date=day,
+        )
+    stale = _age_snapshot_run(meta, "run-stale")
+
+    result = clean_source_snapshots(meta, retention_days=14, dry_run=False)
+    assert result.removed_run_dirs == []
+    assert stale.exists()
 
 
 def test_source_diff_detects_price_drift(tmp_path):
@@ -444,3 +469,120 @@ def test_source_diff_reports_primary_coverage_gap(tmp_path):
     assert finding["backup_unique_keys"] == 2
     assert finding["overlap_unique_keys"] == 1
     assert finding["missing_primary_keys"] == 1
+
+
+def test_sub_lot_volume_differences_are_not_drift():
+    """TDX quotes count lots and Sina shares: a small fund's remainder is not drift."""
+    from cnequity.quality.source_diff import _compare_numeric_fields
+
+    joined = pl.DataFrame(
+        {
+            "symbol": ["160618.SZ", "160806.SZ", "600519.SH"],
+            "trade_date": [date(2026, 11, 24)] * 3,
+            "volume": [1800, 5100, 4_000_000],
+            "volume_backup": [1841, 5175, 4_292_405],
+            "close": [1.628, 1.749, 1460.0],
+            "close_backup": [1.628, 1.749, 1460.0],
+        }
+    )
+    findings = _compare_numeric_fields(
+        joined,
+        ["close", "volume"],
+        pk=["symbol", "trade_date"],
+        tolerance_bps=10,
+        dataset="daily_bars",
+        primary_source="tdx_protocol",
+        backup_source="sina",
+    )
+    # The two funds differ by 41 and 75 shares (over 10 bps, under a lot);
+    # a truncated capture's missing 292,405 shares still counts.
+    assert [(f["symbol"], f["field"]) for f in findings] == [("600519.SH", "volume")]
+
+
+def test_source_diff_compares_the_whole_session_not_the_newest_run(tmp_path):
+    day = date(2024, 6, 28)
+    root = tmp_path / "data"
+    curated = root / "curated" / "daily_bars" / f"trade_date={day.isoformat()}"
+    curated.mkdir(parents=True)
+    pl.concat([_bars_df("600519.SH", 1800.0), _bars_df("000001.SZ", 100.0)]).with_columns(
+        source=pl.lit("tdx_protocol")
+    ).write_parquet(curated / "part-0.parquet")
+    store = SnapshotStore(root / "meta")
+    # The session's capture, then a later repair run of one symbol.
+    for run_id, frame, fetched in (
+        ("full", pl.concat([_bars_df("600519.SH", 1802.0), _bars_df("000001.SZ", 100.0)]), "08:00"),
+        ("repair", _bars_df("000001.SZ", 100.0), "09:00"),
+    ):
+        store.write(
+            "daily_bars",
+            frame.with_columns(fetched_at=pl.lit(f"2024-06-28T{fetched}:00+00:00")),
+            source="eastmoney",
+            data_version="v1",
+            run_id=run_id,
+            trade_date=day,
+        )
+    cfg = Config(
+        data_root=root,
+        failover_enabled=True,
+        failover_datasets=[
+            FailoverDatasetSpec(
+                name="daily_bars",
+                primary="tdx_protocol",
+                backup="eastmoney",
+                compare_fields=["close"],
+                price_tolerance_bps=10.0,
+            )
+        ],
+    )
+
+    diffs = diff_dataset(cfg, cfg.failover_datasets[0], trade_date=day)
+
+    assert [d["symbol"] for d in diffs if d.get("check") == "price_drift"] == ["600519.SH"]
+
+
+def test_sina_session_checks_all_primary_routes_and_requires_evidence_for_halts(tmp_path):
+    day = date(2024, 6, 28)
+    spec = FailoverDatasetSpec(
+        name="daily_bars",
+        primary="tdx_protocol",
+        backup="sina",
+        compare_fields=["close"],
+        price_tolerance_bps=10.0,
+        snapshot_cadence="daily",
+    )
+    cfg = Config(data_root=tmp_path, failover_enabled=True, failover_datasets=[spec])
+    symbols = ["600519.SH", "600520.SH", "920001.BJ", "510001.SH", "600010.SH", "600011.SH"]
+    routes = ["tdx_protocol_quote", "exchange", "bse", "tdx_protocol", "tdx_protocol", "sina"]
+    bars = pl.concat([_bars_df(symbol, 100.0, day) for symbol in symbols]).with_columns(
+        pl.Series("source", routes),
+        pl.when(pl.col("symbol") == symbols[4]).then(0).otherwise(pl.col("volume")).alias("volume"),
+    )
+    root = tmp_path / "curated" / "daily_bars" / f"trade_date={day}"
+    root.mkdir(parents=True)
+    bars.write_parquet(root / "part.parquet")
+    backup = pl.concat(
+        [_bars_df(symbol, 110.0 if symbol == symbols[2] else 100.0, day) for symbol in symbols[:4]]
+    )
+    SnapshotStore(cfg.meta_root).write(
+        "daily_bars", backup, source="sina", data_version="v2", run_id="run", trade_date=day
+    )
+    diffs = diff_dataset(cfg, spec, trade_date=day)
+    coverage = next(d for d in diffs if d["check"] == "backup_coverage_gap")
+    assert coverage["overlap_unique_keys"] == 4 and coverage["missing_backup_keys"] == 1
+    assert next(d for d in diffs if d["check"] == "price_drift")["primary_source"] == "bse"
+    status = tmp_path / "curated" / "trading_status" / f"trade_date={day}"
+    status.mkdir(parents=True)
+    for source, expected_gap in [("derived_bar_gap", True), ("exchange", False)]:
+        pl.DataFrame(
+            {
+                "symbol": [symbols[4]],
+                "trade_date": [day],
+                "status": ["suspended"],
+                "is_trading": [False],
+                "source": [source],
+                "fetched_at": [datetime(2024, 6, 28, 8, tzinfo=timezone.utc)],
+            }
+        ).write_parquet(status / "part.parquet")
+        diffs = diff_dataset(cfg, spec, trade_date=day)
+        assert any(d["check"] == "backup_coverage_gap" for d in diffs) is expected_gap
+        assert any(d["check"] == "price_drift" for d in diffs)

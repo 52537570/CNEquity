@@ -30,10 +30,8 @@ def test_every_registered_dataset_has_machine_readable_contract_fields():
     assert validate_contract() == []
     for name, record in contract["datasets"].items():
         assert record["schema_version"] >= 1
-        assert record["contract_level"]
         assert record["pit_grade"] in {"none", "strict", "partial"}
         assert "availability_col" in record
-        assert "compatibility" in record
         assert "unit_contract" in record
         assert record["schema"] == record["columns"]
         assert record["primary_key"] == record["primary_keys"]
@@ -152,6 +150,20 @@ def test_show_out_writes_a_single_dataset_record(tmp_path):
     assert "fingerprint" not in written
 
 
+def pending_migrations(root: Path, version: str) -> list[list[str]]:
+    """``["datasets", name]`` for each migration note of a version after *version*."""
+
+    def parsed(text: str) -> tuple[int, ...]:
+        return tuple(int(part) for part in text.split("."))
+
+    return [
+        ["datasets", note.stem]
+        for folder in (root / "contracts" / "migrations").iterdir()
+        if folder.is_dir() and parsed(folder.name) > parsed(version)
+        for note in folder.glob("*.md")
+    ]
+
+
 def test_current_release_contract_is_versioned_and_packaged():
     """The release cannot drift from the registry or omit its contract artifact."""
 
@@ -162,7 +174,13 @@ def test_current_release_contract_is_versioned_and_packaged():
 
     assert contract_path.is_file(), f"missing release contract: {contract_path}"
     document = json.loads(contract_path.read_text(encoding="utf-8"))
-    assert validate_contract(contract_path, against_registry=True) == []
+    # Between releases a dataset may move past this contract, but only with a
+    # migration note for a later version; the release then writes its contract.
+    assert [
+        error
+        for error in validate_contract(contract_path, against_registry=True)
+        if error.split(":", 1)[0].split(".")[:2] not in pending_migrations(root, version)
+    ] == []
     assert document["fingerprint"] == contract_fingerprint(document)
 
     # The wheel carries this release's contract only; history stays in the repo.
@@ -170,20 +188,29 @@ def test_current_release_contract_is_versioned_and_packaged():
     assert data_files["share/cnequity/contracts"] == [f"contracts/v{version}.json"]
 
 
-def test_data_contract_fingerprint_ignores_source_order_but_not_columns():
-    from cnequity.domain.contracts import (
-        OPERATIONAL_CONTRACT_FIELDS,
-        contract_fingerprint,
-        data_contract_fingerprint,
-        dataset_contract,
-    )
+def test_data_contract_fingerprint_follows_the_rows_not_how_they_are_fetched(monkeypatch):
+    from dataclasses import replace
 
-    record = dataset_contract("trading_status")
-    swapped = dict(
-        record, primary_source=record["backup_source"], backup_source=record["primary_source"]
+    from cnequity.domain import contracts
+    from cnequity.domain.datasets import DATASETS
+
+    shape = contracts.data_contract_fingerprint("trading_status")
+    everything = contracts.data_contract_fingerprint()
+    full = contracts.contract_fingerprint("trading_status")
+    spec = DATASETS["trading_status"]
+    fetched_elsewhere = replace(
+        spec,
+        sources=replace(spec.sources, primary_source="elsewhere"),
+        max_staleness_days=spec.max_staleness_days + 3,
+        backfill=replace(spec.backfill, backfill_chunk_days=7),
     )
-    strip = lambda r: {k: v for k, v in r.items() if k not in OPERATIONAL_CONTRACT_FIELDS}  # noqa: E731
-    assert contract_fingerprint(swapped) != contract_fingerprint(record)
-    assert contract_fingerprint(strip(swapped)) == data_contract_fingerprint("trading_status")
-    renamed = dict(strip(record), columns=[*record["columns"], "extra"])
-    assert contract_fingerprint(renamed) != data_contract_fingerprint("trading_status")
+    monkeypatch.setitem(DATASETS, "trading_status", fetched_elsewhere)
+    assert contracts.contract_fingerprint("trading_status") != full
+    assert contracts.data_contract_fingerprint("trading_status") == shape
+    assert contracts.data_contract_fingerprint() == everything
+
+    monkeypatch.setitem(
+        DATASETS, "trading_status", replace(spec, schema_version=spec.schema_version + 1)
+    )
+    assert contracts.data_contract_fingerprint("trading_status") != shape
+    assert contracts.data_contract_fingerprint() != everything

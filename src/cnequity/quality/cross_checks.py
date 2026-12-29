@@ -19,25 +19,25 @@ from datetime import date, timedelta
 
 import polars as pl
 
-from cnequity.adapters.eastmoney.corporate_actions import EASTMONEY_BACKFILL_FLOOR
-from cnequity.adapters.exchange.st_lists import is_st_name
 from cnequity.config import Config
+from cnequity.datasets.corporate_actions.eastmoney import EASTMONEY_BACKFILL_FLOOR
+from cnequity.datasets.trading_status.exchange_names import is_st_name
 from cnequity.domain.action_sessions import effective_session
-from cnequity.domain.canonical import dedupe_by_primary_key, dedupe_lazy_by_primary_key
+from cnequity.domain.canonical import dedupe_by_primary_key
 from cnequity.domain.holidays_cn import session_expr
+from cnequity.domain.market_time import SHANGHAI_ZONE
 from cnequity.domain.symbols import parse_symbol
-from cnequity.domain.trading_status import not_trading_expr, risk_warning_expr
+from cnequity.domain.trading_status import not_trading_expr, risk_warning_value_expr
 from cnequity.quality.ex_events import (
     EX_EVENT_LOOKBACK_SESSIONS,
     recent_sessions,
     unexplained_factor_steps,
 )
 from cnequity.query.parquet_scan import (
-    dataset_has_parquet,
-    list_partitions,
-    scan_parquet_root,
+    dataset_partitions,
+    has_dataset,
+    scan_dataset,
 )
-from cnequity.storage.locator import logical_root
 
 _SAMPLE = 8
 # Flag when valuation covers less than this share of symbols with bars that day.
@@ -103,19 +103,16 @@ def _traded_bars(bars: pl.LazyFrame) -> pl.LazyFrame:
     return bars
 
 
-def _canonical_traded_bars(bars: pl.LazyFrame) -> pl.LazyFrame:
-    """Canonicalize daily-bar identity before applying traded-row semantics."""
-    return _traded_bars(dedupe_lazy_by_primary_key(bars, "daily_bars"))
-
-
 def _trading_days(config: Config, trade_date: date) -> set[date]:
-    cal_root = config.curated_root / "trading_calendar"
-    if not dataset_has_parquet(cal_root):
+    if not has_dataset(config, "trading_calendar"):
         return set()
     cal = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(cal_root, partition_col="trade_date", end=trade_date),
+        scan_dataset(
+            config,
             "trading_calendar",
+            partition_col="trade_date",
+            end=trade_date,
+            canonical="trading_calendar",
         )
         .filter(session_expr())
         .select("trade_date")
@@ -128,16 +125,14 @@ def _trading_days(config: Config, trade_date: date) -> set[date]:
 def daily_bars_calendar_findings(config: Config, trade_date: date) -> list[dict]:
     """Reconcile market-wide daily_bars trade dates against the calendar."""
     findings: list[dict] = []
-    bars_root = config.curated_root / "daily_bars"
-    if not dataset_has_parquet(bars_root):
+    if not has_dataset(config, "daily_bars"):
         return findings
     trading_days = _trading_days(config, trade_date)
     if not trading_days:
         return findings
 
-    bars = dedupe_lazy_by_primary_key(
-        scan_parquet_root(bars_root, partition_col="trade_date", end=trade_date),
-        "daily_bars",
+    bars = scan_dataset(
+        config, "daily_bars", partition_col="trade_date", end=trade_date, canonical="daily_bars"
     )
     # Aggregate both calendar signals in one streaming pass. The old code
     # collected the same historical daily_bars scan twice (all rows, then
@@ -222,16 +217,16 @@ def trading_calendar_horizon_findings(config: Config, trade_date: date) -> list[
     The table's end is the seed's last covered date, not its last closure: the
     final holiday of a year is followed by weekdays that are real sessions.
     """
-    from cnequity.adapters.calendar.exchange_calendar import calendar_seed_end
+    from cnequity.datasets.trading_calendar.exchange_calendar import calendar_coverage_end
     from cnequity.domain.holidays_cn import CLOSED_DATES
 
-    cal_root = config.curated_root / "trading_calendar"
-    if not dataset_has_parquet(cal_root) or not CLOSED_DATES:
+    if not has_dataset(config, "trading_calendar") or not CLOSED_DATES:
         return []
-    table_end = calendar_seed_end()
+    # The holiday table, extended by whatever SZSE has published after it.
+    table_end = calendar_coverage_end(config.meta_root)
 
     written = (
-        dedupe_lazy_by_primary_key(scan_parquet_root(cal_root), "trading_calendar")
+        scan_dataset(config, "trading_calendar", canonical="trading_calendar")
         .filter(session_expr())
         .select(pl.col("trade_date").max().alias("last"))
         .collect(engine="streaming")
@@ -250,8 +245,8 @@ def trading_calendar_horizon_findings(config: Config, trade_date: date) -> list[
             "message": (
                 f"calendar marks trading days through {last_written.isoformat()} but the "
                 f"bundled holiday table ends {table_end.isoformat()}; dates past it only "
-                "drop weekends, so public holidays are marked as sessions — refresh "
-                "domain/holidays_cn.py and the seed CSV"
+                "drop weekends, so public holidays are marked as sessions — add the "
+                "next year's official schedule to domain/holidays_cn.py"
             ),
             "calendar_last_trading_day": last_written.isoformat(),
             "holiday_table_end": table_end.isoformat(),
@@ -260,24 +255,73 @@ def trading_calendar_horizon_findings(config: Config, trade_date: date) -> list[
     ]
 
 
+def trading_calendar_official_findings(config: Config) -> list[dict]:
+    """The holiday table against SZSE's own calendar, day by day.
+
+    The table decides inside its years, so a wrong entry there is silent: bars
+    on a day it wrongly closes are dropped on write and can never show up as
+    an orphan. SZSE's published months are the independent answer; any day
+    they disagree on needs a person to check the official notice.
+    """
+    from cnequity.datasets.trading_calendar.exchange_calendar import load_official_calendar
+    from cnequity.domain.holidays_cn import (
+        HOLIDAY_TABLE_END,
+        HOLIDAY_TABLE_START,
+        exchange_may_open,
+    )
+
+    official = load_official_calendar(config.meta_root)
+    disagree = sorted(
+        day
+        for day, is_session in official.items()
+        if HOLIDAY_TABLE_START <= day <= HOLIDAY_TABLE_END and exchange_may_open(day) != is_session
+    )
+    if not disagree:
+        return []
+    sample = disagree[:_SAMPLE]
+    return [
+        {
+            "dataset": "trading_calendar",
+            "severity": "error",
+            "check": "trading_calendar_disagrees_with_szse",
+            "message": (
+                f"{len(disagree)} day(s) where domain/holidays_cn.py and SZSE's published "
+                f"calendar disagree (e.g. {', '.join(d.isoformat() for d in sample)}); "
+                "check the official holiday notice and correct the table"
+            ),
+            "disagree_count": len(disagree),
+            "disagree_sample": [
+                {"date": d.isoformat(), "szse_is_trading": official[d]} for d in sample
+            ],
+        }
+    ]
+
+
 def valuation_day_coverage_ratio(config: Config, trade_date: date) -> float | None:
     """``|valuation ∩ bars| / |bars|`` on *trade_date*, or None if either side empty."""
-    val_root = config.curated_root / "valuation_metrics"
-    bars_root = config.curated_root / "daily_bars"
-    if not dataset_has_parquet(val_root) or not dataset_has_parquet(bars_root):
+    if not has_dataset(config, "valuation_metrics") or not has_dataset(config, "daily_bars"):
         return None
     val_syms = set(
-        scan_parquet_root(val_root, partition_col="trade_date", start=trade_date, end=trade_date)
+        scan_dataset(
+            config,
+            "valuation_metrics",
+            partition_col="trade_date",
+            start=trade_date,
+            end=trade_date,
+        )
         .select("symbol")
         .unique()
         .collect()["symbol"]
         .to_list()
     )
     bars_syms = set(
-        _canonical_traded_bars(
-            scan_parquet_root(
-                bars_root, partition_col="trade_date", start=trade_date, end=trade_date
-            )
+        scan_dataset(
+            config,
+            "daily_bars",
+            partition_col="trade_date",
+            start=trade_date,
+            end=trade_date,
+            traded_only=True,
         )
         .select("symbol")
         .unique()
@@ -299,17 +343,16 @@ def last_dense_valuation_date(
     Walks partitions newest→oldest so a sparse tip (partial baostock refill)
     cannot pin the watermark or history-end past a complete EastMoney day.
     """
-    from cnequity.query.parquet_scan import list_partitions
+    from cnequity.query.parquet_scan import dataset_loose_files, dataset_partitions
 
-    val_root = config.curated_root / "valuation_metrics"
-    if not dataset_has_parquet(val_root):
+    if not has_dataset(config, "valuation_metrics"):
         return None
-    parts = list_partitions(val_root, "trade_date")
+    parts = dataset_partitions(config, "valuation_metrics", "trade_date")
     # A partially migrated valuation root can still contain loose legacy
     # parquet beside partition directories. The normal reader includes those
     # rows, so the dense-tip gate must include their dates too; otherwise a
     # complete legacy tip is mistaken for an older watermark.
-    root_files = sorted(val_root.glob("*.parquet"))
+    root_files = dataset_loose_files(config, "valuation_metrics")
     candidate_dates: set[date] = set()
     if parts and all(part.start == part.end for part in parts) and not root_files:
         candidate_dates = {part.end for part in parts}
@@ -318,7 +361,7 @@ def last_dense_valuation_date(
         # may contain rows only through its middle, and the directory's last
         # calendar day has no valuation rows to measure.
         candidate_dates.update(
-            scan_parquet_root(val_root, partition_col="trade_date")
+            scan_dataset(config, "valuation_metrics", partition_col="trade_date")
             .select("trade_date")
             .drop_nulls()
             .unique()
@@ -343,11 +386,10 @@ def last_complete_em_valuation_tip(
     Baostock history must not write past this — those tip dates belong to the
     daily EastMoney snapshot. Returns None when no complete EM day exists yet.
     """
-    val_root = config.curated_root / "valuation_metrics"
-    if not dataset_has_parquet(val_root):
+    if not has_dataset(config, "valuation_metrics"):
         return None
     em_days = (
-        scan_parquet_root(val_root, partition_col="trade_date")
+        scan_dataset(config, "valuation_metrics", partition_col="trade_date")
         # datacenter's RPT_VALUEANALYSIS_DET is EastMoney's own copy of the
         # same session (the push2 fallback), so its days count as EM days.
         .filter(pl.col("source").is_in(["eastmoney", "eastmoney_datacenter"]))
@@ -385,17 +427,15 @@ def _unique_symbols_and_dates(lf: pl.LazyFrame) -> tuple[set[str], set[date]]:
 def valuation_bars_coverage_findings(config: Config, trade_date: date) -> list[dict]:
     """valuation_metrics vs daily_bars: orphan symbols + one-day coverage ratio."""
     findings: list[dict] = []
-    val_root = config.curated_root / "valuation_metrics"
-    bars_root = config.curated_root / "daily_bars"
-    if not dataset_has_parquet(val_root) or not dataset_has_parquet(bars_root):
+    if not has_dataset(config, "valuation_metrics") or not has_dataset(config, "daily_bars"):
         return findings
 
     val_syms_all, val_dates = _unique_symbols_and_dates(
-        scan_parquet_root(val_root, partition_col="trade_date", end=trade_date)
+        scan_dataset(config, "valuation_metrics", partition_col="trade_date", end=trade_date)
     )
     bars_syms_all, bars_dates = _unique_symbols_and_dates(
-        _canonical_traded_bars(
-            scan_parquet_root(bars_root, partition_col="trade_date", end=trade_date)
+        scan_dataset(
+            config, "daily_bars", partition_col="trade_date", end=trade_date, traded_only=True
         )
     )
     if not val_syms_all or not bars_syms_all:
@@ -436,15 +476,22 @@ def valuation_bars_coverage_findings(config: Config, trade_date: date) -> list[d
 
     anchor = max(shared)
     val_syms = set(
-        scan_parquet_root(val_root, partition_col="trade_date", start=anchor, end=anchor)
+        scan_dataset(
+            config, "valuation_metrics", partition_col="trade_date", start=anchor, end=anchor
+        )
         .select("symbol")
         .unique()
         .collect()["symbol"]
         .to_list()
     )
     bars_syms = set(
-        _canonical_traded_bars(
-            scan_parquet_root(bars_root, partition_col="trade_date", start=anchor, end=anchor)
+        scan_dataset(
+            config,
+            "daily_bars",
+            partition_col="trade_date",
+            start=anchor,
+            end=anchor,
+            traded_only=True,
         )
         .select("symbol")
         .unique()
@@ -491,11 +538,9 @@ def _adjusted_returns(
     time and carry only each symbol's last joined row across the boundary;
     retain only rows that can enter either reconciliation bucket.
     """
-    bars_root = config.curated_root / "daily_bars"
-    af_root = config.derived_root / "adj_factors"
-    if not dataset_has_parquet(bars_root) or not dataset_has_parquet(af_root):
+    if not has_dataset(config, "daily_bars") or not has_dataset(config, "adj_factors"):
         return None
-    bar_parts = list_partitions(bars_root, "trade_date")
+    bar_parts = dataset_partitions(config, "daily_bars", "trade_date")
     if not bar_parts:
         return None
     first_date = bar_parts[0].start
@@ -527,14 +572,13 @@ def _adjusted_returns(
         chunk_end = min(last_date, date(year, 12, 31))
         bars = (
             _traded_bars(
-                dedupe_lazy_by_primary_key(
-                    scan_parquet_root(
-                        bars_root,
-                        partition_col="trade_date",
-                        start=chunk_start,
-                        end=chunk_end,
-                    ),
+                scan_dataset(
+                    config,
                     "daily_bars",
+                    partition_col="trade_date",
+                    start=chunk_start,
+                    end=chunk_end,
+                    canonical="daily_bars",
                 )
             )
             .select("symbol", "trade_date", "close")
@@ -543,14 +587,13 @@ def _adjusted_returns(
         if bars.is_empty():
             continue
         factors = (
-            dedupe_lazy_by_primary_key(
-                scan_parquet_root(
-                    af_root,
-                    partition_col="trade_date",
-                    start=chunk_start,
-                    end=chunk_end,
-                ),
+            scan_dataset(
+                config,
                 "adj_factors",
+                partition_col="trade_date",
+                start=chunk_start,
+                end=chunk_end,
+                canonical="adj_factors",
             )
             .filter(pl.col("adjust_type") == "hfq")
             .select("symbol", "trade_date", "factor")
@@ -651,15 +694,11 @@ def _structural_adjustments(
     config: Config, trade_date: date, *, symbols: list[str]
 ) -> pl.DataFrame | None:
     """Return share-count restructurings that can explain an ex-price move."""
-    root = config.curated_root / "share_structure"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "share_structure"):
         return None
     structure = (
-        scan_parquet_root(
-            root,
-            partition_col="change_date",
-            end=trade_date,
-            symbols=symbols,
+        scan_dataset(
+            config, "share_structure", partition_col="change_date", end=trade_date, symbols=symbols
         )
         .select("symbol", "change_date", "change_reason")
         .filter(pl.col("change_reason").fill_null("").str.contains(_STRUCTURAL_ADJUSTMENT_RE))
@@ -672,13 +711,15 @@ def _structural_adjustments(
 
 def _trading_day_successors(config: Config, trade_date: date) -> pl.DataFrame | None:
     """[prev_trade_date, next_td]. None if calendar missing (then no adjacency filter)."""
-    cal_root = config.curated_root / "trading_calendar"
-    if not dataset_has_parquet(cal_root):
+    if not has_dataset(config, "trading_calendar"):
         return None
     cal = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(cal_root, partition_col="trade_date", end=trade_date),
+        scan_dataset(
+            config,
             "trading_calendar",
+            partition_col="trade_date",
+            end=trade_date,
+            canonical="trading_calendar",
         )
         .filter(pl.col("is_trading"))
         .select("trade_date")
@@ -704,15 +745,12 @@ def adj_factor_coverage_findings(config: Config, trade_date: date) -> list[dict]
     (``stock``, ``etf``): stocks and ETFs/LOFs both carry Sina hfq factor
     series, so a missing factor is a real coverage gap for either.
     """
-    bars_root = config.curated_root / "daily_bars"
-    fac_root = config.derived_root / "adj_factors"
-    inst_root = config.curated_root / "instruments"
-    if not (dataset_has_parquet(bars_root) and dataset_has_parquet(fac_root)):
+    if not (has_dataset(config, "daily_bars") and has_dataset(config, "adj_factors")):
         return []
-    if not dataset_has_parquet(inst_root):
+    if not has_dataset(config, "instruments"):
         return []
 
-    instruments = dedupe_lazy_by_primary_key(scan_parquet_root(inst_root), "instruments").collect(
+    instruments = scan_dataset(config, "instruments", canonical="instruments").collect(
         engine="streaming"
     )
     if "asset_type" not in instruments.columns:
@@ -723,13 +761,13 @@ def adj_factor_coverage_findings(config: Config, trade_date: date) -> list[dict]
     if not priced_assets:
         return []
 
-    bar_dates = _canonical_traded_bars(
-        scan_parquet_root(
-            bars_root,
-            partition_col="trade_date",
-            end=trade_date,
-            symbols=sorted(priced_assets),
-        )
+    bar_dates = scan_dataset(
+        config,
+        "daily_bars",
+        partition_col="trade_date",
+        end=trade_date,
+        symbols=sorted(priced_assets),
+        traded_only=True,
     ).select("symbol", "trade_date")
     bar_summary = (
         bar_dates.group_by("symbol")
@@ -742,14 +780,13 @@ def adj_factor_coverage_findings(config: Config, trade_date: date) -> list[dict]
     )
     if bar_summary.is_empty():
         return []
-    factor_rows = dedupe_lazy_by_primary_key(
-        scan_parquet_root(
-            fac_root,
-            partition_col="trade_date",
-            end=trade_date,
-            symbols=sorted(priced_assets),
-        ),
+    factor_rows = scan_dataset(
+        config,
         "adj_factors",
+        partition_col="trade_date",
+        end=trade_date,
+        symbols=sorted(priced_assets),
+        canonical="adj_factors",
     )
     factor_schema = set(factor_rows.collect_schema().names())
     # Only hfq is persisted and used by the reader. A qfq-only or malformed
@@ -762,9 +799,11 @@ def adj_factor_coverage_findings(config: Config, trade_date: date) -> list[dict]
         factor_rows = factor_rows.filter(
             pl.col("factor").is_not_null() & pl.col("factor").is_finite() & (pl.col("factor") > 0)
         )
-    factor_dates = factor_rows.select("symbol", "trade_date").unique()
+    # No frame-wide ``unique()``: each symbol's dates are made unique below,
+    # and hashing every factor row first held ~1.5 GB on the real lake.
     factor_summary = (
-        factor_dates.group_by("symbol")
+        factor_rows.select("symbol", "trade_date")
+        .group_by("symbol")
         .agg(
             pl.col("trade_date").min().alias("factor_first"),
             pl.col("trade_date").max().alias("factor_last"),
@@ -772,16 +811,23 @@ def adj_factor_coverage_findings(config: Config, trade_date: date) -> list[dict]
         )
         .collect(engine="streaming")
     )
-    spans = bar_summary.join(factor_summary, on="symbol", how="left").with_columns(
-        pl.when(pl.col("_factor_dates").is_null())
-        .then(pl.col("_bar_dates").list.len())
-        .otherwise(pl.col("_bar_dates").list.set_difference(pl.col("_factor_dates")).list.len())
-        .alias("missing_factor_days")
+    spans = (
+        bar_summary.join(factor_summary, on="symbol", how="left")
+        .with_columns(
+            pl.when(pl.col("_factor_dates").is_null())
+            .then(pl.col("_bar_dates").list.len())
+            .otherwise(pl.col("_bar_dates").list.set_difference(pl.col("_factor_dates")).list.len())
+            .alias("missing_factor_days")
+        )
+        # The date lists only feed the count; turning them into Python per
+        # row cost ~3.6 s on the real lake.
+        .drop("_bar_dates", "_factor_dates")
     )
 
+    from cnequity.meta_layout import DECISIONS
     from cnequity.storage.state import StateStore
 
-    source_unavailable = StateStore(config.meta_root).get_string_set(
+    source_unavailable = StateStore(config.meta_root, DECISIONS).get_string_set(
         "adj_factors", "source_unavailable_symbols"
     )
     findings: list[dict] = []
@@ -924,8 +970,7 @@ def adj_factor_reconciliation_findings(
         )
 
     # Continuous adj but raw jumped with no CA; skip symbols already flagged.
-    ca_root = config.curated_root / "corporate_actions"
-    if not dataset_has_parquet(ca_root):
+    if not has_dataset(config, "corporate_actions"):
         return findings
 
     candidates = rets.filter(
@@ -941,7 +986,7 @@ def adj_factor_reconciliation_findings(
         return findings
 
     ex_dates = (
-        scan_parquet_root(ca_root, partition_col="ex_date", end=trade_date)
+        scan_dataset(config, "corporate_actions", partition_col="ex_date", end=trade_date)
         .select("symbol", "ex_date")
         .unique()
         .collect(engine="streaming")
@@ -1124,7 +1169,7 @@ def adj_factor_reconciliation_findings(
                     "Verified live against both tdx_protocol and the eastmoney backup: "
                     "neither serves corporate-action history for a name once it is gone "
                     "from their live symbol list. Not a market-id or filter bug — see "
-                    "docs/zh/datasets/sources.md#corporate_actions."
+                    "docs/zh/datasets/catalog.md."
                     f"{repair_hint}{unsupported_hint}"
                 ),
                 "symbols_total": delisted.height,
@@ -1145,11 +1190,10 @@ def adj_factor_reconciliation_findings(
 
 def _symbol_last_bar(config: Config, trade_date: date) -> pl.DataFrame | None:
     """Per-symbol first/last traded date in ``daily_bars``. None if absent."""
-    bars_root = config.curated_root / "daily_bars"
-    if not dataset_has_parquet(bars_root):
+    if not has_dataset(config, "daily_bars"):
         return None
-    bars = _canonical_traded_bars(
-        scan_parquet_root(bars_root, partition_col="trade_date", end=trade_date)
+    bars = scan_dataset(
+        config, "daily_bars", partition_col="trade_date", end=trade_date, traded_only=True
     )
     # A suspended/delisted name can retain carried-forward OHLC placeholders
     # after its final print. Those rows must not hide a survivorship gap.
@@ -1159,16 +1203,17 @@ def _symbol_last_bar(config: Config, trade_date: date) -> pl.DataFrame | None:
             pl.col("trade_date").min().alias("first_bar"),
             pl.col("trade_date").max().alias("last_bar"),
         )
-        .collect()
+        .collect(engine="streaming")
     )
     return None if out.is_empty() else out
 
 
 def _instruments_frame(config: Config) -> pl.DataFrame | None:
-    root = config.curated_root / "instruments"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "instruments"):
         return None
-    out = dedupe_by_primary_key(scan_parquet_root(root, hive=False).collect(), "instruments")
+    out = dedupe_by_primary_key(
+        scan_dataset(config, "instruments", hive=False).collect(), "instruments"
+    )
     return None if out.is_empty() else out
 
 
@@ -1279,7 +1324,7 @@ def universe_survivorship_findings(config: Config, trade_date: date) -> list[dic
                     f"{r['symbol']} last bar {_iso(r['last_bar'])}"
                     for r in sample.iter_rows(named=True)
                 )
-                + ") — universe='all_a' keeps selecting them after they stopped trading"
+                + ") — the all_a universe keeps selecting them after they stopped trading"
             ),
             "unmarked_count": unmarked.height,
             "retired_symbols": retired.height,
@@ -1312,12 +1357,15 @@ CLOSE_CROSSCHECK_SYSTEMATIC_RATIO = 0.5
 
 def _liquid_symbols_on(config: Config, trade_date: date, limit: int) -> list[str]:
     """Most-traded symbols that day — continuous prints, no stale-quote noise."""
-    root = config.curated_root / "daily_bars"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "daily_bars"):
         return []
-    lf = dedupe_lazy_by_primary_key(
-        scan_parquet_root(root, partition_col="trade_date", start=trade_date, end=trade_date),
+    lf = scan_dataset(
+        config,
         "daily_bars",
+        partition_col="trade_date",
+        start=trade_date,
+        end=trade_date,
+        canonical="daily_bars",
     )
     lf = _traded_bars(lf)
     cols = lf.collect_schema().names()
@@ -1333,11 +1381,14 @@ def _liquid_symbols_on(config: Config, trade_date: date, limit: int) -> list[str
 
 
 def _curated_closes(config: Config, trade_date: date, symbols: list[str]) -> dict[str, float]:
-    root = config.curated_root / "daily_bars"
     df = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(root, partition_col="trade_date", start=trade_date, end=trade_date),
+        scan_dataset(
+            config,
             "daily_bars",
+            partition_col="trade_date",
+            start=trade_date,
+            end=trade_date,
+            canonical="daily_bars",
         )
         .filter(pl.col("symbol").is_in(symbols))
         .select("symbol", "close")
@@ -1346,10 +1397,30 @@ def _curated_closes(config: Config, trade_date: date, symbols: list[str]) -> dic
     return {r["symbol"]: float(r["close"]) for r in df.iter_rows(named=True)}
 
 
+def _snapshot_sina_closes(config: Config, trade_date: date, symbols: list[str]) -> dict[str, float]:
+    """Closes Sina quoted for *trade_date* that a run already saved, by symbol."""
+    from cnequity.storage.source_snapshots import SnapshotStore
+
+    try:
+        rows = SnapshotStore(config.meta_root).read_session(
+            "daily_bars", source="sina", trade_date=trade_date
+        )
+    except (OSError, pl.exceptions.PolarsError, ValueError):
+        return {}  # an unreadable snapshot only means the closes are fetched
+    if rows.is_empty() or not {"symbol", "trade_date", "close"} <= set(rows.columns):
+        return {}
+    held = rows.filter(
+        pl.col("symbol").is_in(symbols)
+        & (pl.col("trade_date").cast(pl.Date) == pl.lit(trade_date))
+        & (pl.col("close") > 0)
+    )
+    return {sym: float(close) for sym, close in held.select("symbol", "close").iter_rows()}
+
+
 def _sina_closes(symbols: list[str], trade_date: date, *, config=None) -> dict[str, float]:
     import httpx
 
-    from cnequity.adapters.sina.bars import fetch_daily_bars_sina
+    from cnequity.datasets.daily_bars.sina import fetch_daily_bars_sina
 
     out: dict[str, float] = {}
     with httpx.Client(timeout=20.0) as client:
@@ -1395,7 +1466,13 @@ def daily_bars_close_crosscheck_findings(
     fetch = reference_closes or _sina_closes
     try:
         if reference_closes is None:
-            theirs = fetch(symbols, trade_date, config=config)
+            # The daily run already saved Sina's batch quote for the session
+            # (the revision gate's peer): only the symbols it lacks are asked
+            # for, one K-line request each (about 1 s apiece).
+            theirs = _snapshot_sina_closes(config, trade_date, symbols)
+            missing = [sym for sym in symbols if sym not in theirs]
+            if missing:
+                theirs.update(fetch(missing, trade_date, config=config))
         else:
             theirs = fetch(symbols, trade_date)
     except Exception as exc:  # noqa: BLE001 — a dead vendor must not fail the audit
@@ -1512,8 +1589,7 @@ def st_label_crosscheck_findings(config: Config, trade_date: date) -> list[dict]
     so this costs no requests. Measured on 2026-08-01 the two agreed exactly:
     205 names each, symmetric difference 0.
     """
-    status_root = config.curated_root / "trading_status"
-    if not dataset_has_parquet(status_root):
+    if not has_dataset(config, "trading_status"):
         return []
     instruments = _instruments_frame(config)
     if instruments is None:
@@ -1528,22 +1604,21 @@ def st_label_crosscheck_findings(config: Config, trade_date: date) -> list[dict]
     if by_name is None:
         return []
 
-    status = dedupe_lazy_by_primary_key(
-        scan_parquet_root(
-            status_root,
-            partition_col="trade_date",
-            start=trade_date,
-            end=trade_date,
-        ),
+    status = scan_dataset(
+        config,
         "trading_status",
+        partition_col="trade_date",
+        start=trade_date,
+        end=trade_date,
+        canonical="trading_status",
     )
-    labeled = (
+    rows = (
         status.filter(pl.col("trade_date") == pl.lit(trade_date))
-        .filter(risk_warning_expr(status.collect_schema().names()))
-        .select("symbol")
+        .select("symbol", risk_warning_value_expr(status.collect_schema().names()).alias("st"))
         .unique()
         .collect(engine="streaming")
     )
+    labeled = rows.filter(pl.col("st"))
     if labeled.is_empty():
         # No ST rows for the day is a coverage question, not a disagreement —
         # `trading_status_st_coverage` in audit.py already owns that.
@@ -1554,6 +1629,8 @@ def st_label_crosscheck_findings(config: Config, trade_date: date) -> list[dict]
     # from `instruments` is a universe gap, not an ST disagreement.
     known = set(active_instruments.get_column("symbol").to_list())
     by_board &= known
+    # Nor a null label: it is unknown, which no name contradicts.
+    by_name -= set(rows.filter(pl.col("st").is_null())["symbol"].to_list())
 
     board_only = sorted(by_board - by_name)
     name_only = sorted(by_name - by_board)
@@ -1598,15 +1675,17 @@ def trading_status_bars_findings(config: Config, trade_date: date) -> list[dict]
     status feed covers that traded with no status row at all. Both shapes went
     unreported when a cached fallback marked 4,863 trading names suspended.
     """
-    status_root = config.curated_root / "trading_status"
-    bars_root = config.curated_root / "daily_bars"
-    if not dataset_has_parquet(status_root) or not dataset_has_parquet(bars_root):
+    if not has_dataset(config, "trading_status") or not has_dataset(config, "daily_bars"):
         return []
     start = trade_date - timedelta(days=_STATUS_BARS_SEARCH_DAYS)
     status = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(status_root, partition_col="trade_date", start=start, end=trade_date),
+        scan_dataset(
+            config,
             "trading_status",
+            partition_col="trade_date",
+            start=start,
+            end=trade_date,
+            canonical="trading_status",
         )
         .filter(pl.col("trade_date").is_between(start, trade_date))
         .collect()
@@ -1615,9 +1694,13 @@ def trading_status_bars_findings(config: Config, trade_date: date) -> list[dict]
         return []
     days = sorted(set(status.get_column("trade_date").to_list()))[-STATUS_BARS_LOOKBACK_SESSIONS:]
     traded = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(bars_root, partition_col="trade_date", start=days[0], end=days[-1]),
+        scan_dataset(
+            config,
             "daily_bars",
+            partition_col="trade_date",
+            start=days[0],
+            end=days[-1],
+            canonical="daily_bars",
         )
         .filter(pl.col("trade_date").is_in(days) & (pl.col("volume") > 0))
         .select("symbol", "trade_date")
@@ -1738,12 +1821,15 @@ def corporate_action_classification_findings(config: Config, start: date, end: d
     1/1.46 and 1/1.47 of the prior close, exactly a 送0.4/0.45 dilution. A real
     additional 转4.0 would have taken them to about a fifth.
     """
-    root = config.curated_root / "corporate_actions"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "corporate_actions"):
         return []
-    actions = dedupe_lazy_by_primary_key(
-        scan_parquet_root(root, partition_col="ex_date", start=start, end=end),
+    actions = scan_dataset(
+        config,
         "corporate_actions",
+        partition_col="ex_date",
+        start=start,
+        end=end,
+        canonical="corporate_actions",
     ).collect()
     needed = {"symbol", "ex_date", "bonus_ratio", "transfer_ratio", "source"}
     if actions.is_empty() or not needed <= set(actions.columns):
@@ -1831,6 +1917,8 @@ MODERN_STATEMENT_YEAR = 2011
 # this before a change is presumed missing. Convertible-bond conversions move
 # the count by fractions of a percent between disclosures.
 SHARE_COUNT_TOLERANCE = 0.01
+#: Days after a recorded share change during which a vendor cap may still use the old count.
+VENDOR_LAG_DAYS = 7
 SHARE_COUNT_LOOKBACK_DAYS = 30
 
 
@@ -1843,18 +1931,18 @@ def share_structure_vendor_findings(config: Config, trade_date: date) -> list[di
     used; a gap beyond 1% means a share change the lake has not captured yet,
     e.g. a placement listed after the last share_structure run.
     """
-    roots = {
-        name: config.curated_root / name
-        for name in ("valuation_metrics", "daily_bars", "share_structure")
-    }
-    if not all(dataset_has_parquet(root) for root in roots.values()):
+    if not all(
+        has_dataset(config, name) for name in ("valuation_metrics", "daily_bars", "share_structure")
+    ):
         return []
     start = trade_date - timedelta(days=SHARE_COUNT_LOOKBACK_DAYS)
-    valuation_lf = dedupe_lazy_by_primary_key(
-        scan_parquet_root(
-            roots["valuation_metrics"], partition_col="trade_date", start=start, end=trade_date
-        ),
+    valuation_lf = scan_dataset(
+        config,
         "valuation_metrics",
+        partition_col="trade_date",
+        start=start,
+        end=trade_date,
+        canonical="valuation_metrics",
     )
     if "total_mv_basis" not in valuation_lf.collect_schema().names():
         return []
@@ -1868,11 +1956,13 @@ def share_structure_vendor_findings(config: Config, trade_date: date) -> list[di
     if vendor.is_empty():
         return []
     bars = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(
-                roots["daily_bars"], partition_col="trade_date", start=start, end=trade_date
-            ),
+        scan_dataset(
+            config,
             "daily_bars",
+            partition_col="trade_date",
+            start=start,
+            end=trade_date,
+            canonical="daily_bars",
         )
         .filter(pl.col("close") > 0)
         .select("symbol", "trade_date", "close")
@@ -1885,7 +1975,7 @@ def share_structure_vendor_findings(config: Config, trade_date: date) -> list[di
         .last()
         .sort("symbol", "trade_date")
     )
-    shares_lf = scan_parquet_root(roots["share_structure"], partition_col="change_date")
+    shares_lf = scan_dataset(config, "share_structure", partition_col="change_date")
     order = [c for c in ("announce_date", "observed_at") if c in shares_lf.collect_schema().names()]
     shares = (
         shares_lf.filter(pl.col("total_shares") > 0)
@@ -1896,6 +1986,7 @@ def share_structure_vendor_findings(config: Config, trade_date: date) -> list[di
         .last()
         .select("symbol", pl.col("change_date").cast(pl.Date), "total_shares")
         .sort("symbol", "change_date")
+        .with_columns(pl.col("total_shares").shift(1).over("symbol").alias("_prior_shares"))
     )
     compared = latest.join_asof(
         shares,
@@ -1907,9 +1998,18 @@ def share_structure_vendor_findings(config: Config, trade_date: date) -> list[di
     ).with_columns(
         (pl.col("total_mv") / pl.col("close")).alias("vendor_shares"),
     )
+    # A vendor cap still on the count before a change the lake recorded in the
+    # last few days is the vendor lagging, not the lake (920309.BJ 2026-12-17).
+    vendor_behind = (
+        (pl.col("trade_date") - pl.col("change_date") <= timedelta(days=VENDOR_LAG_DAYS))
+        & ((pl.col("vendor_shares") / pl.col("_prior_shares") - 1).abs() <= SHARE_COUNT_TOLERANCE)
+    ).fill_null(False)
     lagging = compared.filter(
         pl.col("total_shares").is_null()
-        | ((pl.col("vendor_shares") / pl.col("total_shares") - 1).abs() > SHARE_COUNT_TOLERANCE)
+        | (
+            ((pl.col("vendor_shares") / pl.col("total_shares") - 1).abs() > SHARE_COUNT_TOLERANCE)
+            & ~vendor_behind
+        )
     ).sort("symbol")
     if lagging.is_empty():
         return []
@@ -1951,13 +2051,12 @@ def balance_sheet_identity_findings(config: Config) -> list[dict]:
     such as 300885.SZ 2020Q1 reporting equity of 31.1bn against total assets of
     345m — a hundredfold slip on one field.
     """
-    root = config.curated_root / "financial_statement_items"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "financial_statement_items"):
         return []
     # Not the canonical dedupe: it picks one source per item, which is the
     # cross-source mix this check must not judge.
     frame = (
-        scan_parquet_root(root, partition_col="report_period")
+        scan_dataset(config, "financial_statement_items", partition_col="report_period")
         .filter(
             (pl.col("statement_type") == "balance")
             & pl.col("item_code").is_in(["total_assets", "total_liabilities", "total_equity"])
@@ -2024,10 +2123,9 @@ def balance_sheet_identity_findings(config: Config) -> list[dict]:
     # often carries a partial balance sheet. That is the filing as published,
     # not a defect a refetch can repair; count it apart from listed periods.
     pre_listing = pl.DataFrame(schema=breached.schema)
-    instruments = config.curated_root / "instruments"
-    if dataset_has_parquet(instruments):
+    if has_dataset(config, "instruments"):
         listed = (
-            scan_parquet_root(instruments, hive=False)
+            scan_dataset(config, "instruments", hive=False)
             .select("symbol", "list_date")
             .drop_nulls()
             .unique(subset=["symbol"], keep="last")
@@ -2142,10 +2240,9 @@ def _exchange_factor_sessions(config: Config, factors: pl.DataFrame) -> pl.DataF
     """
     from cnequity.domain.market_profile import otc_quote_expr
 
-    root = config.curated_root / "instruments"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "instruments"):
         return factors
-    frame = dedupe_lazy_by_primary_key(scan_parquet_root(root), "instruments").collect()
+    frame = scan_dataset(config, "instruments", canonical="instruments").collect()
     # Without listing dates only the select tier's opening bounds the cut.
     listing = (
         frame.select("symbol", "list_date").unique("symbol")
@@ -2179,19 +2276,16 @@ def factor_action_contradictions(
     no preceding level to compare, so actions landing there are excluded.
     """
     empty = pl.DataFrame(schema=_CONTRADICTION_SCHEMA)
-    factors_root = config.derived_root / "adj_factors"
-    actions_root = config.curated_root / "corporate_actions"
-    if not dataset_has_parquet(factors_root):
+    if not has_dataset(config, "adj_factors"):
         return empty, 0
-    has_actions = dataset_has_parquet(actions_root)
+    has_actions = has_dataset(config, "corporate_actions")
     factors = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(
-                factors_root,
-                partition_col="trade_date",
-                symbols=sorted(symbols) if symbols is not None else None,
-            ),
+        scan_dataset(
+            config,
             "adj_factors",
+            partition_col="trade_date",
+            symbols=sorted(symbols) if symbols is not None else None,
+            canonical="adj_factors",
         )
         .filter(pl.col("adjust_type") == "hfq")
         .select("symbol", "trade_date", "factor")
@@ -2209,13 +2303,12 @@ def factor_action_contradictions(
         .select("symbol", pl.col("trade_date").alias("ex_date"))
     )
     recorded = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(
-                actions_root,
-                partition_col="ex_date",
-                symbols=sorted(symbols) if symbols is not None else None,
-            ),
+        scan_dataset(
+            config,
             "corporate_actions",
+            partition_col="ex_date",
+            symbols=sorted(symbols) if symbols is not None else None,
+            canonical="corporate_actions",
         )
         .select("symbol", "ex_date", "action_type")
         .collect()
@@ -2310,7 +2403,7 @@ def adj_factor_arbitration_findings(config: Config) -> list[dict]:
     peer_coverage = peer.group_by("symbol").agg(
         pl.col("fetched_at")
         .max()
-        .dt.convert_time_zone("Asia/Shanghai")
+        .dt.convert_time_zone(SHANGHAI_ZONE)
         .dt.date()
         .alias("_captured_through")
     )
@@ -2320,7 +2413,7 @@ def adj_factor_arbitration_findings(config: Config) -> list[dict]:
     aligned_peer = peer_dates.with_columns(pl.col("ex_date").alias("_peer_ex_date"))
     if not contradictions.is_empty():
         sessions = (
-            scan_parquet_root(config.derived_root / "adj_factors", partition_col="trade_date")
+            scan_dataset(config, "adj_factors", partition_col="trade_date")
             .filter(
                 (pl.col("adjust_type") == "hfq")
                 & pl.col("symbol").is_in(contradictions.get_column("symbol").unique().to_list())
@@ -2495,14 +2588,14 @@ def recent_unstepped_actions(config: Config, trade_date: date) -> pl.DataFrame:
     """
     empty = pl.DataFrame(schema={"symbol": pl.Utf8, "ex_date": pl.Date})
     window = recent_sessions(config, trade_date, EX_EVENT_LOOKBACK_SESSIONS)
-    actions_root = config.curated_root / "corporate_actions"
-    if not window or not dataset_has_parquet(actions_root):
+    if not window or not has_dataset(config, "corporate_actions"):
         return empty
     # An action dated inside a halt takes effect on the resumed session, so
     # scope symbols by a year of actions, not only those dated in the window.
     symbols = (
-        scan_parquet_root(
-            actions_root,
+        scan_dataset(
+            config,
+            "corporate_actions",
             partition_col="ex_date",
             start=window[0] - timedelta(days=366),
             end=trade_date,
@@ -2655,14 +2748,17 @@ def daily_bars_arbitration_findings(config: Config) -> list[dict]:
     if not needed <= set(peer.columns) or not needed <= set(backup.columns):
         return []
 
-    root = config.curated_root / "daily_bars"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "daily_bars"):
         return []
     dates = backup.get_column("trade_date").unique().to_list()
     primary = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(root, partition_col="trade_date", start=min(dates), end=max(dates)),
+        scan_dataset(
+            config,
             "daily_bars",
+            partition_col="trade_date",
+            start=min(dates),
+            end=max(dates),
+            canonical="daily_bars",
         )
         .select("symbol", "trade_date", "close", "source")
         .collect()
@@ -2759,18 +2855,17 @@ def index_constituents_peer_findings(config: Config) -> list[dict]:
     no B shares and lagged the SSE Composite's ST exclusions on 2026-10-26.
     Info unless an index's overlap falls below ``INDEX_PEER_MIN_OVERLAP``.
     """
-    from cnequity.domain.canonical import OFFICIAL_INDEX_SOURCES
+    from cnequity.domain.evidence_rules import OFFICIAL_INDEX_SOURCES
     from cnequity.storage.source_snapshots import SnapshotStore
 
     peer = SnapshotStore(config.meta_root).read_latest("index_constituents", source="eastmoney")
     if peer.is_empty() or "as_of_date" not in peer.columns:
         return []
     day = peer.get_column("as_of_date").max()
-    root = config.curated_root / "index_constituents"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "index_constituents"):
         return []
     official = (
-        scan_parquet_root(root, partition_col="as_of_date")
+        scan_dataset(config, "index_constituents", partition_col="as_of_date")
         .filter((pl.col("as_of_date") == day) & pl.col("source").is_in(OFFICIAL_INDEX_SOURCES))
         .select("index_symbol", "symbol")
         .unique()
@@ -2843,17 +2938,31 @@ def financial_statement_peer_findings(config: Config) -> list[dict]:
     if peer.is_empty() or not needed <= set(peer.columns):
         return []
 
-    root = config.curated_root / "financial_statement_items"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "financial_statement_items"):
         return []
     periods = peer.get_column("report_period").unique().to_list()
+    scan = scan_dataset(
+        config,
+        "financial_statement_items",
+        partition_col="report_period",
+        symbols=peer.get_column("symbol").unique().sort().to_list(),
+        canonical="financial_statement_items",
+    )
+    used = {
+        "symbol",
+        "report_period",
+        "statement_type",
+        "item_code",
+        "item_value",
+        "source",
+        "announce_date",
+        "observed_at",
+        "fetched_at",
+    }
     curated = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(root, partition_col="report_period"),
-            "financial_statement_items",
-        )
-        .filter(pl.col("report_period").is_in(periods))
-        .collect()
+        scan.filter(pl.col("report_period").is_in(periods))
+        .select([c for c in scan.collect_schema().names() if c in used])
+        .collect(engine="streaming")
     )
     if curated.is_empty():
         return []
@@ -2986,26 +3095,29 @@ def untraded_instrument_findings(config: Config, trade_date: date) -> list[dict]
     the halt. The window is a year so a thin-but-real name cannot be caught by a
     quiet fortnight.
     """
-    root = config.curated_root / "daily_bars"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "daily_bars"):
         return []
     start = trade_date - timedelta(days=365)
-    bars = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(root, partition_col="trade_date", start=start, end=trade_date),
+    per_symbol = (
+        scan_dataset(
+            config,
             "daily_bars",
+            partition_col="trade_date",
+            start=start,
+            end=trade_date,
+            canonical="daily_bars",
         )
         .select("symbol", "volume", "amount")
-        .collect()
+        .group_by("symbol")
+        .agg(
+            pl.len().alias("rows"),
+            pl.col("volume").fill_null(0).max().alias("_max_volume"),
+            pl.col("amount").fill_null(0).max().alias("_max_amount"),
+        )
+        .collect(engine="streaming")
     )
-    if bars.is_empty():
+    if per_symbol.is_empty():
         return []
-
-    per_symbol = bars.group_by("symbol").agg(
-        pl.len().alias("rows"),
-        pl.col("volume").fill_null(0).max().alias("_max_volume"),
-        pl.col("amount").fill_null(0).max().alias("_max_amount"),
-    )
     # A handful of rows proves nothing: a security listed last week can be quiet.
     untraded = per_symbol.filter(
         (pl.col("_max_volume") <= 0) & (pl.col("_max_amount") <= 0) & (pl.col("rows") >= 20)
@@ -3036,13 +3148,69 @@ def _policy_base(source: str, registered: set[str]) -> str | None:
 
     Adapters refine provenance beyond the vendor — `eastmoney_cached`,
     `derived_bar_gap`, `exchange_calendar` — and those inherit the base label's
-    terms. Longest match wins so `eastmoney_kline+sina_global` is not mistaken
+    terms. Longest match wins so `eastmoney_datacenter` is not mistaken
     for plain `eastmoney`.
     """
     for candidate in sorted(registered, key=len, reverse=True):
         if source == candidate or source.startswith(f"{candidate}_"):
             return candidate
     return None
+
+
+def _distinct_sources(config: Config, name: str, partition_col: str | None) -> list[str] | None:
+    """Distinct non-null ``source`` labels in *name*, using catalog column stats when exact.
+
+    When every file of a single-source partition has ``min == max`` for ``source``,
+    catalog statistics already name its only source label without opening any
+    Parquet file; only mixed-source or stat-less files are scanned.
+    """
+    from cnequity.query import catalog_read
+
+    try:
+        stats = catalog_read.read_with(
+            config,
+            lambda catalog: catalog.file_stats(name, "source") if catalog.has_table(name) else None,
+        )
+    except Exception:  # noqa: BLE001 — fall back to scanning on non-catalog layouts
+        stats = None
+
+    if stats is not None:
+        if not stats:
+            return []
+        present: set[str] = set()
+        mixed: list[str] = []
+        for entry in stats:
+            if entry.low is not None and entry.low == entry.high:
+                present.add(entry.low)
+            else:
+                mixed.append(entry.path)
+        if mixed:
+            try:
+                scanned = (
+                    pl.scan_parquet(mixed, hive_partitioning=False, extra_columns="ignore")
+                    .select("source")
+                    .unique()
+                    .collect(engine="streaming")
+                    .get_column("source")
+                    .to_list()
+                )
+                present.update(v for v in scanned if v)
+            except Exception:  # noqa: BLE001 — fall back to full scan if schema differs
+                stats = None
+        if stats is not None:
+            return sorted(present)
+
+    try:
+        return (
+            scan_dataset(config, name, partition_col=partition_col)
+            .select("source")
+            .unique()
+            .collect(engine="streaming")
+            .get_column("source")
+            .to_list()
+        )
+    except Exception:  # noqa: BLE001 — a dataset with no source column is fine
+        return None
 
 
 def undeclared_source_findings(
@@ -3089,32 +3257,23 @@ def undeclared_source_findings(
     for name, spec in sorted(DATASETS.items()):
         if datasets is not None and name not in datasets:
             continue
-        root = logical_root(config, spec)
-        if not dataset_has_parquet(root):
+        if not has_dataset(config, name):
             continue
-        try:
-            present = (
-                scan_parquet_root(root, partition_col=spec.partition_col)
-                .select("source")
-                .unique()
-                .collect()
-                .get_column("source")
-                .to_list()
-            )
-        except Exception:  # noqa: BLE001 — a dataset with no source column is fine
+        present = _distinct_sources(config, name, spec.partition_col)
+        if present is None:
             continue
         declared = {
             value
             for value in (
-                spec.primary_source,
-                spec.backup_source,
-                spec.backfill_source,
-                getattr(spec, "keyed_backfill_source", None),
-                *getattr(spec, "supplementary_sources", ()),
+                spec.sources.primary_source,
+                spec.sources.backup_source,
+                spec.sources.backfill_source,
+                spec.sources.keyed_backfill_source,
+                *spec.sources.supplementary_sources,
                 # An operator-invoked repair is a declared writer too: its
                 # terms are in the matrix (`DatasetPolicy.repair`), it is just
                 # not part of any automatic route.
-                *getattr(spec, "repair_sources", ()),
+                *spec.sources.repair_sources,
             )
             if value
         }
@@ -3133,7 +3292,7 @@ def undeclared_source_findings(
                 "severity": "error",
                 "check": "unregistered_source",
                 "message": (
-                    f"{len(unregistered)} source label(s) in curated have no policy entry and "
+                    f"{len(unregistered)} source label(s) in published data have no policy entry and "
                     "no registered base, so their terms are undetermined: "
                     + ", ".join(sorted(unregistered))
                 ),

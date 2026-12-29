@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+from contextlib import contextmanager
 
 import click
 
@@ -11,6 +13,7 @@ from cnequity.cli._root import cli
 from cnequity.cli._shared import (
     _cfg,
     apply_option,
+    attach_log_file,
     comma_option,
     comma_values,
     config_option,
@@ -18,10 +21,39 @@ from cnequity.cli._shared import (
 )
 from cnequity.i18n import N_, _
 from cnequity.orchestrator.backfill_request import REPAIRS, BackfillRequest
+from cnequity.progress import step_scope
+from cnequity.terminal_log import configured_log_secrets, redact_log_text
+
+logger = logging.getLogger(__name__)
 
 
 def _emit(value: dict) -> None:
     click.echo(json.dumps(value, indent=2, ensure_ascii=False, default=str))
+
+
+@contextmanager
+def _maintenance(config, *, apply: bool = True, wait: float = 0):
+    """Hold the lake for a maintenance command, waiting up to *wait* seconds for its users."""
+    if not apply:
+        yield
+        return
+    from contextlib import ExitStack
+
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core.lock import LockUnavailable, lake_maintenance
+
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(lake_maintenance(lake_root(config), timeout=wait))
+        except LockUnavailable as exc:
+            raise click.ClickException(
+                _(
+                    "Another cne process is reading or writing this lake ({detail}). Stop "
+                    "`cne serve`, `cne mcp` and any query or scheduled run using it, then run "
+                    "this again; nothing was changed."
+                ).format(detail=exc)
+            ) from exc
+        yield
 
 
 @cli.command("migrate")
@@ -29,7 +61,7 @@ def _emit(value: dict) -> None:
 @click.option(
     "--apply",
     is_flag=True,
-    help=N_("Run the owed migrations and record each result in meta/state/lake.json."),
+    help=N_("Run the owed migrations and record each result in meta/lake.json."),
 )
 @comma_option(
     "--only",
@@ -41,19 +73,27 @@ def _emit(value: dict) -> None:
 )
 @click.option("--json", "as_json", is_flag=True, help=N_("Output machine-readable JSON."))
 def migrate(config_path: str, apply: bool, only: str | None, as_json: bool):
-    """Preview, or with --apply run, the one-off fixes this lake still owes.
+    """Preview pending lake migrations or select migration IDs with --only.
 
-    
-    A release that fixes a writer can leave rows the old writer stored. Each such fix is a
-    migration; meta/state/lake.json records the version that built the lake (it owes nothing
-    introduced earlier) and every migration it has applied or found nothing to do.
-    A preview reports how many rows each would change. --apply runs them in order: each takes the
-    lake lock, publishes through the repair gate and keeps the previous revision readable.
+    \b
+    --apply runs the selected migrations in registry order and records the result.
+    --only can select an already recorded migration. Individual migrations can
+    contact providers or remove superseded files. Use `cne upgrade` for the usual
+    upgrade of an older lake.
 
     """
-    from cnequity.storage.migrations import MIGRATIONS, affected, owed, read_lake, record
+    from cnequity.storage.migrations import (
+        MIGRATIONS,
+        affected,
+        owed,
+        read_lake,
+        record,
+        require_supported_lake,
+    )
 
     cfg = _cfg(config_path)
+    attach_log_file(cfg, "migrate")
+    require_supported_lake(cfg)
     by_id = {m.id: m for m in MIGRATIONS}
     only = comma_values(only, "--only")
     if only:
@@ -71,37 +111,49 @@ def migrate(config_path: str, apply: bool, only: str | None, as_json: bool):
     results: list[dict] = []
     failed = False
     if not chosen and not as_json:
-        created = read_lake(cfg).get("created_with")
-        click.echo(
-            _(
-                "Nothing owed: the lake was built by {version}, or every migration is recorded."
+        record_ = read_lake(cfg)
+        created = record_.get("created_with")
+        if created and not record_.get("migrations"):
+            message = _(
+                "Nothing owed: this lake was built by {version} and needs no migration."
             ).format(version=created)
-            if created
-            else _("Nothing owed: every migration is recorded in meta/state/lake.json.")
-        )
+        else:
+            message = _(
+                "Nothing owed: every migration this lake needs is recorded in meta/lake.json."
+            )
+        click.echo(message)
         return
-    for migration in chosen:
-        if not as_json:
-            note = " (" + _("reads") + f" {_(migration.reads)})" if migration.reads else ""
-            click.echo(f"--- {migration.id}: {_(migration.title)}{note}", err=True)
-        try:
-            report = migration.apply(cfg, apply=apply)
-        except Exception as exc:  # noqa: BLE001 — report it and stop; later ones may depend on it
-            failed = True
-            results.append({"id": migration.id, "error": f"{type(exc).__name__}: {exc}"})
+    with _maintenance(cfg, apply=apply):
+        for migration in chosen:
+            logger.info(
+                "starting migration %s (apply=%s)", migration.id, apply, extra={"file_only": True}
+            )
             if not as_json:
-                click.echo(_("  failed: {exc}").format(exc=exc), err=True)
-            break
-        count = affected(report)
-        if apply:
-            record(cfg, migration, report)
-        results.append({"id": migration.id, "affected": count, "report": report})
-        if not as_json:
+                note = " (" + _("reads") + f" {_(migration.reads)})" if migration.reads else ""
+                click.echo(f"--- {migration.id}: {_(migration.title)}{note}", err=True)
+            try:
+                with step_scope(f"migration {migration.id}"):
+                    report = migration.apply(cfg, apply=apply)
+            except Exception as exc:  # noqa: BLE001 — report it and stop; later ones may depend on it
+                failed = True
+                reason = redact_log_text(str(exc), configured_log_secrets(cfg))
+                logger.exception("migration %s failed", migration.id, extra={"file_only": True})
+                results.append({"id": migration.id, "error": f"{type(exc).__name__}: {reason}"})
+                if not as_json:
+                    click.echo(_("  failed: {exc}").format(exc=reason), err=True)
+                break
+            count = affected(report)
             if apply:
-                line = _("  applied: {count} row(s)") if count else _("  nothing to do; recorded")
-            else:
-                line = _("  would change {count} row(s)") if count else _("  nothing to do")
-            click.echo(line.format(count=count), err=True)
+                record(cfg, migration, report)
+            results.append({"id": migration.id, "affected": count, "report": report})
+            if not as_json:
+                if apply:
+                    line = (
+                        _("  applied: {count} row(s)") if count else _("  nothing to do; recorded")
+                    )
+                else:
+                    line = _("  would change {count} row(s)") if count else _("  nothing to do")
+                click.echo(line.format(count=count), err=True)
     if as_json:
         click.echo(json.dumps({"applied": apply, "migrations": results}, default=str, indent=2))
     elif not apply and not failed:
@@ -110,39 +162,113 @@ def migrate(config_path: str, apply: bool, only: str | None, as_json: bool):
         raise SystemExit(1)
 
 
-@cli.group()
-def repair():
-    """Repair stored data: previews by default; --apply verifies, publishes, and keeps the old version."""
+_UPGRADE_STAGES = {"repair": N_("repairing")}
 
 
-@repair.command("fund-volume")
+@cli.command("upgrade")
 @config_option
 @click.option(
-    "--apply", is_flag=True, help=N_("Replace verified whole rows and publish a retained revision.")
+    "--apply",
+    is_flag=True,
+    help=N_("Upgrade the lake. Without it, only show what the upgrade would do."),
 )
 @click.option(
-    "--refresh-sources",
+    "--no-backup",
     is_flag=True,
-    help=N_(
-        "Archive official historical K-lines and any required independent turnover evidence; replay archives offline by default."
-    ),
+    help=N_("Skip the copy of the lake's records that is taken before upgrading."),
 )
-@click.option("--max-symbols", type=click.IntRange(min=1), default=16, show_default=True)
-def fund_volume(config_path: str, apply: bool, refresh_sources: bool, max_symbols: int):
-    """Repair Shanghai/Shenzhen exchange-traded funds with zero volume but positive turnover; must agree with official daily prices and amounts."""
-    from cnequity.storage.repairs.fund_volume import repair_fund_volume
+@click.option("--json", "as_json", is_flag=True, help=N_("Output machine-readable JSON."))
+def upgrade(config_path: str, apply: bool, no_backup: bool, as_json: bool):
+    """Upgrade a lake built by an earlier version.
 
-    try:
-        _emit(
-            repair_fund_volume(
-                _cfg(config_path),
-                apply=apply,
-                refresh_sources=refresh_sources,
-                max_symbols=max_symbols,
+    \b
+    Preview the pending migrations. With --apply, back up the lake's records by
+    default and run the migrations in order. To resume, rerun the command after
+    addressing the reported problem. A lake built before 0.25.0 is upgraded by
+    cnequity 0.25.x only.
+
+    """
+    import time
+
+    from cnequity.ops import upgrade as upgrading
+    from cnequity.storage.migrations import MIGRATIONS, format_migrations
+
+    cfg = _cfg(config_path)
+    attach_log_file(cfg, "upgrade")
+    plan = upgrading.plan(cfg)
+    titles = {m.id: m.title for m in (*format_migrations(cfg), *MIGRATIONS)}
+    if as_json and not apply:
+        _emit({**plan, "applied": False})
+        return
+    if not plan["needed"]:
+        if as_json:
+            _emit({"needed": False, "applied": False, "version": plan["version"]})
+        else:
+            click.echo(
+                _("This lake is up to date with cnequity {version}; nothing to upgrade.").format(
+                    version=plan["version"]
+                )
+            )
+        return
+    say = (lambda *args, **kwargs: None) if as_json else click.echo
+    if plan["created_with"]:
+        say(
+            _("This lake was built by {built}; cnequity {version} needs {count} step(s):").format(
+                built=plan["created_with"], version=plan["version"], count=len(plan["migrations"])
             )
         )
-    except (ValueError, RuntimeError) as exc:
-        raise click.ClickException(str(exc)) from exc
+    else:
+        say(
+            _(
+                "This lake was built by an earlier version; cnequity {version} needs {count} step(s):"
+            ).format(version=plan["version"], count=len(plan["migrations"]))
+        )
+    for index, name in enumerate(plan["migrations"], 1):
+        say(f"  {index}. {name}: {_(titles[name])}")
+    if not apply:
+        say(
+            _(
+                "Upgrade preview complete. Review the plan and your backup before running `cne upgrade --apply`."
+            )
+        )
+        return
+
+    with _maintenance(cfg, wait=upgrading.READERS_WAIT_SECONDS):
+        backup = None if no_backup else upgrading.back_up(cfg)
+        if backup is not None:
+            say(_("Backed up the lake's records to {path}").format(path=backup))
+
+        def progress(migration: str, stage: str, dataset: str) -> None:
+            say(f"  [{migration}] {_(_UPGRADE_STAGES.get(stage, stage))} {dataset}".rstrip())
+
+        started = time.monotonic()
+        result = upgrading.run(cfg, progress)
+    elapsed = int(time.monotonic() - started)
+    took = f"{elapsed // 60}m {elapsed % 60}s" if elapsed >= 60 else f"{elapsed}s"
+    if as_json:
+        _emit({**result, "applied": True, "backup": backup, "seconds": elapsed})
+    failed = next((item for item in result["migrations"] if "error" in item), None)
+    if failed is not None:
+        say(
+            _(
+                "Stopped at {name} after {took}: {error}\nThe steps before it are done and "
+                "recorded; what this step had not finished is unchanged. Fix the cause, then "
+                "run `cne upgrade --apply` again."
+            ).format(name=failed["id"], took=took, error=failed["error"])
+        )
+        raise SystemExit(1)
+    say(_("Upgraded in {took}.").format(took=took))
+    say(
+        _(
+            "Next: restart `cne serve` and any running `cne mcp`. Scheduled jobs continue "
+            "on their next run."
+        )
+    )
+
+
+@cli.group(short_help=N_("Repair stored data: previews unless you pass --apply."))
+def repair():
+    """Repair stored data: previews by default; --apply verifies, publishes, and keeps the old version."""
 
 
 @repair.command("financial-originals")
@@ -225,6 +351,96 @@ def financial_originals(
         raise click.ClickException(str(exc)) from exc
 
 
+@repair.command("mark-lost")
+@config_option
+@click.argument("dataset")
+@click.option("--start", required=True, help=N_("First day of the window (YYYY-MM-DD)."))
+@click.option(
+    "--end", default=None, help=N_("Last day of the window (YYYY-MM-DD); default: --start.")
+)
+@comma_option(
+    "--symbols", default=None, help=N_("Comma-separated symbols, for a dataset owed per symbol.")
+)
+@click.option(
+    "--reason",
+    default=None,
+    help=N_("Why the data can no longer be had; required, and kept with the record."),
+)
+@click.option(
+    "--withdraw",
+    is_flag=True,
+    help=N_("Take back an earlier mark: the cells are owed again."),
+)
+@click.option(
+    "--apply",
+    is_flag=True,
+    help=N_("Record it in the lake; without it, only report."),
+)
+def mark_lost(config_path, dataset, start, end, symbols, reason, withdraw, apply):
+    """Record that owed cells of a dataset can no longer be had, so they are not asked again.
+
+    Only cells still owed are marked. The reason is kept in the lake's answer
+    ledger; the audit and the dataset list show it. Rows that arrive later
+    cover the cell as usual.
+    """
+    from datetime import date
+
+    from cnequity.storage.repairs.mark_lost import mark_lost as run
+
+    try:
+        first = date.fromisoformat(start)
+        last = date.fromisoformat(end) if end else first
+        _emit(
+            run(
+                _cfg(config_path),
+                dataset,
+                first,
+                last,
+                reason=reason,
+                symbols=comma_values(symbols, "--symbols"),
+                apply=apply,
+                withdraw=withdraw,
+            )
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@repair.command("session-rows")
+@config_option
+@click.argument("dataset", type=click.Choice(["futures_bars", "option_bars"]))
+@click.option("--start", default=None, help=N_("First session to check (YYYY-MM-DD)."))
+@click.option("--end", default=None, help=N_("Last session to check (YYYY-MM-DD)."))
+@click.option(
+    "--apply",
+    is_flag=True,
+    help=N_("Drop the rows and publish; without it, only report."),
+)
+def session_rows(config_path, dataset, start, end, apply):
+    """Drop published futures or option rows that a session's latest full read no longer lists.
+
+    Publishing replaces rows by key, so a row the source stopped giving stays
+    and keeps its session owed. A session is changed only when dropping such
+    rows makes it match that read exactly; the dropped rows are archived.
+    """
+    from datetime import date
+
+    from cnequity.storage.repairs.session_rows import drop_unlisted_session_rows
+
+    try:
+        _emit(
+            drop_unlisted_session_rows(
+                _cfg(config_path),
+                dataset,
+                date.fromisoformat(start) if start else None,
+                date.fromisoformat(end) if end else None,
+                apply=apply,
+            )
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
 @repair.command("fund-no-print")
 @config_option
 @click.option(
@@ -258,6 +474,27 @@ def fund_no_print(config_path: str, apply: bool, refresh_sources: bool, max_sess
             max_sessions=max_sessions,
         )
     )
+
+
+@repair.command("fund-no-trade")
+@config_option
+@click.option(
+    "--apply",
+    is_flag=True,
+    help=N_("Record the sessions both sources leave out as answered; without it, only report."),
+)
+@click.option(
+    "--max-funds",
+    type=click.IntRange(min=1),
+    default=500,
+    show_default=True,
+    help=N_("Maximum funds with owed sessions to check."),
+)
+def fund_no_trade(config_path: str, apply: bool, max_funds: int):
+    """Answer owed fund sessions that neither TDX's daily K-line nor the exchange's day K lists: the fund did not trade. Needs the network."""
+    from cnequity.storage.repairs.fund_no_print import repair_fund_no_trade
+
+    _emit(repair_fund_no_trade(_cfg(config_path), apply=apply, max_funds=max_funds))
 
 
 @repair.command("adj-factors")
@@ -329,7 +566,8 @@ def adj_factors(config_path, apply, refresh_sources, symbols, start, end, max_sy
     "--indices",
     default=None,
     help=N_(
-        "Comma-separated indices; defaults to CSI 300, STAR 50, Shenzhen Component and ChiNext."
+        "Comma-separated indices; defaults to every tracked index (SSE Composite, SSE 50, "
+        "CSI 100/300/500/800/1000, STAR 50, Shenzhen Component, ChiNext)."
     ),
 )
 @click.option(
@@ -400,182 +638,6 @@ def index_history(config_path: str, index_symbol: str, apply: bool, refresh_sour
         )
     except (ValueError, RuntimeError) as exc:
         raise click.ClickException(str(exc)) from exc
-
-
-@repair.command("stock-listing-dates")
-@config_option
-@click.option(
-    "--apply",
-    is_flag=True,
-    help=N_(
-        "Publish stock listing dates confirmed by the official IPO calendar; retain old revisions."
-    ),
-)
-@click.option(
-    "--refresh-sources",
-    is_flag=True,
-    help=N_("Fetch CNINFO IPO calendars; replay archived sources by default."),
-)
-@click.option("--max-sessions", type=click.IntRange(min=1), default=32, show_default=True)
-@click.option(
-    "--event-date",
-    multiple=True,
-    type=click.DateTime(formats=["%Y-%m-%d"]),
-    help=N_(
-        "Replay official listing events for an additional date; repeatable and usable before a stock has daily bars."
-    ),
-)
-def stock_listing_dates(
-    config_path: str, apply: bool, refresh_sources: bool, max_sessions: int, event_date: tuple
-):
-    """Fill stock listing dates confirmed by the official calendar; the first daily bar or an explicit date only locates the request."""
-    from cnequity.storage.repairs.stock_listing_dates import repair_stock_listing_dates
-
-    _emit(
-        repair_stock_listing_dates(
-            _cfg(config_path),
-            apply=apply,
-            refresh_sources=refresh_sources,
-            max_sessions=max_sessions,
-            event_dates=tuple(day.date() for day in event_date),
-        )
-    )
-
-
-@repair.command("layout")
-@click.argument("dataset")
-@config_option
-@click.option(
-    "--apply",
-    is_flag=True,
-    help=N_("Write and publish a new version; by default only prints the plan."),
-)
-def layout(dataset: str, config_path: str, apply: bool):
-    """Merge files under a partitioned dataset's root or a wrong-key directory into the registered partitions.
-
-    \b
-    Several observations of one primary key only fill each other's blanks when their non-null values agree exactly; conflicting keys keep one whole row by the canonical rules.
-    All original observations of duplicated keys are written to _quarantine as evidence, and old versions are kept.
-
-    """
-    from cnequity.storage.repairs.layout import LayoutRepairError, repair_layout
-
-    try:
-        _emit(repair_layout(_cfg(config_path), dataset.lower(), apply=apply))
-    except LayoutRepairError as exc:
-        raise click.ClickException(str(exc)) from exc
-
-
-@repair.command("corporate-action-gaps")
-@config_option
-@click.option(
-    "--apply",
-    is_flag=True,
-    help=N_(
-        "Fetch from Baostock and publish a new version; by default only prints the plan offline."
-    ),
-)
-def corporate_action_gaps(config_path: str, apply: bool):
-    """Add the ex-rights events where both the Sina and Baostock factors step but the lake has no record.
-
-    \b
-    Based on the evidence of the latest `cne derive adj_factor_source`. A record within 10 days whose date is off, and whose
-    terms explain the step, moves to the step date; the rest fetch dividends from Baostock by security and year,
-    accepting only rows whose ex-date is exactly the step date and whose terms explain the step. What cannot be explained stays a gap and is never invented.
-
-    """
-    from cnequity.storage.repairs.corporate_action_gaps import repair_corporate_action_gaps
-
-    try:
-        _emit(repair_corporate_action_gaps(_cfg(config_path), apply=apply))
-    except (ValueError, RuntimeError) as exc:
-        raise click.ClickException(str(exc)) from exc
-
-
-@repair.command("status-traded")
-@config_option
-@click.option(
-    "--start",
-    required=True,
-    type=click.DateTime(formats=["%Y-%m-%d"]),
-    help=N_("Start of the traded-status repair window (YYYY-MM-DD)."),
-)
-@click.option(
-    "--end",
-    required=True,
-    type=click.DateTime(formats=["%Y-%m-%d"]),
-    help=N_("End of the traded-status repair window (YYYY-MM-DD)."),
-)
-@click.option(
-    "--apply",
-    is_flag=True,
-    help=N_("Publish a new version after verification; by default only prints the plan."),
-)
-def status_traded(config_path: str, start, end, apply: bool):
-    """Fill missing status keys from actual trading bars, leaving stock ST unknown.
-
-    \b
-    Only fills stock/ETF keys within known listing periods that have volume above zero and no status row, with source derived_traded.
-    ETF/fund rows are written not-ST, since ST does not apply to funds; earlier fund rows written as unknown are corrected.
-    Does not overwrite other status rows, does not read days without trades as suspensions, and does not create ST coverage evidence.
-    The default preview writes nothing; --apply re-checks the current version, then publishes, keeping the old version.
-
-    """
-    from cnequity.storage.repairs.status_traded import repair_status_traded
-
-    if end < start:
-        raise click.BadParameter(_("--end must be on or after --start"))
-    _emit(repair_status_traded(_cfg(config_path), start=start.date(), end=end.date(), apply=apply))
-
-
-@repair.command("repartition")
-@click.argument("dataset", required=False)
-@config_option
-@click.option("--all", "do_all", is_flag=True, help=N_("Every dataset whose layout needs it."))
-@click.option(
-    "--apply", is_flag=True, help=N_("Rewrite and swap the partitions; by default only previews.")
-)
-def repartition(dataset: str | None, config_path: str, do_all: bool, apply: bool):
-    """Rewrite a dataset's partitions at its registered granularity.
-
-    \b
-    Without a dataset or --all it lists what is out of layout. With one it previews the effect
-    (files, partitions, size); --apply rewrites under the lake lock and swaps the dataset root.
-    Reads work whatever span the directories have, so this reclaims space and file opens rather
-    than fixing correctness: the audit points here when a granularity change left an old layout.
-
-    """
-    from cnequity.storage.repairs.repartition import (
-        RepartitionError,
-        repartition_candidates,
-        repartition_dataset,
-    )
-
-    if dataset and do_all:
-        raise click.UsageError(_("Give a dataset or --all, not both."))
-    cfg = _cfg(config_path)
-    candidates = repartition_candidates(cfg)
-    if not dataset and not do_all:
-        _emit({"needs_repartition": candidates})
-        return
-    results = []
-    for name in [dataset.lower()] if dataset else candidates:
-        try:
-            res = repartition_dataset(cfg, name, dry_run=not apply)
-        except RepartitionError as exc:
-            raise click.ClickException(str(exc)) from exc
-        results.append(
-            {
-                "dataset": res.dataset,
-                "changed": res.changed,
-                "rows": res.rows,
-                "files": f"{res.files_before} -> {res.files_after}",
-                "partitions": f"{res.partitions_before} -> {res.partitions_after}",
-                "mb": f"{res.bytes_before / 1e6:.1f} -> {res.bytes_after / 1e6:.1f}",
-                "mb_saved": round(res.bytes_saved / 1e6, 1),
-            }
-        )
-    _emit({"applied": apply, "results": results})
 
 
 # Each of these used to be a mode flag on `cne backfill`, valid for one dataset,
@@ -689,15 +751,19 @@ def repair_ex_dates(config_path, ex_dates_str, symbols_str, apply):
     """Request historical ex-rights rows from EastMoney for the given ex-dates, day by day.
 
     The backfill path's primary source is TDX; only EastMoney's per-day filter reaches rows
-    before 2015-09-29.
+    before 2015-09-29. The request window is the named dates, so a 1990s ex-date is not
+    refused by the default 2001 backfill floor.
     """
     raw_dates = [d.strip() for d in ex_dates_str.split(",") if d.strip()]
+    dates = tuple(parse_date_option(value, "--ex-dates") for value in raw_dates)
     _run_repair(
         "ex-dates",
         config_path,
         apply,
+        start_str=min(dates).isoformat(),
+        end_str=max(dates).isoformat(),
         symbols_str=symbols_str,
-        ex_dates=tuple(parse_date_option(value, "--ex-dates") for value in raw_dates),
+        ex_dates=dates,
     )
 
 
@@ -749,6 +815,27 @@ def repair_bar_turnover(config_path, start_str, end_str, symbols_str, peer_revie
         end_str=end_str,
         symbols_str=symbols_str,
         peer_review=peer_review,
+    )
+
+
+@repair.command("ths-bars")
+@config_option
+@_with(*_window_options)
+@comma_option("--symbols", "symbols_str", help=N_("Comma-separated symbols."))
+@apply_option
+def repair_ths_bars(config_path, start_str, end_str, symbols_str, apply):
+    """Replace stored THS daily_bars rows that the session's saved Sina quotes contradict.
+
+    THS can serve a bar that stops mid-session hours after the close. Each contradicted bar is
+    fetched again and replaced only when it now matches Sina's close and volume.
+    """
+    _run_repair(
+        "ths-bars",
+        config_path,
+        apply,
+        start_str=start_str,
+        end_str=end_str,
+        symbols_str=symbols_str,
     )
 
 

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import click
 
-from cnequity.cli._root import cli
+from cnequity.cli._root import LocalizedGroup, cli
 from cnequity.cli._shared import (
     DEMO_CONFIG,
     DEMO_DATA_ROOT,
@@ -30,16 +30,17 @@ from cnequity.cli._shared import (
     ingest_scope_label,
     parse_date_option,
     resolve_config_path,
+    shell_path,
     star_hint_once,
 )
 from cnequity.config import validate_config, write_user_config
+from cnequity.domain.datasets import BACKFILL_START
 from cnequity.domain.market_time import shanghai_today
 from cnequity.i18n import N_, _, localize
 from cnequity.orchestrator.engine import JobEngine
-from cnequity.orchestrator.run_lock import INIT_JOB_LOCK, is_run_locked
-from cnequity.run_scope import set_backfill
-from cnequity.steps.common import BACKFILL_START
+from cnequity.run_scope import backfill_of, set_backfill
 from cnequity.storage.layout import init_data_layout
+from equitylake_core.runs import is_run_locked
 
 # `cne init --profile quick`. Three years is the shortest window that still
 # spans a full A-share cycle plus two annual report seasons, so the lake it
@@ -396,12 +397,16 @@ def init(
 
     _reject_foreign_options(profile, _DEMO_ONLY)
     _progress_logging(quiet)
+    if resume or resume_run_id:
+        from cnequity.cli.sync_cmds import suggest_sync
+
+        suggest_sync("init", "cne init --resume", "cne sync")
     created = _create_default_config_if_missing(config_path)
     cfg = _cfg(config_path)
     if created:
         click.echo(
             _(
-                "No config found; wrote {config_path} with defaults (data.root = {data_root}). Edit it if needed, then re-run `cne init`."
+                "No config found; wrote {config_path} with defaults (data.root = {data_root}) and initializing with it now. To put the lake elsewhere, stop with Ctrl-C, edit that file and re-run `cne init`."
             ).format(config_path=config_path, data_root=cfg.data_root)
         )
     init_data_layout(cfg)
@@ -411,7 +416,7 @@ def init(
 
     # After the layout-only exit: a command that finishes in a second has
     # nothing to leave behind but an empty file.
-    log_path = attach_log_file(cfg, "init", quiet=quiet)
+    log_path = attach_log_file(cfg, "init")
 
     # On a weekend or holiday "today" has no session: the Beijing board and the
     # exchange status pages answer nothing for it, which left a lake built on a
@@ -432,9 +437,9 @@ def init(
             # to be refused here — the one command the operator had left,
             # answering "no" to the one thing they were trying to do. The
             # refusal is right for a *live* peer and wrong for a dead one, and
-            # the init lock tells them apart: a killed process releases it as
-            # the kernel reaps it, while a running one holds it throughout.
-            if is_run_locked(cfg.meta_root, INIT_JOB_LOCK):
+            # the run's own lock tells them apart: a killed process releases it
+            # as the kernel reaps it, while a running one holds it throughout.
+            if is_run_locked(cfg.meta_root, str(incomplete["run_id"])):
                 raise click.ClickException(
                     _(
                         "An init is already running (run {run_id}). Wait for it to finish, or stop it before starting a new one."
@@ -453,7 +458,7 @@ def init(
         ""
         if click.get_current_context().get_parameter_source("config_path")
         is click.core.ParameterSource.DEFAULT
-        else f" --config {config_path}"
+        else f" --config {shell_path(config_path)}"
     )
     _init_preflight(cfg, skip=no_preflight, config_arg=config_arg)
 
@@ -503,12 +508,21 @@ def init(
             resume_run_id=resume_run_id,
             keep_going=keep_going,
         )
-    from cnequity.cli.init_summary import render_init_summary, save_init_result
+    from cnequity.cli.init_summary import (
+        beijing_missing,
+        delisted_missing,
+        render_init_summary,
+        save_init_result,
+    )
 
+    if result.get("run_id"):
+        result["delisted_missing"] = delisted_missing(cfg, str(result["run_id"]))
     result_path = save_init_result(
         log_path.parent if log_path is not None else cfg.data_root / "logs", result
     )
-    exit_code = _run_status_exit_code(str(result.get("status", "failed")))
+    exit_code = _run_status_exit_code(
+        str(result.get("status", "failed")), result.get("reason_code")
+    )
     if exit_code and result.get("lake_usable"):
         # Bars are published; what is owed resumes with the next `cne init`.
         exit_code = 0
@@ -523,6 +537,9 @@ def init(
             data_root=cfg.data_root,
             log_path=log_path,
             result_path=result_path,
+            beijing_from=(backfill_of(cfg).start or history_start or td)
+            if beijing_missing(cfg)
+            else None,
         ):
             click.echo(line)
     if schedule and not exit_code:
@@ -539,23 +556,24 @@ def init(
 
 def _init_preflight(cfg, *, skip: bool, config_arg: str) -> None:
     """Fail in seconds when TDX is unreachable, rather than minutes into a step."""
-    from cnequity.diagnostics.preflight import (
-        PREFLIGHT_BUDGET_SECONDS,
-        preflight_skip_reason,
-        run_init_preflight,
-    )
+    from cnequity.diagnostics.preflight import preflight_skip_reason, run_init_preflight
     from cnequity.diagnostics.source_health import STATUS_LABELS, ProbeStatus
 
     if preflight_skip_reason(cfg, requested_skip=skip):
         return
-    click.echo(
-        _("Network preflight (at most {PREFLIGHT_BUDGET_SECONDS:g} seconds):").format(
-            PREFLIGHT_BUDGET_SECONDS=PREFLIGHT_BUDGET_SECONDS
-        ),
-        err=True,
+    click.echo(_("Network preflight:"), err=True)
+    outcome = run_init_preflight(
+        cfg, on_wait=lambda: click.echo(_("  Still waiting for the TDX hosts to answer…"), err=True)
     )
-    outcome = run_init_preflight(cfg)
     for result in outcome.results:
+        if result.key in outcome.undecided:
+            click.echo(
+                _(
+                    "  {label}: no answer yet, so no sign it is unreachable; starting the init. If its first step stalls, run cne sources probe{config_arg}"
+                ).format(label=_(result.label), config_arg=config_arg),
+                err=True,
+            )
+            continue
         label = _(STATUS_LABELS[ProbeStatus(result.status)])
         latency = f"{result.latency_ms}ms" if result.latency_ms is not None else "—"
         line = f"  {label:<4} {_(result.label)}  {latency}"
@@ -567,9 +585,16 @@ def _init_preflight(cfg, *, skip: bool, config_arg: str) -> None:
     if outcome.ok:
         return
     failed = outcome.failed_required[0]
+    if failed.status == ProbeStatus.EMPTY.value:
+        # Reached, so not the network: the hosts gave this session no data (#72, #76).
+        raise click.ClickException(
+            _(
+                "{label} connected but returned no data ({detail}). A whole-market init takes its security list and daily bars from it, so starting now would only fail a few minutes in.\n  This is not a network problem: the hosts accepted the connection but gave the session no market data, which happens when TDX changes its protocol. Upgrade cnequity, or report it at https://github.com/rootSunc/CNEquity/issues.\n  See every data source: cne sources probe{config_arg}"
+            ).format(label=_(failed.label), detail=localize(failed.detail), config_arg=config_arg)
+        )
     raise click.ClickException(
         _(
-            "{label} is unreachable ({detail}). A whole-market init takes its security list and daily bars from it, so starting now would only fail a few minutes in.\n  Check the network or proxy first; networks outside mainland China usually cannot reach TDX.\n  See every data source: cne sources probe{config_arg}\n  If the network is fine and only this probe was slow, add --no-preflight to skip the preflight."
+            "{label} is unreachable ({detail}). A whole-market init takes its security list and daily bars from it, so starting now would only fail a few minutes in.\n  Check the network or proxy first; networks outside mainland China usually cannot reach TDX.\n  See every data source: cne sources probe{config_arg}\n  If TDX does work from this machine, add --no-preflight to skip the check."
         ).format(label=_(failed.label), detail=localize(failed.detail), config_arg=config_arg)
     )
 
@@ -605,7 +630,7 @@ CONFIG_ACTIONS: tuple[str, ...] = ("validate", "create", "show", "diff", "upgrad
 CONFIG_ACTIONS_MOVED: dict[str, str] = {"init": "cne config create"}
 
 
-class _ConfigGroup(click.Group):
+class _ConfigGroup(LocalizedGroup):
     """``cne config``: a moved action is named; an unknown one lists the valid ones.
 
     `cne config init` is the first command a new lake ever runs, so the people
@@ -957,7 +982,13 @@ def _config_upgrade(path: Path, *, dry_run: bool) -> None:
         )
         return
     for item in plan.renamed_keys:
-        if item.shadowed:
+        if item.retired:
+            click.echo(
+                _("Remove [{table}] {key} (it no longer does anything)").format(
+                    table=item.old_table, key=item.old_key
+                )
+            )
+        elif item.shadowed:
             click.echo(
                 _("Remove [{table}] {key} (ignored: [{new_table}] {new_key} is set)").format(
                     table=item.old_table,
@@ -1017,14 +1048,20 @@ def _config_upgrade(path: Path, *, dry_run: bool) -> None:
         raise SystemExit(1)
 
 
-@cli.command()
+@cli.command(short_help=N_("Check the environment, dependencies and config."))
 @config_option
+@click.option(
+    "--online",
+    is_flag=True,
+    help=N_("Also ask PyPI for a newer version and check that the main data sources answer."),
+)
 @click.option("--json", "as_json", is_flag=True, help=N_("Output machine-readable JSON."))
-def doctor(config_path: str, as_json: bool):
+def doctor(config_path: str, online: bool, as_json: bool):
     """Check the environment, optional dependencies and config for things that would quietly break.
 
     \b
-    Needs no config (it runs right after installing) and no network. It exits non-zero only when data would really be lost;
+    Needs no config (it runs right after installing), and no network unless you add --online, which also looks for a newer
+    version and checks the main data sources. It exits non-zero only when data would really be lost or a lake cannot be built;
     the typical case is a source enabled in the config whose package is not installed, which no other command mentions.
 
     """
@@ -1055,10 +1092,16 @@ def doctor(config_path: str, as_json: bool):
             Finding(Severity.ERROR, config_problem, fix="cne config validate --config <path>")
         )
 
+    if online:
+        from cnequity.diagnostics.online import online_findings
+
+        click.echo(_("Checking the version and the data sources (up to 30 seconds)…"), err=True)
+        report.findings.extend(online_findings(cfg, report.environment["cnequity"]))
+
     if as_json:
         emit_json(to_dict(report), indent=2, default=str)
     else:
-        for line in render_text(report):
+        for line in render_text(report, online=online):
             click.echo(line)
 
     if not report.ok:

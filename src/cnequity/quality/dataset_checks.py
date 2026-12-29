@@ -9,13 +9,13 @@ from pathlib import Path
 
 import polars as pl
 
+from cnequity.config.resources import DuckDBResources, resources_for
 from cnequity.domain.datasets import (
     DATASETS,
     PIT_DATASET_NAMES,
     ROW_COUNT_MUTATION_MIN_BASELINE_ROWS,
     ROW_COUNT_MUTATION_MIN_RATIO,
 )
-from cnequity.domain.partitions import granularity_of, parse_partition
 from cnequity.domain.pit import normalize_pit_storage_columns
 from cnequity.domain.schemas import (
     DATASET_SCHEMAS,
@@ -28,15 +28,19 @@ from cnequity.domain.schemas import (
 )
 from cnequity.domain.value_rules import apply_value_rules, placeholder_counts
 from cnequity.query.parquet_scan import (
-    dataset_has_parquet,
+    dataset_files,
+    dataset_loose_files,
+    dataset_partition_files,
+    dataset_partitions,
+    has_dataset,
     lazy_mock_row_count,
     lazy_n_unique_symbol,
     lazy_row_count,
-    list_partitions,
-    partition_files_in_range,
+    scan_dataset,
     scan_parquet_files,
-    scan_parquet_root,
 )
+from cnequity.storage.locator import logical_root
+from equitylake_core.partitions import granularity_of, parse_partition
 
 _AUDIT_SAMPLE_FILES = 20
 
@@ -67,7 +71,7 @@ def _schema_contract_scan(
         except SchemaValidationError as exc:
             invalid.append(
                 {
-                    "file": path.relative_to(root).as_posix(),
+                    "file": _relative(path, root).as_posix(),
                     "message": str(exc),
                 }
             )
@@ -75,7 +79,7 @@ def _schema_contract_scan(
             unreadable_count += 1
             invalid.append(
                 {
-                    "file": path.relative_to(root).as_posix(),
+                    "file": _relative(path, root).as_posix(),
                     "message": f"unreadable parquet or schema: {exc}",
                 }
             )
@@ -91,7 +95,7 @@ def _schema_contract_scan(
             "check": "schema_contract",
             "message": (
                 f"{len(invalid)} parquet file(s) violate the stored schema contract in "
-                f"curated {dataset}{suffix}"
+                f"published {dataset}{suffix}"
             ),
             "files_checked": len(files),
             "invalid_files": len(invalid),
@@ -224,16 +228,87 @@ def _validate_parquet_file(path: Path, dataset: str) -> None:
         )
 
 
-def _unreadable_parquet_finding(files: list[Path], dataset: str, root: Path) -> dict | None:
+class FooterLedger:
+    """Files whose Parquet footer last read cleanly, by size and modification time.
+
+    A published file is never rewritten in place, so one whose size and
+    modification time still match has the footer that read cleanly before;
+    a daily audit then pays a ``stat`` for it instead of a footer read
+    (29,000 historical files, about 9 s a day). A replaced, truncated or
+    deleted file no longer matches and is read again. Damage that keeps both
+    (bit rot) is left to the weekly full audit, which reads every file.
+
+    Only the files this audit saw are written back, so the ledger never
+    outgrows the lake.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._known: dict[str, tuple[int, int]] = {}
+        self._seen: dict[str, tuple[int, int]] = {}
+        try:
+            known = pl.read_parquet(path)
+            self._known = {
+                row[0]: (row[1], row[2])
+                for row in known.select("path", "size", "mtime_ns").iter_rows()
+            }
+        except Exception:  # noqa: BLE001 - a missing or damaged ledger means "read every footer"
+            self._known = {}
+
+    @staticmethod
+    def _signature(path: Path) -> tuple[int, int] | None:
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        return st.st_size, st.st_mtime_ns
+
+    def unchanged(self, path: Path) -> bool:
+        key = str(path)
+        signature = self._signature(path)
+        if signature is None or self._known.get(key) != signature:
+            return False
+        self._seen[key] = signature
+        return True
+
+    def readable(self, path: Path) -> None:
+        signature = self._signature(path)
+        if signature is not None:
+            self._seen[str(path)] = signature
+
+    def save(self) -> None:
+        from equitylake_core.files import write_parquet_atomic
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        write_parquet_atomic(
+            self.path,
+            pl.DataFrame(
+                {
+                    "path": list(self._seen),
+                    "size": [s for s, _ in self._seen.values()],
+                    "mtime_ns": [m for _, m in self._seen.values()],
+                },
+                schema={"path": pl.Utf8, "size": pl.Int64, "mtime_ns": pl.Int64},
+            ),
+        )
+
+
+def _unreadable_parquet_finding(
+    files: list[Path], dataset: str, root: Path, ledger: FooterLedger | None = None
+) -> dict | None:
     """Check Parquet footers without validating every row in a normal audit."""
     unreadable: list[dict[str, str]] = []
     for path in files:
+        if ledger is not None and ledger.unchanged(path):
+            continue
         try:
             pl.read_parquet_schema(path)
+            if ledger is not None:
+                ledger.readable(path)
         except (OSError, pl.exceptions.PolarsError, ValueError) as exc:
             unreadable.append(
                 {
-                    "file": path.relative_to(root).as_posix(),
+                    "file": _relative(path, root).as_posix(),
                     "message": f"unreadable parquet or schema: {exc}",
                 }
             )
@@ -246,7 +321,7 @@ def _unreadable_parquet_finding(files: list[Path], dataset: str, root: Path) -> 
         "severity": "error",
         "check": "schema_contract",
         "message": (
-            f"{len(unreadable)} parquet file(s) are unreadable in curated {dataset}{suffix}"
+            f"{len(unreadable)} parquet file(s) are unreadable in published {dataset}{suffix}"
         ),
         "files_checked": len(files),
         "invalid_files": len(unreadable),
@@ -255,13 +330,21 @@ def _unreadable_parquet_finding(files: list[Path], dataset: str, root: Path) -> 
     }
 
 
-def partition_parquet_files(root: Path, partition_col: str, partition_value: str) -> list[Path]:
-    """Files in one partition directory. *partition_value* is the literal
-    directory value — a day, month or year label depending on granularity."""
-    part_dir = root / f"{partition_col}={partition_value}"
-    if not part_dir.exists():
-        return []
-    return sorted(part_dir.glob("**/*.parquet"))
+def _relative(path: Path, root: Path, partition_col: str | None = None) -> Path:
+    """Name a dataset file relative to its logical root.
+
+    Catalog files use bare partition values and retained revisions use Hive
+    partition names. Both can live outside the logical root.
+    """
+    try:
+        return path.relative_to(root)
+    except ValueError:
+        if partition_col:
+            prefix = f"{partition_col}="
+            value = path.parent.name.removeprefix(prefix)
+            if parse_partition(value) is not None:
+                return Path(f"{prefix}{value}", path.name)
+        return Path(path.name)
 
 
 def partition_row_stats(files: list[Path]) -> dict[str, int | None]:
@@ -274,19 +357,17 @@ def partition_row_stats(files: list[Path]) -> dict[str, int | None]:
     }
 
 
-def _partition_stats(root: Path, partition_col: str, value: str) -> dict[str, int | None]:
-    """Rows and symbols in one partition: its files, or its period's rows when it has none.
-
-    A revision published only into the lake catalog has no partition
-    directories; the date-aware scan reads that period from the catalog.
-    """
-    files = partition_parquet_files(root, partition_col, value)
+def _partition_stats(config, dataset: str, partition_col: str, value: str) -> dict[str, int | None]:
+    """Rows and symbols in one partition: its files, or its period's rows when it has none."""
+    files = dataset_partition_files(config, dataset, partition_col, value)
     if files:
         return partition_row_stats(files)
     period = parse_partition(value)
-    if period is None or not dataset_has_parquet(root):
+    if period is None or not has_dataset(config, dataset):
         return {"rows": 0, "symbols": None}
-    lf = scan_parquet_root(root, partition_col=partition_col, start=period.start, end=period.end)
+    lf = scan_dataset(
+        config, dataset, partition_col=partition_col, start=period.start, end=period.end
+    )
     return {"rows": lazy_row_count(lf), "symbols": lazy_n_unique_symbol(lf)}
 
 
@@ -321,6 +402,7 @@ def _partitioned_pk_duplicate_count(
     root: Path,
     *,
     violations: dict[str, int] | None = None,
+    resources: DuckDBResources | None = None,
 ) -> int:
     """Count PK duplicates one on-disk partition at a time.
 
@@ -339,13 +421,15 @@ def _partitioned_pk_duplicate_count(
     prefix = f"{partition_col}="
     groups: dict[str, list[Path]] = {}
     for path in files:
-        try:
-            relative = path.relative_to(root)
-        except ValueError:
-            relative = path
+        relative = _relative(path, root, partition_col)
+        # A file outside any partition folder (compaction's merged files, a
+        # range of settled partitions each) is its own group; the date bounds
+        # below prove the groups disjoint. Lumped together, minute_bars' 117
+        # merged files (258M rows) were one COUNT DISTINCT past the audit's
+        # 512MB and every full audit failed (2026-12-19).
         partition = next(
             (part for part in relative.parts if part.startswith(prefix)),
-            "__root__",
+            f"__file__/{relative}" if partition_col else "__root__",
         )
         groups.setdefault(partition, []).append(path)
 
@@ -360,10 +444,8 @@ def _partitioned_pk_duplicate_count(
     with tempfile.TemporaryDirectory(prefix="cnequity-pk-") as scratch:
         con = duckdb.connect(":memory:")
         try:
-            con.execute("SET memory_limit='512MB'")
-            con.execute("SET threads=1")
+            (resources or resources_for(None, "audit")).apply(con, scratch=Path(scratch))
             con.execute("SET preserve_insertion_order=false")
-            con.execute("SET temp_directory=?", [scratch])
             if dataset in PIT_DATASET_NAMES:
                 # Legacy files lack revision IDs. Normalize one file at a time
                 # so old/new layouts share the same physical vintage key.
@@ -434,7 +516,9 @@ def _partitioned_pk_duplicate_count(
     return duplicate_count
 
 
-def _full_scalar_stats(files: list[Path], dataset: str) -> tuple[int, int, dict[str, int]]:
+def _full_scalar_stats(
+    files: list[Path], dataset: str, resources: DuckDBResources | None = None
+) -> tuple[int, int, dict[str, int]]:
     """Return row/mock/null totals with one bounded scalar Parquet query."""
     if not files:
         return 0, 0, {}
@@ -461,8 +545,7 @@ def _full_scalar_stats(files: list[Path], dataset: str) -> tuple[int, int, dict[
 
     con = duckdb.connect(":memory:")
     try:
-        con.execute("SET memory_limit='512MB'")
-        con.execute("SET threads=1")
+        (resources or resources_for(None, "audit")).apply(con)
         row = con.execute(query, [MOCK_SOURCE, [str(path) for path in files]]).fetchone()
     finally:
         con.close()
@@ -618,14 +701,16 @@ def check_partition_row_mutation(
 
 
 def audit_curated_dataset(
+    config,
     dataset: str,
     partition_col: str | None,
-    root: Path,
     trade_date: date,
     *,
     full: bool = False,
     stale: bool = False,
     partitions: frozenset[str] | None = None,
+    resources: DuckDBResources | None = None,
+    footers: FooterLedger | None = None,
 ) -> list[dict]:
     """Audit the current partition, or every historical file when ``full``.
 
@@ -643,6 +728,9 @@ def audit_curated_dataset(
     Per-run audits stay bounded to the partition touched today. The explicit
     full-lake health path opts into a file-by-file historical schema scan and
     whole-dataset PK/null checks so old corruption cannot remain invisible.
+
+    ``footers`` lets a per-run audit skip historical footers that read
+    cleanly before and have not changed since (see :class:`FooterLedger`).
     """
     findings: list[dict] = []
     from cnequity.domain.datasets import DATASETS
@@ -655,24 +743,32 @@ def audit_curated_dataset(
         else ("error" if required else "warning")
     )
 
-    if not root.exists():
+    # Names the dataset's files in findings; reads go by name.
+    root = logical_root(config, dataset)
+    published = has_dataset(config, dataset)
+    if not root.exists() and not published:
+        from cnequity.domain.datasets import RETIRED_STEPS
+
+        if dataset in RETIRED_STEPS:
+            # Nothing can fetch it any more; a lake without its history lacks nothing.
+            return findings
         findings.append(
             {
                 "dataset": dataset,
                 "severity": empty_severity,
                 "check": "exists",
-                "message": f"No curated data for {dataset}",
+                "message": f"No published data for {dataset}",
             }
         )
         return findings
 
-    if not dataset_has_parquet(root):
+    if not published:
         findings.append(
             {
                 "dataset": dataset,
                 "severity": empty_severity,
                 "check": "non_empty",
-                "message": f"Empty curated {dataset}",
+                "message": f"Empty published {dataset}",
             }
         )
         return findings
@@ -684,15 +780,15 @@ def audit_curated_dataset(
 
     pk_files: list[Path] | None = None
     if full:
-        audit_files = sorted(root.rglob("*.parquet"))
+        audit_files = dataset_files(config, dataset)
         if partitions is not None:
             if partition_col is None or partition_col not in PRIMARY_KEYS.get(dataset, []):
                 pk_files = audit_files
             audit_files = [
                 path
                 for path in audit_files
-                if len(path.relative_to(root).parts) > 1
-                and path.relative_to(root).parts[0] in partitions
+                if len(_relative(path, root, partition_col).parts) > 1
+                and _relative(path, root, partition_col).parts[0] in partitions
             ]
             if not audit_files:
                 # Every requested partition was removed: nothing left to scan.
@@ -708,7 +804,7 @@ def audit_curated_dataset(
     elif partition_col is not None:
         # The audited unit is the partition holding trade_date, which under
         # month/year granularity is a period rather than the single day.
-        partitions = list_partitions(root, partition_col)
+        partitions = dataset_partitions(config, dataset, partition_col)
         # No partition covers the audited day when a dataset is behind or its
         # capture is switched off. Falling back to the whole dataset made the
         # *bounded* daily audit the expensive one: `trade_ticks` stopped in
@@ -728,21 +824,22 @@ def audit_curated_dataset(
             partition_value = current.value
             prior = [p for p in partitions if p.start < current.start]
             previous_value = prior[-1].value if prior else None
-            part_files = partition_parquet_files(root, partition_col, current.value)
+            part_files = dataset_partition_files(config, dataset, partition_col, current.value)
             if part_files:
                 audit_files = part_files
                 audit_lf = scan_parquet_files(part_files)
             else:
-                audit_lf = scan_parquet_root(
-                    root,
+                audit_lf = scan_dataset(
+                    config,
+                    dataset,
                     partition_col=partition_col,
                     start=current.start,
                     end=current.end,
                 )
         else:
-            audit_lf = scan_parquet_root(root, partition_col=partition_col)
+            audit_lf = scan_dataset(config, dataset, partition_col=partition_col)
     else:
-        audit_lf = scan_parquet_root(root, hive=False)
+        audit_lf = scan_dataset(config, dataset, hive=False)
 
     contract_files = audit_files
     if contract_files is None:
@@ -752,21 +849,20 @@ def audit_curated_dataset(
         # the whole dataset.
         if partition_col is not None and partition_value is not None:
             matching = next(
-                (p for p in list_partitions(root, partition_col) if p.value == partition_value),
+                (
+                    p
+                    for p in dataset_partitions(config, dataset, partition_col)
+                    if p.value == partition_value
+                ),
                 None,
             )
             contract_files = (
-                partition_files_in_range(
-                    root,
-                    partition_col,
-                    start=matching.start,
-                    end=matching.end,
-                )
+                dataset_files(config, dataset, start=matching.start, end=matching.end)
                 if matching is not None
                 else []
             )
         else:
-            contract_files = sorted(root.rglob("*.parquet"))
+            contract_files = dataset_files(config, dataset)
     contract, valid_contract_files, readable_contract_files = _schema_contract_scan(
         contract_files, dataset, root
     )
@@ -791,9 +887,10 @@ def audit_curated_dataset(
         # footers first so one old corrupt file cannot abort those checks.
         current_files = set(contract_files)
         historical_unreadable = _unreadable_parquet_finding(
-            [path for path in sorted(root.rglob("*.parquet")) if path not in current_files],
+            [path for path in dataset_files(config, dataset) if path not in current_files],
             dataset,
             root,
+            footers,
         )
         if historical_unreadable is not None:
             findings.append(historical_unreadable)
@@ -829,7 +926,7 @@ def audit_curated_dataset(
     # bounded-memory contract of the full audit.
     sample_df = audit_lf.limit(_AUDIT_SAMPLE_FILES).collect(engine="streaming")
     if full and audit_files is not None:
-        row_count, mock_rows, nulls = _full_scalar_stats(audit_files, dataset)
+        row_count, mock_rows, nulls = _full_scalar_stats(audit_files, dataset, resources)
     else:
         row_count = lazy_row_count(audit_lf)
         mock_rows = lazy_mock_row_count(audit_lf, mock_source=MOCK_SOURCE)
@@ -843,7 +940,7 @@ def audit_curated_dataset(
                 "severity": "error",
                 "check": "mock_source",
                 "message": (
-                    f"{mock_rows} fabricated rows (source={MOCK_SOURCE!r}) in curated {dataset}; "
+                    f"{mock_rows} fabricated rows (source={MOCK_SOURCE!r}) in published {dataset}; "
                     "regenerate with a real source before using downstream"
                 ),
             }
@@ -877,6 +974,7 @@ def audit_curated_dataset(
             partition_col,
             root,
             violations=violations,
+            resources=resources,
         )
     else:
         dupes = _lazy_pk_duplicate_count(audit_lf, dataset)
@@ -886,7 +984,7 @@ def audit_curated_dataset(
                 "dataset": dataset,
                 "severity": "error",
                 "check": "pk_unique",
-                "message": (f"{dupes} duplicate PK rows in audited curated {dataset} partition"),
+                "message": (f"{dupes} duplicate PK rows in audited published {dataset} partition"),
                 "rows_checked": row_count,
                 "duplicate_rows": dupes,
                 "violations": violations,
@@ -905,7 +1003,7 @@ def audit_curated_dataset(
                 "dataset": dataset,
                 "severity": "error",
                 "check": "required_non_null",
-                "message": f"Required fields contain nulls in curated {dataset}: {detail}",
+                "message": f"Required fields contain nulls in published {dataset}: {detail}",
                 "null_counts": nulls,
                 "rows_checked": row_count,
             }
@@ -925,8 +1023,8 @@ def audit_curated_dataset(
 
     if partition_col is not None and partition_value is not None and previous_value is not None:
         try:
-            current_stats = _partition_stats(root, partition_col, partition_value)
-            previous_stats = _partition_stats(root, partition_col, previous_value)
+            current_stats = _partition_stats(config, dataset, partition_col, partition_value)
+            previous_stats = _partition_stats(config, dataset, partition_col, previous_value)
         except (OSError, pl.exceptions.PolarsError, ValueError):
             # The contract finding above is the actionable result for a bad
             # file. Do not let the secondary period-over-period sentinel hide
@@ -971,9 +1069,9 @@ _MIXED_GRANULARITY_PK_SCAN_MAX_FILES = 20_000
 
 
 def check_mixed_partition_granularity(
+    config,
     dataset: str,
     partition_col: str | None,
-    root: Path,
 ) -> dict | None:
     """Error when on-disk partitions span a different period than the registry.
 
@@ -982,15 +1080,15 @@ def check_mixed_partition_granularity(
     put. Whole-layer scans then see the same primary key twice — once in
     ``trade_date=2016-01-04`` and again inside ``trade_date=2016`` — and the
     sampled ``pk_unique`` check (current period only) never notices.
-    ``cne repair repartition`` (with PK dedupe) is the fix.
+    Republishing the dataset at the registry's granularity is the fix.
     """
-    if partition_col is None or not dataset_has_parquet(root):
+    if partition_col is None or not has_dataset(config, dataset):
         return None
     spec = DATASETS.get(dataset)
     if spec is None:
         return None
 
-    partitions = list_partitions(root, partition_col)
+    partitions = dataset_partitions(config, dataset, partition_col)
     if not partitions:
         return None
 
@@ -998,7 +1096,7 @@ def check_mixed_partition_granularity(
     by_gran: dict[str, list[str]] = {}
     for part in partitions:
         by_gran.setdefault(granularity_of(part), []).append(part.value)
-    root_files = sorted(root.glob("*.parquet"))
+    root_files = dataset_loose_files(config, dataset)
     if root_files:
         by_gran["unpartitioned"] = [path.name for path in root_files]
     stale = {g: vals for g, vals in by_gran.items() if g != configured}
@@ -1013,20 +1111,21 @@ def check_mixed_partition_granularity(
     sample = sample[:8]
 
     pk_dupes: int | None = None
-    files = sorted(root.glob("**/*.parquet"))
+    files = dataset_files(config, dataset)
     pk = PRIMARY_KEYS.get(dataset, [])
     if pk and len(files) <= _MIXED_GRANULARITY_PK_SCAN_MAX_FILES:
         # Keep the whole-dataset overlap check lazy as well. Mixed layouts are
         # exactly the case where the old eager collect could pull a large
         # legacy lake into memory before the audit reported the layout error.
-        pk_dupes = _partitioned_pk_duplicate_count(files, dataset, partition_col, root)
+        pk_dupes = _partitioned_pk_duplicate_count(
+            files, dataset, partition_col, logical_root(config, dataset)
+        )
 
     msg = (
         f"{stale_count} partition(s) still at {[g for g in on_disk if g != configured]} "
         f"while registry wants {configured!r} (on disk: {on_disk}). "
         "Overlapping periods republish the same primary key across granularities; "
-        f"quarantine the finer leftovers and run `cne repair repartition {dataset} --apply` "
-        "(a source-checkout script; the PyPI package does not install it)"
+        "republish the dataset at the registry's granularity (a source-checkout task)"
     )
     if pk_dupes:
         msg += f" — {pk_dupes} duplicate PK row(s) visible in a whole-dataset scan"
@@ -1045,24 +1144,24 @@ def check_mixed_partition_granularity(
 
 
 def check_partition_fragmentation(
+    config,
     dataset: str,
     partition_col: str | None,
-    root: Path,
 ) -> dict | None:
     """Flag a dataset partitioned far finer than its row volume justifies.
 
     Guards the granularity choice in the registry: a new dataset added with the
     default day partitioning, or an existing one whose volume never grew into
     it, otherwise quietly accumulates thousands of near-empty files that every
-    scan has to open. ``cne repair repartition`` is the fix.
+    scan has to open. Coarsening the registry and republishing is the fix.
     """
-    if partition_col is None or not dataset_has_parquet(root):
+    if partition_col is None or not has_dataset(config, dataset):
         return None
-    partitions = list_partitions(root, partition_col)
+    partitions = dataset_partitions(config, dataset, partition_col)
     if len(partitions) < PARTITION_FRAGMENTATION_MIN_PARTITIONS:
         return None
 
-    files = sorted(root.glob("**/*.parquet"))
+    files = dataset_files(config, dataset)
     rows = lazy_row_count(scan_parquet_files(files))
     avg = rows / len(partitions)
     if avg >= PARTITION_FRAGMENTATION_MIN_ROWS:
@@ -1079,8 +1178,7 @@ def check_partition_fragmentation(
             f"{len(partitions)} partitions hold {rows} rows ({avg:.1f} per partition, "
             f"{total_bytes / 1e6:.1f}MB across {len(files)} files) — mostly parquet "
             f"metadata. Reads are unaffected. Configured granularity is {granularity!r}; "
-            "a source checkout can coarsen it in the registry and run "
-            f"`cne repair repartition {dataset} --apply`"
+            "a source checkout can coarsen it in the registry and republish the dataset"
         ),
         "partitions": len(partitions),
         "rows": rows,

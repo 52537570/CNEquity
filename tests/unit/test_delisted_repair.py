@@ -4,13 +4,15 @@ import json
 from datetime import date, datetime, timezone
 
 import polars as pl
+from tests.catalog_seed import commit_tree
 
 from cnequity.config import Config
 from cnequity.domain.schemas import DAILY_BARS_SCHEMA
+from cnequity.query.parquet_scan import dataset_files
 from cnequity.steps.delisted import (
-    _ingested_symbols,
     catalog_path,
     delisted_symbols_in_window,
+    publish_delisting_evidence,
     repair_delisted_instruments,
 )
 from cnequity.storage.parquet import StagingWriter
@@ -45,6 +47,8 @@ def _cfg(tmp_path, catalog: dict[str, str], live=("600519.SH",)):
     path = catalog_path(cfg)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"delisted": catalog, "never_issued": []}))
+    # Readers take the published copy, as the delisting step leaves it.
+    publish_delisting_evidence(cfg)
     inst = cfg.curated_root / "instruments"
     inst.mkdir(parents=True, exist_ok=True)
     symbols, name_list = [], []
@@ -92,15 +96,14 @@ def test_repair_writes_instruments_from_existing_bar_spans(tmp_path):
     assert "600519.SH" in staged["symbol"].to_list()
 
 
-def test_repair_marks_catalogued_symbols_with_bars_as_ingested(tmp_path):
+def test_repair_leaves_only_catalogued_symbols_without_bars_pending(tmp_path):
     cfg = _cfg(tmp_path, {"600070.SH": "2025-04-10", "600071.SH": "2024-01-01"})
     _write_bars(cfg, "600070.SH", date(2016, 3, 1), date(2025, 4, 10))
 
     result = repair_delisted_instruments(cfg, "run-1")
 
-    assert "600070.SH" in _ingested_symbols(cfg)
-    assert "600071.SH" not in _ingested_symbols(cfg)
-    assert delisted_symbols_in_window(cfg, date(2016, 1, 1)) == ["600071.SH"]
+    # The lake holds 600070's history from the window's start; 600071 has none.
+    assert delisted_symbols_in_window(cfg, date(2016, 3, 1)) == ["600071.SH"]
     assert result["still_need_bars"] == ["600071.SH"]
     assert result["status"] == "warning"
 
@@ -123,7 +126,8 @@ def test_repair_and_compact_publish_a_catalog_without_subscription_placeholders(
     ).write_parquet(catalog)
     store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root)
     for dataset in ("instruments", "daily_bars"):
-        store.commit(
+        commit_tree(
+            store,
             dataset,
             run_id="seed",
             changed_files=sorted((cfg.curated_root / dataset).rglob("*.parquet")),
@@ -136,7 +140,7 @@ def test_repair_and_compact_publish_a_catalog_without_subscription_placeholders(
     step_compact(cfg, date(2026, 7, 24), "run-1", {})
 
     # The stub must leave the catalog readers see, not only the mutable tree.
-    published = pl.read_parquet(store.current_root("instruments"), hive_partitioning=False)
+    published = pl.read_parquet(dataset_files(cfg, "instruments"))
     assert sorted(published["symbol"].to_list()) == ["600070.SH", "600519.SH"]
 
 

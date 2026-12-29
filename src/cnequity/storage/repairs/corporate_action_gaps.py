@@ -1,11 +1,19 @@
-"""Close the ``corporate_actions`` gaps that two factor vendors agree on.
+"""Close the ``corporate_actions`` gaps the lake's own evidence shows.
 
-Factor arbitration finds ex-dates where Sina's and Baostock's factors both
-step but the lake records no action. Two causes, repaired differently:
+A gap is an ex-rights session the lake records no action for. Two things show one:
+
+* factor arbitration, where Sina's and Baostock's factors both step;
+* the exchange, whose previous close for a recent session is not the last
+  traded close. The lake's factor cannot show this one: it is fetched again
+  only once an action is recorded, so an event no dividend feed carries (a
+  restructuring conversion) would hide itself.
+
+Two causes, repaired differently:
 
 * **Misdated rows.** The lake holds the same event a few days off (TDX dates
   on a Saturday, or a day early), on a date where neither factor steps. When
-  that row's own terms explain the step, it is moved to the step date.
+  that row's own terms explain the step, it is moved to the step date and its
+  source becomes ``<vendor>_redated``; the revision lists every move.
 * **Missing rows.** Nothing nearby: Baostock's dividend endpoint is asked for
   that symbol and year only, and a row is added only when its ex-date is the
   step date and its terms explain the step.
@@ -20,18 +28,24 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import polars as pl
 
 from cnequity.config import Config
 from cnequity.domain.action_sessions import effective_session
-from cnequity.domain.canonical import dedupe_by_primary_key, dedupe_lazy_by_primary_key
-from cnequity.domain.schemas import sanitize_dataset_rows, validate_dataframe, with_provenance
-from cnequity.file_lock import lake_mutation_lock
-from cnequity.query.parquet_scan import scan_parquet_root
-from cnequity.storage.parquet import CuratedWriter
+from cnequity.domain.canonical import dedupe_by_primary_key
+from cnequity.domain.schemas import (
+    PRIMARY_KEYS,
+    sanitize_dataset_rows,
+    validate_dataframe,
+    with_provenance,
+)
+from cnequity.domain.symbols import is_baostock_stock
+from cnequity.query.parquet_scan import scan_dataset
+from cnequity.storage.lake_write import planned_on
+from cnequity.storage.repairs.publish import PartitionRewrite, scan_published
 from cnequity.storage.revisions import RevisionStore
 
 logger = logging.getLogger(__name__)
@@ -42,20 +56,39 @@ _MAX_OFFSET_DAYS = 10
 # Terms explain a step within this relative error, or this absolute floor.
 _FIT_RELATIVE = 0.1
 _FIT_ABSOLUTE = 5e-4
+# A stock's previous close is stated to the cent: less than one is no ex-rights step.
+_CENT = 0.0099
+# How far back the close before a halt is looked for.
+_LONGEST_HALT = timedelta(days=400)
 
 Fetch = Callable[..., tuple[pl.DataFrame, list[str]]]
 
+#: Suffix on the source of a row this repair moved to another ex-date. It keeps
+#: the vendor's name, so the vendor's terms still apply (``<vendor>_<detail>``),
+#: and lets a reader exclude moved rows.
+REDATED_SUFFIX = "_redated"
 
-def latest_arbitration_evidence(config: Config) -> Path:
+
+def redated_source(source: pl.Expr) -> pl.Expr:
+    """*source* marked as moved by this repair; a label already marked stays as it is."""
+    return (
+        pl.when(source.str.ends_with(REDATED_SUFFIX))
+        .then(source)
+        .otherwise(source + pl.lit(REDATED_SUFFIX))
+    )
+
+
+def latest_arbitration_evidence(config: Config) -> Path | None:
+    """What ``cne derive adj_factor_source`` last wrote, or None on a lake that never ran it."""
     folder = config.meta_root / "quality" / "evidence"
-    found = sorted(folder.glob("adj_factor_source_arbitration-*.json"))
-    if not found:
-        raise RuntimeError("no factor arbitration evidence; run `cne derive adj_factor_source`")
-    return found[-1]
+    return max(folder.glob("adj_factor_source_arbitration-*.json"), default=None)
 
 
-def _missing_steps(evidence: Path) -> pl.DataFrame:
-    rows = json.loads(evidence.read_text(encoding="utf-8")).get("verdict_rows") or []
+def _arbitrated_steps(evidence: Path | None) -> pl.DataFrame:
+    """``(symbol, step_date, step)`` where both factor vendors step and no action is recorded."""
+    rows = []
+    if evidence is not None:
+        rows = json.loads(evidence.read_text(encoding="utf-8")).get("verdict_rows") or []
     frame = pl.DataFrame(
         rows, schema_overrides={"ex_date": pl.Utf8, "bao_step": pl.Float64}, strict=False
     )
@@ -65,6 +98,54 @@ def _missing_steps(evidence: Path) -> pl.DataFrame:
         "symbol",
         pl.col("ex_date").str.to_date().alias("step_date"),
         pl.col("bao_step").abs().alias("step"),
+    )
+
+
+def _exchange_steps(config: Config, actions: pl.DataFrame, today: date) -> pl.DataFrame:
+    """The same for recent sessions whose stated previous close is not the last traded close.
+
+    Stocks only: a fund's previous close also drops by a cash distribution,
+    which its own feed records.
+    """
+    from cnequity.quality.planned_coverage import SYNC_DAYS
+
+    start = today - timedelta(days=SYNC_DAYS)
+    empty = pl.DataFrame(schema={"symbol": pl.Utf8, "step_date": pl.Date, "step": pl.Float64})
+    try:
+        scan = scan_dataset(
+            config,
+            "daily_bars",
+            partition_col="trade_date",
+            start=start - _LONGEST_HALT,
+            end=today,
+            traded_only=True,
+            canonical="daily_bars",
+        )
+        if "pre_close" not in scan.collect_schema().names():
+            return empty
+        bars = scan.select("symbol", "trade_date", "close", "pre_close").collect()
+    except FileNotFoundError:
+        return empty
+    stepped = (
+        bars.sort("symbol", "trade_date")
+        .with_columns(pl.col("close").shift(1).over("symbol").alias("prev"))
+        .filter(
+            (pl.col("trade_date") >= start)
+            & (pl.col("pre_close") > 0)
+            & ((pl.col("prev") - pl.col("pre_close")).abs() > _CENT)
+        )
+    )
+    names = [s for s in stepped["symbol"].unique().to_list() if is_baostock_stock(s)]
+    stepped = stepped.filter(pl.col("symbol").is_in(names))
+    if stepped.is_empty():
+        return empty
+    recorded = _effective(actions.filter(pl.col("symbol").is_in(names)), bars)
+    return stepped.join(
+        recorded, left_on=["symbol", "trade_date"], right_on=["symbol", "effective"], how="anti"
+    ).select(
+        "symbol",
+        pl.col("trade_date").alias("step_date"),
+        (pl.col("prev") / pl.col("pre_close") - 1).alias("step"),
     )
 
 
@@ -92,11 +173,12 @@ def _terms(actions: pl.DataFrame) -> pl.DataFrame:
 
 def _prev_closes(config: Config, symbols: list[str]) -> pl.DataFrame:
     return (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(
-                config.curated_root / "daily_bars", partition_col="trade_date", traded_only=True
-            ),
+        scan_dataset(
+            config,
             "daily_bars",
+            partition_col="trade_date",
+            traded_only=True,
+            canonical="daily_bars",
         )
         .filter(pl.col("symbol").is_in(symbols))
         .select("symbol", "trade_date", "close")
@@ -113,10 +195,7 @@ def _prev_closes(config: Config, symbols: list[str]) -> pl.DataFrame:
 def _factor_sessions(config: Config, symbols: list[str]) -> pl.DataFrame:
     """Sina hfq factor per traded session: the sessions a factor can step on."""
     return (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(config.derived_root / "adj_factors", partition_col="trade_date"),
-            "adj_factors",
-        )
+        scan_dataset(config, "adj_factors", partition_col="trade_date", canonical="adj_factors")
         .filter((pl.col("adjust_type") == "hfq") & pl.col("symbol").is_in(symbols))
         .select("symbol", "trade_date", "factor")
         .collect()
@@ -223,7 +302,7 @@ def pick_reorg(
     the step's session, and exactly one stated reference price must give the
     step as ``previous close / reference price``.
     """
-    from cnequity.adapters.cninfo.reorg_notices import combine_notices
+    from cnequity.datasets.corporate_actions.cninfo_reorg import combine_notices
 
     steps = {
         (row["symbol"], row["step_date"]): row["step"] for row in unpaired.iter_rows(named=True)
@@ -286,7 +365,7 @@ def pick_reorg(
 
 
 def _default_fetch(config: Config, run_id: str) -> Fetch:
-    from cnequity.adapters.baostock.corporate_actions import fetch_corporate_actions_baostock
+    from cnequity.datasets.corporate_actions.baostock import fetch_corporate_actions_baostock
 
     def fetch(symbols: list[str], start: date, end: date) -> tuple[pl.DataFrame, list[str]]:
         return fetch_corporate_actions_baostock(
@@ -303,6 +382,7 @@ def _default_fetch(config: Config, run_id: str) -> Fetch:
 
 def repair_corporate_action_gaps(
     config: Config,
+    today: date,
     *,
     apply: bool = False,
     evidence: Path | None = None,
@@ -311,12 +391,13 @@ def repair_corporate_action_gaps(
 ) -> dict:
     """Plan (default, offline) or fetch and publish the gap repair.
 
+    The exchange's previous closes are read for the ``SYNC_DAYS`` before *today*.
     The Baostock sweep runs outside the lake mutation lock, so a scheduled
     run can still publish during it; the plan is recomputed under the lock
     before anything is written.
     """
     evidence = evidence or latest_arbitration_evidence(config)
-    plan = _plan(config, evidence, ensure=False)
+    plan = _plan(config, evidence, today)
     if not apply or plan["missing"].is_empty():
         return plan["report"]
     run_id = f"corporate-action-gaps-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
@@ -330,42 +411,46 @@ def repair_corporate_action_gaps(
         )
         remaining = remaining.join(explained, on=["symbol", "step_date"], how="anti")
     if reorg_fetch is None:
-        from cnequity.adapters.cninfo.reorg_notices import fetch_reorg_notices as reorg_fetch
+        from cnequity.datasets.corporate_actions.cninfo_reorg import (
+            fetch_reorg_notices as reorg_fetch,
+        )
     notices, notice_diagnostics = reorg_fetch(
         config, run_id, list(remaining.select("symbol", "step_date").iter_rows())
     )
-    with lake_mutation_lock(config.meta_root, blocking=True):
-        fresh = _plan(config, evidence, ensure=True)
+    with planned_on(config):
+        fresh = _plan(config, evidence, today)
         fresh["report"]["notice_diagnostics"] = notice_diagnostics[:50]
         return _publish(config, fresh, fetched, failed, notices, run_id=run_id, evidence=evidence)
 
 
-def _plan(config: Config, evidence: Path, *, ensure: bool) -> dict:
+def _plan(config: Config, evidence: Path | None, today: date) -> dict:
     store = RevisionStore(config.meta_root, config.curated_root, config.derived_root)
-    if ensure:
-        store.ensure_current(_DATASET)
-    base = store.current_root(_DATASET)
-    if base is None:
-        raise RuntimeError(f"{_DATASET}: no committed generation to repair")
-    missing = _missing_steps(evidence)
-    report: dict = {"evidence": str(evidence), "missing": missing.height, "applied": False}
-    plan = {"store": store, "missing": missing, "report": report}
-    if missing.is_empty():
-        return plan
-    symbols = sorted(missing.get_column("symbol").unique().to_list())
+    scan = scan_published(config, _DATASET) if store.revision_id(_DATASET) else None
+    if scan is None:
+        # Nothing to compare with: every ex-rights session would look like a gap.
+        missing = _arbitrated_steps(None)
+        return {"missing": missing, "report": {"missing": 0, "applied": False}}
+    original = scan.collect()
     current = dedupe_by_primary_key(
         sanitize_dataset_rows(
-            validate_dataframe(
-                pl.concat(
-                    [pl.read_parquet(p) for p in sorted(base.rglob("*.parquet"))],
-                    how="diagonal_relaxed",
-                ),
-                _DATASET,
-            ),
+            validate_dataframe(original, _DATASET),
             _DATASET,
         ),
         _DATASET,
     )
+    # The arbitrated step first: the exchange's is rounded to the cent.
+    missing = pl.concat(
+        [_arbitrated_steps(evidence), _exchange_steps(config, current, today)]
+    ).unique(["symbol", "step_date"], keep="first", maintain_order=True)
+    report: dict = {
+        "evidence": str(evidence) if evidence else None,
+        "missing": missing.height,
+        "applied": False,
+    }
+    plan = {"store": store, "missing": missing, "report": report}
+    if missing.is_empty():
+        return plan
+    symbols = sorted(missing.get_column("symbol").unique().to_list())
     closes = _prev_closes(config, symbols)
     factors = _factor_sessions(config, symbols)
     moves = plan_moves(
@@ -384,7 +469,14 @@ def _plan(config: Config, evidence: Path, *, ensure: bool) -> dict:
         .unique()
         .height,
     )
-    plan.update(current=current, closes=closes, factors=factors, moves=moves, unpaired=unpaired)
+    plan.update(
+        original=original,
+        current=current,
+        closes=closes,
+        factors=factors,
+        moves=moves,
+        unpaired=unpaired,
+    )
     return plan
 
 
@@ -418,7 +510,7 @@ def _publish(
     notices: dict[tuple[str, date], list[dict]],
     *,
     run_id: str,
-    evidence: Path,
+    evidence: Path | None,
 ) -> dict:
     report, store = plan["report"], plan["store"]
     current, moves = plan["current"], plan["moves"]
@@ -430,14 +522,24 @@ def _publish(
         baostock_failed_sample=failed[:20],
     )
     moved_keys = moves.rename({"d0": "ex_date"})
-    moved = (
-        current.join(moved_keys, on=["symbol", "ex_date"], how="inner")
-        .with_columns(pl.col("step_date").alias("ex_date"))
-        .drop("step_date")
-    )
-    kept = current.join(
-        moved_keys.select("symbol", "ex_date"), on=["symbol", "ex_date"], how="anti"
-    )
+    moved = current.join(moved_keys, on=["symbol", "ex_date"], how="inner")
+    # The vendor's row is not stored under its own label at a date the vendor
+    # never gave: the label says it was redated, and the revision lists each move.
+    report["moved_rows"] = [
+        {
+            "symbol": row["symbol"],
+            "action_type": row["action_type"],
+            "from": str(row["ex_date"]),
+            "to": str(row["step_date"]),
+            "source": row["source"],
+        }
+        for row in moved.sort("symbol", "ex_date", "action_type").iter_rows(named=True)
+    ]
+    keys = PRIMARY_KEYS[_DATASET]
+    removed = moved.select(keys)
+    moved = moved.with_columns(
+        pl.col("step_date").alias("ex_date"), redated_source(pl.col("source")).alias("source")
+    ).drop("step_date")
     if not added.is_empty():
         added = with_provenance(added, source="baostock", data_version="v1")
     reorg = pick_reorg(notices, plan["unpaired"], plan["closes"], plan["factors"])
@@ -445,10 +547,6 @@ def _publish(
     if not reorg.is_empty():
         reorg = with_provenance(reorg, source="cninfo", data_version="v1")
         added = reorg if added.is_empty() else pl.concat([added, reorg], how="diagonal_relaxed")
-    parts = [kept, moved] + ([added] if not added.is_empty() else [])
-    repaired = dedupe_by_primary_key(
-        validate_dataframe(pl.concat(parts, how="diagonal_relaxed"), _DATASET), _DATASET
-    )
     touched = sorted(
         {d.year for d in moves.get_column("d0").to_list()}
         | {d.year for d in moves.get_column("step_date").to_list()}
@@ -456,50 +554,47 @@ def _publish(
     )
     if not touched:
         return report
-    store.materialize_current(_DATASET)
-    writer = CuratedWriter(config.curated_root)
-    changed = [
-        writer.write_partition(
-            _DATASET,
-            "ex_date",
-            str(year),
-            repaired.filter(pl.col("ex_date").dt.year() == year).select(current.columns),
-            "part-merged.parquet",
-        )
-        for year in touched
-    ]
-
-    from cnequity.domain.contracts import contract_fingerprint, dataset_contract
-
-    contract = dataset_contract(_DATASET)
-    from cnequity.quality.publication import check_repair_publication
-
+    # Validation supplies defaults for legacy rows (for example split_factor).
+    # Use those defaults for planning, but preserve all unrelated observations.
+    parts = [moved] + ([added] if not added.is_empty() else [])
+    changes = validate_dataframe(pl.concat(parts, how="diagonal_relaxed"), _DATASET)
+    original = plan["original"]
+    kept = original.join(removed, on=keys, how="anti")
+    if original.height - kept.height != removed.height:
+        raise RuntimeError("corporate action move has ambiguous original keys")
+    if (
+        changes.n_unique(keys) != changes.height
+        or not kept.join(changes, on=keys, how="semi").is_empty()
+    ):
+        raise RuntimeError("corporate action repair would overwrite an existing event")
+    repaired = pl.concat([kept, changes], how="diagonal_relaxed")
     affected_symbols = frozenset(
         moves.get_column("symbol").to_list()
         + (added.get_column("symbol").to_list() if not added.is_empty() else [])
     )
-    publication = check_repair_publication(
-        config, _DATASET, run_id, changed, symbols=affected_symbols
-    )
-    revision = store.commit(
-        _DATASET,
-        run_id=run_id,
-        changed_files=changed,
-        schema_version=int(contract["schema_version"]),
-        contract_fingerprint=contract_fingerprint(contract),
-        metadata={
-            "reason": "corporate_action_gap_repair",
-            "evidence": str(evidence),
-            "moves": moves.height,
-            "added_rows": report["added_rows"],
-            "publication_audit": publication["report_path"],
-        },
-    )
+    with PartitionRewrite(config, store, _DATASET, run_id=run_id, apply=True) as rewrite:
+        for year in touched:
+            rewrite.replace(
+                f"ex_date={year}",
+                repaired.filter(pl.col("ex_date").dt.year() == year),
+            )
+        published = rewrite.publish(
+            {
+                "reason": "corporate_action_gap_repair",
+                "evidence": report["evidence"],
+                "moves": moves.height,
+                "moved_rows": report["moved_rows"],
+                "added_rows": report["added_rows"],
+            },
+            symbols=affected_symbols,
+        )
+    if published is None:
+        raise RuntimeError(f"{_DATASET}: gap repair produced no revision")
     report.update(
         applied=True,
         run_id=run_id,
-        partitions_changed=len(changed),
-        revision=None if revision is None else revision.revision,
-        publication_audit=publication["report_path"],
+        partitions_changed=len(touched),
+        revision=published["revision"],
+        publication_audit=published["publication_audit"],
     )
     return report

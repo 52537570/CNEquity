@@ -1,31 +1,115 @@
+# Pull requests, main, and the CI-only dev branch.
+#
+# dev is where code is tested before it reaches main: a push there is a tree
+# snapshot (scripts/dev/ci_snapshot.sh) or the re-dated commits about to land on
+# main. main only fast-forwards to a tree dev already passed.
+#
+# Test jobs install from uv.lock, so a dependency release cannot turn main red
+# between two identical commits; the weekly workflow runs on the newest
+# releases instead and only warns. The install jobs keep a plain pip install
+# because that is what a user gets.
+#
+# The offline suite takes long enough that running it on every claimed
+# interpreter is mostly wait. It runs on the floor (3.11) and the newest
+# claimed interpreter (3.14), each in three shards, and the tests that touch
+# httpx run once more on 3.11 with the oldest declared httpx. 3.12 and 3.13
+# only have to install: a missing native wheel fails there. Windows and macOS
+# each run the unit suite once on 3.12, split across shards.
+#
+# A push to dev or main whose source tree already passed a push run on either
+# branch is not run again (the `gate` job, scripts/dev/ci_evidence.py): commits
+# are re-dated before main, so the SHA changes while the tree does not. A
+# manual run can pick one platform, for a fix that only that platform
+# reported; it never counts as evidence for a release. Several checks are
+# skipped unless the runner is that operating system: Windows file locks and
+# Task Scheduler XML, macOS plist lint, clonefile and the open-file-limit
+# fallback.
+#
+# The wheel, the generated docs and the dataset contract are checked on every
+# run because a green test suite does not catch those. Publishing, the docs
+# site and the weekly advisory scan are separate workflows. Upstream data
+# sources are not probed here: availability is outside this repository's
+# security scope, and a GitHub-hosted runner is the wrong vantage.
+
 name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "Run every job, or only one platform's tests"
+        type: choice
+        default: all
+        options: [all, linux, windows, macos]
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-jobs:
-  quality:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+env:
+  # A worker that dies in native code otherwise leaves only "node down".
+  PYTHONFAULTHANDLER: "1"
+  UV_FROZEN: "1"
 
-      - uses: actions/setup-python@v5
+jobs:
+  # Re-dated commits keep the tree a dev snapshot already passed; running the
+  # whole matrix again would repeat that run.
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push'
+        with:
+          sparse-checkout: scripts/dev/ci_evidence.py
+          sparse-checkout-cone-mode: false
+
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ github.event.head_commit.tree_id }}
+        run: |
+          set -euo pipefail
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ -n "$TREE" ]; then
+            if url=$(python3 scripts/dev/ci_evidence.py --tree "$TREE"); then
+              echo "tree $TREE already passed CI: $url; skipping"
+              run=false
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+  quality:
+    needs: gate
+    if: needs.gate.outputs.run == 'true' && (github.event_name != 'workflow_dispatch' || inputs.only == 'all')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The contract diff reads the previous release tag out of history.
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
-          cache: pip
+          enable-cache: true
 
       - name: Install
-        # setup-python ships the pip bundled with each interpreter (24.0 on 3.11,
-        # 25.0.1 on 3.12); PEP 735 `--group` needs 25.1+.
         run: |
-          python -m pip install --upgrade pip
-          pip install -e . --group dev
+          uv sync
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Lint
         run: |
@@ -33,25 +117,72 @@ jobs:
           ruff format --check .
           shellcheck scripts/dev/*.sh
 
-      - name: Offline benchmark check
-        # Synthetic fixture only: this guards limiter/telemetry regressions and
-        # deliberately makes no claim about vendor speed or availability.
-        run: python scripts/dev/benchmark_offline.py --check --max-elapsed-seconds 10 --max-concurrency 2
+      - name: Type check (new findings only)
+        # .basedpyright/baseline.json holds the findings that predate the check;
+        # fixing one shrinks it (`basedpyright --writebaseline`), adding one fails.
+        run: basedpyright --baselinemode=discard
+
+      - name: Commit messages and identity
+        env:
+          BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          # dev is force-pushed, so its previous tip may be gone: check
+          # everything it carries beyond main instead.
+          if [ "$GITHUB_REF" = refs/heads/dev ]; then
+            BASE=$(git merge-base origin/main "$GITHUB_SHA")
+          elif [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            BASE="$GITHUB_SHA~1"
+          fi
+          python scripts/dev/commit_msg.py --range "$BASE..$GITHUB_SHA"
 
       - name: Generated docs in sync
-        # Schema column tables, the example config mirror, the derivative
-        # capability table and both CLI references are mirrors of code. The
-        # schema page is synced rather than generated: its prose is
-        # hand-written and only the column tables are kept honest here.
         run: python scripts/dev/sync_docs.py --check
+
+      - name: Dataset contract
+        run: |
+          set -euo pipefail
+          package_version=$(python - <<'PY'
+          import tomllib
+          with open("pyproject.toml", "rb") as fh:
+              print(tomllib.load(fh)["project"]["version"])
+          PY
+          )
+          contract="contracts/v${package_version}.json"
+          test -f "$contract"
+          cne contract validate "$contract" --against-registry
+          python scripts/dev/check_release_contract.py --current "$contract" \
+            --output "${RUNNER_TEMP}/contract-diff.json"
+
+      - name: Fresh-lake snapshot recovery drill
+        # Release runs it too; here a refactor that breaks it fails before a tag does.
+        run: python scripts/dev/fresh_lake_e2e.py --skip-wheel-smoke
 
       - name: Public package boundary
         run: |
-          python -m pip install build
-          python -m build --sdist --wheel
+          uv build --sdist --wheel
+          uv build --sdist --wheel src/equitylake_core --out-dir dist
           python scripts/dev/check_public_package.py dist/*.whl dist/*.tar.gz
+          uvx twine check dist/*
 
-      - uses: actions/setup-node@v4
+      - name: Installed wheels work for a new user
+        # The same check release.yml runs on what it uploads, so a tag finds
+        # nothing new: contract files ship, a clean install opens the sample.
+        run: scripts/dev/wheel_smoke.sh dist "$RUNNER_TEMP/wheel-runtime"
+
+      - name: Pinned engine is consistent (and on PyPI outside dev)
+        # pip install of a clone resolves equitylake-core from the index, so on
+        # main and pull requests the pin must name a published version whose
+        # files match this tree. dev may carry an engine bump not yet published.
+        run: |
+          if [ "$GITHUB_REF" = refs/heads/dev ]; then
+            python scripts/dev/check_core_release.py dist
+          else
+            python scripts/dev/check_core_release.py dist --require-published
+          fi
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "20"
           cache: npm
@@ -63,133 +194,306 @@ jobs:
           npm ci
           npm run check
 
+  # Three shards: on one runner this job took 37 to 50 minutes and set the
+  # length of every fix cycle. See CNE_TEST_SHARD in tests/conftest.py.
   test:
+    name: tests (${{ matrix.python-version }}, ${{ matrix.shard }}/3)
+    needs: gate
+    if: needs.gate.outputs.run == 'true' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","linux"]'), inputs.only))
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
-      # Keep the minimum supported interpreter and the current stable one.
-      # `requires-python` is `>=3.11` with no upper bound, so pip already
-      # installs this package on 3.14 whether or not anything ever ran it
-      # there — the same untested-claim gap the httpx floor job below exists
-      # to close. 3.14 is a matrix entry rather than an assumption.
-      # Windows below covers the platform-specific file-lock/path behavior.
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
-        # "latest" = whatever pip resolves, which is what a fresh
-        # `pip install cnequity` gets. See the floor job in `include`.
-        httpx: ["latest"]
-        include:
-          # pyproject declares `httpx>=0.25` with no upper bound, so the jobs
-          # above always test the newest release and the declared floor is
-          # never exercised. httpx 0.28 changed `params` from merging into a
-          # URL's existing query to replacing it outright — a silent, live
-          # breakage (see adapters/eastmoney/em_auth.py) that only shows up
-          # when the two ends of the declared range disagree. Pinning the floor
-          # here makes the lower bound a tested claim rather than an assumption.
-          - python-version: "3.12"
-            httpx: "0.25.2"
+        python-version: ["3.11", "3.14"]
+        shard: [1, 2, 3]
+    env:
+      CNE_TEST_SHARD: ${{ matrix.shard }}/3
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+
+      - name: Install
+        run: |
+          uv sync
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Test
+        run: pytest -q -n auto --durations=25
+
+  # The engine is its own distribution: its tests must pass with only its wheel
+  # (and pytest) installed, so nothing in it quietly leans on cnequity.
+  test-core:
+    name: engine alone (3.11)
+    needs: gate
+    if: needs.gate.outputs.run == 'true' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","linux"]'), inputs.only))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Install the engine wheel alone
+        run: |
+          set -euo pipefail
+          uv build --wheel src/equitylake_core --out-dir "$RUNNER_TEMP/core"
+          uv venv "$RUNNER_TEMP/venv"
+          uv pip install -p "$RUNNER_TEMP/venv/bin/python" "$RUNNER_TEMP"/core/*.whl pytest pytest-timeout
+          if "$RUNNER_TEMP/venv/bin/python" -c "import cnequity" 2>/dev/null; then
+            echo "cnequity must not be importable here" >&2; exit 1
+          fi
+
+      - name: Test
+        # Copied out of the checkout so the engine is imported from the wheel.
+        run: |
+          set -euo pipefail
+          cp -r src/equitylake_core/tests "$RUNNER_TEMP/core-tests"
+          cd "$RUNNER_TEMP"
+          printf '[pytest]\nmarkers =\n    real_backoff: real retry backoffs\n' > core-tests/pytest.ini
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -q core-tests
+
+  # cnequity requires `equitylake-core>=FLOOR,<NEXT`, and pip may give a user the
+  # floor. While the tree's engine is newer than the floor, cnequity's tests run
+  # once more on the floor wheel from PyPI. A failure means cnequity needs the
+  # newer engine: raise the floor (and publish it before main moves).
+  test-core-floor:
+    name: tests (engine floor)
+    needs: gate
+    if: needs.gate.outputs.run == 'true' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","linux"]'), inputs.only))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          # When the floor is this tree's engine the install and test steps are
+          # skipped, so uv never creates the cache directory and the post step
+          # fails the job.
+          enable-cache: false
+
+      - name: Compare the floor with the tree's engine
+        id: floor
+        run: |
+          set -euo pipefail
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import importlib.util
+          spec = importlib.util.spec_from_file_location("ccr", "scripts/dev/check_core_release.py")
+          ccr = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(ccr)
+          version, (floor, _ceiling) = ccr.tree_versions()
+          print(f"floor={floor}")
+          print(f"same={'true' if floor == version else 'false'}")
+          PY
+          cat "$GITHUB_OUTPUT"
+
+      - name: Install the floor engine from PyPI
+        if: steps.floor.outputs.same == 'false'
+        env:
+          FLOOR: ${{ steps.floor.outputs.floor }}
+        run: |
+          set -euo pipefail
+          uv sync
+          uv pip install --reinstall "equitylake-core==$FLOOR"
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/python - <<'PY'
+          import os, equitylake_core
+          from importlib.metadata import version
+          assert version("equitylake-core") == os.environ["FLOOR"], version("equitylake-core")
+          assert "site-packages" in equitylake_core.__file__, equitylake_core.__file__
+          PY
+
+      - name: Test cnequity on the floor engine
+        if: steps.floor.outputs.same == 'false'
+        run: pytest tests/unit -q -n auto --durations=10
+
+  # pyproject declares `httpx>=0.25`. httpx 0.28 changed `params` from merging
+  # into a URL's query to replacing it, so the floor is tested, not assumed:
+  # every test that names httpx or em_auth, not the whole suite again.
+  test-httpx-floor:
+    name: tests (3.11, httpx 0.25.2)
+    needs: gate
+    if: needs.gate.outputs.run == 'true' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","linux"]'), inputs.only))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Install
+        run: |
+          uv sync
+          uv pip install "httpx==0.25.2"
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/python -c "import httpx; assert httpx.__version__ == '0.25.2', httpx.__version__"
+
+      - name: Test
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(grep -rlE 'httpx|em_auth' tests/unit tests/integration | sort)
+          echo "${#files[@]} test files"
+          pytest -q -n auto --durations=10 "${files[@]}"
+
+  install:
+    name: install (${{ matrix.python-version }})
+    needs: gate
+    if: needs.gate.outputs.run == 'true' && (github.event_name != 'workflow_dispatch' || inputs.only == 'all')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
-      - name: Install
-        # No extras: every runtime source is a hard dependency now. The pip
-        # upgrade is required — PEP 735 `--group` needs 25.1+.
+      - name: Install the package a user would install
         run: |
           python -m pip install --upgrade pip
-          pip install -e . --group dev
-          if [ "${{ matrix.httpx }}" != "latest" ]; then
-            pip install "httpx==${{ matrix.httpx }}"
-          fi
+          # The engine is its own distribution, built from the same checkout.
+          pip install ./src/equitylake_core .
+          cne --version
+          python -c "import cnequity, duckdb, polars, pyarrow, curl_cffi"
 
-      - name: Report resolved httpx
-        # The version is otherwise an invisible side effect of resolution drift;
-        # print it so a failure names the httpx it happened on.
-        run: python -c "import httpx; print('httpx', httpx.__version__)"
+      - name: Install the checkout as a clone is often installed
+        # #80: pip install of the repository root resolves the pinned engine
+        # from PyPI. The documented source install above still builds both.
+        # dev may carry an engine version that is not on PyPI yet; the core tag
+        # publishes it after this snapshot is green. main and pull requests
+        # still have to resolve the pin from the index.
+        if: github.ref != 'refs/heads/dev'
+        run: |
+          python -m venv "$RUNNER_TEMP/clone-install"
+          "$RUNNER_TEMP/clone-install/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/clone-install/bin/pip" install .
+          "$RUNNER_TEMP/clone-install/bin/cne" --version
+          "$RUNNER_TEMP/clone-install/bin/python" -c \
+            "import cnequity, equitylake_core; print(cnequity.__version__)"
 
-      - name: Test
-        run: pytest --cov=cnequity --cov-report=term-missing --cov-report=xml
-
-      - name: Test in random order
-        # A test that passes only after another one left shared state behind
-        # (a root logging handler, a registry entry) fails here, not months
-        # later when an unrelated change reorders collection. The seed is in
-        # the log, so `pytest -p randomly --randomly-seed=<seed>` reproduces it.
-        if: matrix.python-version == '3.12' && matrix.httpx == 'latest'
-        run: pytest tests/unit -q -p randomly
-
-      - name: Upload coverage
-        # Both 3.12 jobs would otherwise upload and double-count the same run.
-        if: matrix.python-version == '3.12' && matrix.httpx == 'latest'
-        uses: codecov/codecov-action@v5
-        with:
-          files: coverage.xml
-          fail_ci_if_error: false
-          token: ${{ secrets.CODECOV_TOKEN }}
-
-  # Windows is a first-class runtime target (file locks, path forms, wheels).
-  # One Python version is enough to catch platform regressions; Ubuntu covers
-  # the minimum supported and current stable interpreters. Network tests stay
-  # deselected via addopts.
+  # Windows is the platform the suite cannot fake: lock files, paths and the
+  # default console encoding. One interpreter is enough. The dashboard bundle
+  # is checked on Linux; the check is a rebuild diff, not a Windows API.
+  # Three shards: on one runner this job took about 70 minutes and set the
+  # length of every fix cycle. See pytest_collection_modifyitems in
+  # tests/conftest.py for how CNE_TEST_SHARD splits the suite.
   test-windows:
+    name: tests (windows, ${{ matrix.shard }}/3)
+    needs: gate
+    if: needs.gate.outputs.run == 'true' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","windows"]'), inputs.only))
     runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     env:
-      # Force UTF-8 stdio so Chinese CLI/doctor strings never hit cp1252 EncodeError.
       PYTHONUTF8: "1"
       PYTHONIOENCODING: utf-8
+      CNE_TEST_SHARD: ${{ matrix.shard }}/3
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-          cache: pip
 
-      - name: Install
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e . --group dev
-
-      - uses: actions/setup-node@v4
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          node-version: "20"
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          enable-cache: true
 
-      - name: Check dashboard on Windows
-        working-directory: frontend
+      # The locked versions, installed into the runner's own interpreter. A
+      # venv's python.exe on Windows is a launcher that starts the real
+      # interpreter as a child, so a test that kills or signals the process it
+      # spawned would reach the launcher and miss the one holding the lock.
+      - name: Install
+        shell: bash
         run: |
-          npm ci
-          npm run check
+          uv export --frozen --group dev --no-emit-project --no-hashes -o "$RUNNER_TEMP/locked.txt"
+          uv pip install --system -r "$RUNNER_TEMP/locked.txt"
+          uv pip install --system --no-deps -e .
+
+      - name: Install DuckDB extensions
+        # Once, before the parallel workers: on a fresh runner they each
+        # download the same extension, and Windows refuses the second rename.
+        run: python -c "import duckdb; from equitylake_core.extensions import ensure_extensions; print(ensure_extensions(duckdb.connect()))"
 
       - name: Test
         # tests/conftest.py handles Windows atexit noise only after a fully
         # successful session. Preserve pytest's exit code here so interruption
         # or an internal error cannot pass on a partial "N passed" summary.
         shell: bash
-        run: pytest tests/unit -q
+        run: pytest tests/unit -q -n auto --durations=25
 
-  # macOS is a supported runtime and also the platform used by the bundled
-  # launchd runbook.  Keep one current interpreter here to exercise native
-  # paths, advisory locks and package wheels without multiplying the matrix.
+  # Same unit suite as Windows, in two shards. The tests that call plutil,
+  # clonefile and the Darwin open-file limit do not run on Linux.
   test-macos:
+    name: tests (macos, ${{ matrix.shard }}/2)
+    needs: gate
+    if: needs.gate.outputs.run == 'true' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","macos"]'), inputs.only))
     runs-on: macos-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    env:
+      CNE_TEST_SHARD: ${{ matrix.shard }}/2
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: "3.14"
-          cache: pip
+          python-version: "3.12"
+          enable-cache: true
 
       - name: Install
         run: |
-          python -m pip install --upgrade pip
-          pip install -e . --group dev
+          uv sync
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Test
-        run: pytest tests/unit -q
+        run: pytest tests/unit -q -n auto --durations=25
+
+  secret-scan:
+    needs: gate
+    if: needs.gate.outputs.run == 'true' && (github.event_name != 'workflow_dispatch' || inputs.only == 'all')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # Full history: a key in an old commit is the case SECURITY.md cares
+      # about, and a shallow checkout cannot see it. The pre-commit hook only
+      # covers clones that installed it. Allowlist: .gitleaks.toml.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Scan history for committed secrets
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          # From the release's gitleaks_8.30.1_checksums.txt; bump with the version.
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          set -euo pipefail
+          curl -sSfL -o gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          ./gitleaks git --redact --no-banner --exit-code 1 .

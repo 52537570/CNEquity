@@ -6,8 +6,9 @@ from datetime import date
 import httpx
 import pytest
 
-from cnequity.adapters.bse.daily_quotes import BseMarketDataError, fetch_daily_quotes
 from cnequity.config import Config
+from cnequity.datasets.daily_bars.bse import BseMarketDataError, fetch_daily_quotes
+from equitylake_core.source import FetchError
 
 
 class _Response:
@@ -114,7 +115,7 @@ def test_quote_keeps_exact_int64_volume_from_source_text(tmp_path, volume):
 
 
 def test_retries_a_same_endpoint_waf_redirect(tmp_path):
-    from cnequity.domain.rate_limit import _read_json
+    from equitylake_core.rate_limit import read_state
 
     client = _Client({0: _jsonp([_row()], total=1)}, redirects=1)
     cfg = Config(data_root=tmp_path / "data", source_intervals={"bse": 0.0})
@@ -123,7 +124,7 @@ def test_retries_a_same_endpoint_waf_redirect(tmp_path):
 
     assert out.height == 1
     assert client.posted == [0, 0]
-    assert _read_json(cfg.rate_limit_root / "events-bse.json")["retry"] == 1
+    assert read_state(cfg.rate_limit_root / "events-bse.json")["retry"] == 1
 
 
 def test_fails_loud_on_an_empty_page_before_advertised_total(tmp_path):
@@ -135,11 +136,11 @@ def test_fails_loud_on_an_empty_page_before_advertised_total(tmp_path):
 
 
 def test_landing_refusal_stops_before_quotation_api(tmp_path):
-    from cnequity.domain.http_policy import SourceCoolingDown
+    from equitylake_core.http_policy import SourceCoolingDown
 
     client = _Client({}, landing_code=429)
     cfg = Config(data_root=tmp_path / "data", source_intervals={"bse": 0.0})
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(FetchError, match="HTTP 429"):
         fetch_daily_quotes(date(2026, 8, 21), client=client, config=cfg)
     with pytest.raises(SourceCoolingDown):
         fetch_daily_quotes(date(2026, 8, 21), client=client, config=cfg)
@@ -148,7 +149,7 @@ def test_landing_refusal_stops_before_quotation_api(tmp_path):
 
 
 def test_quotation_challenge_cools_down_before_next_request(tmp_path):
-    from cnequity.domain.http_policy import SourceCoolingDown
+    from equitylake_core.http_policy import SourceCoolingDown
 
     client = _Client({0: "<html>captcha challenge</html>"})
     cfg = Config(data_root=tmp_path / "data", source_intervals={"bse": 0.0})
@@ -162,7 +163,7 @@ def test_quotation_challenge_cools_down_before_next_request(tmp_path):
 
 
 def test_rejects_underfilled_or_inconsistent_board_pages(tmp_path):
-    from cnequity.adapters.bse.instruments import fetch_bse_instruments
+    from cnequity.datasets.instruments.bse import fetch_bse_instruments
 
     cfg = Config(data_root=tmp_path / "data", source_intervals={"bse": 0.0})
     with pytest.raises(BseMarketDataError, match="advertised rows"):
@@ -186,23 +187,26 @@ def test_rejects_underfilled_or_inconsistent_board_pages(tmp_path):
 
 
 def test_complete_board_is_shared_by_quotes_names_and_status(tmp_path, monkeypatch):
-    from cnequity.adapters.bse import daily_quotes
-    from cnequity.adapters.bse.instruments import fetch_bse_instruments
-    from cnequity.adapters.bse.trading_status import fetch_trading_status_bse
+    from cnequity.datasets.instruments.bse import fetch_bse_instruments
+    from cnequity.datasets.trading_status.bse import fetch_trading_status_bse
+    from cnequity.sources import bse as board
 
-    cfg = Config(data_root=tmp_path / "data")
-    calls = []
+    cfg = Config(data_root=tmp_path / "data", source_intervals={"bse": 0.0})
+    clients = []
 
-    def fetch_uncached(*, client=None, config=None):
-        calls.append(1)
-        return [{**_row(), "hqzqjc": "中裕科技"}], 1
+    def client():
+        fake = _Client({0: _jsonp([{**_row(), "hqzqjc": "中裕科技"}], total=1)})
+        clients.append(fake)
+        return fake
 
-    monkeypatch.setattr(daily_quotes, "_read_board_uncached", fetch_uncached)
+    monkeypatch.setattr(board, "session", client)
     day = date(2026, 8, 21)
     assert fetch_daily_quotes(day, config=cfg).height == 1
     assert fetch_bse_instruments(day, config=cfg).height == 1
     assert fetch_trading_status_bse(["920571.BJ"], day, config=cfg).complete
-    assert len(calls) == 1
+    # One walk; the kept pages answer the other two readers.
+    assert len(clients) == 1
+    assert clients[0].posted == [0]
     from cnequity.diagnostics.source_limits import build_source_limits
 
     assert build_source_limits(cfg)["sources"]["bse"]["cache_reuse_today"]["caches"] == {
@@ -211,4 +215,94 @@ def test_complete_board_is_shared_by_quotes_names_and_status(tmp_path, monkeypat
 
     # A complete old session must not become today's board or absence proof.
     assert fetch_daily_quotes(date(2026, 8, 24), config=cfg).is_empty()
-    assert len(calls) == 2
+    assert len(clients) == 2
+
+
+def test_a_past_session_is_replayed_only_from_its_kept_board(tmp_path, monkeypatch):
+    """Backfill reads a past Beijing session from the board kept for it, never the live one."""
+    from datetime import timedelta
+
+    from cnequity.datasets.trading_status.bse import fetch_trading_status_bse
+    from cnequity.sources import bse as board
+
+    cfg = Config(data_root=tmp_path / "data", source_intervals={"bse": 0.0})
+    day = date.today() - timedelta(days=2)
+    halted = {
+        **_row("920023", day.strftime("%Y%m%d")),
+        "hqzqjc": "*ST田野",
+        **{field: "0" for field in ("hqjrkp", "hqzgcj", "hqzdcj", "hqcjsl")},
+    }
+    monkeypatch.setattr(board, "session", lambda: _Client({0: _jsonp([halted], total=1)}))
+    fetch_trading_status_bse(["920023.BJ"], day, config=cfg)  # the daily run keeps it
+
+    def no_walk():
+        raise AssertionError("a replay must not read the live board")
+
+    monkeypatch.setattr(board, "session", no_walk)
+    replayed = fetch_trading_status_bse(["920023.BJ"], day, config=cfg, replay=True)
+    row = replayed.rows.row(0, named=True)
+    assert (row["is_trading"], row["status"], row["risk_warning"]) == (False, "suspended", True)
+    with pytest.raises(board.BseBoardNotKept):
+        fetch_trading_status_bse(["920023.BJ"], day - timedelta(days=1), config=cfg, replay=True)
+
+
+def test_the_status_backfill_replays_beijing_boards_and_skips_days_without_one(
+    tmp_path, monkeypatch
+):
+    import polars as pl
+
+    from cnequity.datasets.trading_status import bse as status
+    from cnequity.sources.bse import BseBoardNotKept
+    from cnequity.steps import reference
+
+    kept, missing = date(2026, 12, 7), date(2026, 12, 8)
+    cfg = Config(data_root=tmp_path / "data")
+    monkeypatch.setattr(reference, "list_trading_dates", lambda *_a: [kept, missing])
+
+    def replay(symbols, day, *, config, replay):
+        assert replay
+        if day == missing:
+            raise BseBoardNotKept(str(day))
+        rows = pl.DataFrame(
+            [
+                {
+                    "symbol": "920023.BJ",
+                    "trade_date": day,
+                    "is_trading": False,
+                    "status": "suspended",
+                    "risk_warning": True,
+                }
+            ]
+        )
+        return status.BseStatusResult(rows=rows, complete=True, listed=frozenset(symbols))
+
+    written = []
+    monkeypatch.setattr(status, "fetch_trading_status_bse", replay)
+    monkeypatch.setattr(
+        reference,
+        "write_fetched",
+        lambda _cfg, _run, dataset, frame, **kw: (
+            written.append((dataset, frame, kw))
+            or {"rows_read": frame.height, "rows_written": frame.height}
+        ),
+    )
+    result = reference._replay_bse_boards(cfg, "run", ["920023.BJ"], kept, missing)
+    assert result["replayed_sessions"] == 1 and result["rows_written"] == 1
+    ((dataset, frame, kw),) = written
+    assert dataset == "trading_status" and kw["source"] == "bse"
+    assert frame["trade_date"].to_list() == [kept]
+
+    monkeypatch.setattr(reference, "list_trading_dates", lambda *_a: [missing])
+    assert reference._replay_bse_boards(cfg, "run", ["920023.BJ"], missing, missing) is None
+
+
+def test_the_latest_board_lists_beijing_whatever_session_it_shows():
+    """No lake on a Sunday: the board still shows Friday, and that is the listing."""
+    from cnequity.datasets.trading_status.bse import latest_board_names
+
+    rows = [{**_row("920002", "20261218"), "hqzqjc": "万达轴承"}, _row("920571", "20261217")]
+    assert latest_board_names(client=_Client({0: _jsonp(rows, total=2)})) == {
+        "920002.BJ": "万达轴承"
+    }
+    with pytest.raises(BseMarketDataError, match="incomplete"):
+        latest_board_names(client=_Client({0: _jsonp(rows, total=3), 1: _jsonp([], total=3)}))

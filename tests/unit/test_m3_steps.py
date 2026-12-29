@@ -1,7 +1,8 @@
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 
 import polars as pl
 import pytest
+from tests.coverage_fakes import covered
 
 import cnequity.steps  # noqa: F401
 from cnequity.config import Config, ScheduleGroup, WaveConfig, validate_config
@@ -39,11 +40,10 @@ def cfg(tmp_path):
 
 def test_step_fund_flow_writes_staging(cfg, monkeypatch):
     from cnequity.steps import capital as cap
-    from cnequity.storage.state import StateStore
 
-    StateStore(cfg.meta_root).set_date("fund_flow", date(2024, 6, 27))
+    covered(monkeypatch, "fund_flow", date(2024, 6, 27))
 
-    def fake_fetch(trade_date, **kwargs):
+    def fake_fetch(trade_date, end=None, **kwargs):
         return pl.DataFrame(
             {
                 "symbol": ["600519.SH"],
@@ -75,9 +75,8 @@ def test_capital_steps_reject_empty_canonical_feeds(
     cfg, monkeypatch, dataset, step_name, fetch_name
 ):
     from cnequity.steps import capital as cap
-    from cnequity.storage.state import StateStore
 
-    StateStore(cfg.meta_root).set_date(dataset, date(2024, 6, 27))
+    covered(monkeypatch, dataset, date(2024, 6, 27))
     # These assert the empty-feed guard, not the vendor. margin_trading now
     # defaults to the exchange path, so pin the source the fetch is patched on.
     cfg.margin_trading_source = "eastmoney"
@@ -88,9 +87,8 @@ def test_capital_steps_reject_empty_canonical_feeds(
 
 def test_margin_trading_rejects_partial_daily_feed(cfg, monkeypatch):
     from cnequity.steps import capital as cap
-    from cnequity.storage.state import StateStore
 
-    StateStore(cfg.meta_root).set_date("margin_trading", date(2024, 6, 27))
+    covered(monkeypatch, "margin_trading", date(2024, 6, 27))
     cfg.margin_trading_source = "eastmoney"
     monkeypatch.setattr(
         cap,
@@ -180,100 +178,6 @@ def test_northbound_holdings_rejects_missing_exchange_channel(cfg, monkeypatch):
         match="northbound_holdings: incomplete quarterly snapshot.*missing SZ",
     ):
         cap.step_northbound_holdings(cfg, date(2026, 8, 16), "run-missing-channel", {})
-
-
-def test_northbound_flows_skips_retired_window_without_source_request(cfg, monkeypatch):
-    from cnequity.steps import capital as cap
-
-    set_backfill(cfg, active=True, start=date(2025, 1, 1), end=date(2026, 1, 1))
-
-    def unexpected_fetch(*args, **kwargs):
-        raise AssertionError("retired northbound window should not hit EastMoney")
-
-    monkeypatch.setattr(cap, "fetch_northbound_flows_range", unexpected_fetch)
-
-    result = cap.step_northbound_flows(cfg, date(2026, 8, 16), "run-retired", {})
-
-    assert result["rows_written"] == 0
-    assert "outside northbound flow publication range" in result["note"]
-
-
-def test_northbound_flows_clips_backfill_to_published_range(cfg, monkeypatch):
-    from cnequity.steps import capital as cap
-
-    set_backfill(cfg, active=True, start=date(2010, 1, 1), end=date(2026, 1, 1))
-    seen = {}
-
-    def fake_fetch(start, end, **kwargs):
-        seen["window"] = (start, end)
-        return pl.DataFrame()
-
-    monkeypatch.setattr(cap, "fetch_northbound_flows_range", fake_fetch)
-
-    result = cap.step_northbound_flows(cfg, date(2026, 8, 16), "run-clipped", {})
-
-    assert result == {"rows_read": 0, "rows_written": 0}
-    assert seen["window"] == (date(2014, 11, 17), date(2024, 8, 16))
-
-
-def test_northbound_flows_rejects_partial_published_range(cfg, monkeypatch):
-    from cnequity.steps import capital as cap
-
-    requested = [date(2024, 6, 27), date(2024, 6, 28)]
-    monkeypatch.setattr(cap, "incremental_trade_dates", lambda *args: requested)
-    monkeypatch.setattr(cap, "list_trading_dates", lambda *args: requested)
-    monkeypatch.setattr(
-        cap,
-        "fetch_northbound_flows_range",
-        lambda *args, **kwargs: pl.DataFrame(
-            {
-                "trade_date": [date(2024, 6, 28)],
-                "channel": ["SH"],
-                "net_buy": [1.0],
-                "buy_amount": [2.0],
-                "sell_amount": [1.0],
-            }
-        ),
-    )
-
-    with pytest.raises(RuntimeError, match="northbound_flows: incomplete published range"):
-        cap.step_northbound_flows(cfg, date(2024, 6, 28), "run-partial", {})
-
-
-def test_northbound_flows_tolerates_small_gap_from_untracked_hk_holidays(cfg, monkeypatch):
-    """A handful of missing day/channel rows must not fail the whole fetch.
-
-    There is no Hong Kong / Stock Connect holiday calendar in this codebase,
-    so a mainland trading day that Stock Connect skips because HKEX (not
-    SSE/SZSE) is closed always looks "missing" against the mainland-only
-    expected set. That must stay a warning, not a hard failure, as long as
-    the gap is small relative to the window.
-    """
-    from cnequity.steps import capital as cap
-
-    requested = [date(2024, 6, 3) + timedelta(days=i) for i in range(20)]
-    monkeypatch.setattr(cap, "incremental_trade_dates", lambda *args: requested)
-    monkeypatch.setattr(cap, "list_trading_dates", lambda *args: requested)
-    # 40 expected (day, channel) rows (20 days x SH+SZ); observed omits just
-    # one HK-holiday-style day entirely, an ~5% gap, well under tolerance.
-    hk_holiday = requested[7]
-    rows = [(day, channel) for day in requested for channel in ("SH", "SZ") if day != hk_holiday]
-    monkeypatch.setattr(
-        cap,
-        "fetch_northbound_flows_range",
-        lambda *args, **kwargs: pl.DataFrame(
-            {
-                "trade_date": [day for day, _ in rows],
-                "channel": [channel for _, channel in rows],
-                "net_buy": [1.0] * len(rows),
-                "buy_amount": [2.0] * len(rows),
-                "sell_amount": [1.0] * len(rows),
-            }
-        ),
-    )
-
-    result = cap.step_northbound_flows(cfg, requested[-1], "run-tolerant", {})
-    assert result["rows_written"] == len(rows)
 
 
 def test_trading_status_rejects_empty_feed(cfg, monkeypatch):
@@ -378,6 +282,7 @@ def test_trading_status_outage_writes_no_row_for_symbols_without_evidence(cfg, m
             "carried_forward": 1,
             "without_row": 1,
             "undated_without_row": 0,
+            "funds_left_to_bars": 0,
         }
     ]
     assert result["status"] == "warning"
@@ -530,7 +435,6 @@ def test_valuation_snapshot_filters_to_bar_universe(cfg, monkeypatch):
     must drop them so valuation stays in lock-step with daily_bars (audit:
     valuation_bars_orphan_symbol)."""
     from cnequity.steps import fundamentals as fund
-    from cnequity.storage.state import StateStore
 
     # Bar universe: only 600519.SH has ever traded.
     bars_part = cfg.curated_root / "daily_bars" / "trade_date=2024-06-28"
@@ -539,9 +443,9 @@ def test_valuation_snapshot_filters_to_bar_universe(cfg, monkeypatch):
         bars_part / "part-merged.parquet"
     )
 
-    StateStore(cfg.meta_root).set_date("valuation_metrics", date(2024, 6, 27))
+    covered(monkeypatch, "valuation_metrics", date(2024, 6, 27))
 
-    def fake_fetch(trade_date, **kwargs):
+    def fake_fetch(trade_date, end=None, **kwargs):
         return pl.DataFrame(
             {
                 # 600519.SH trades; 000003.SZ is a delisted orphan the clist still returns.
@@ -572,26 +476,10 @@ def test_validate_config_accepts_capital_group(tmp_path):
         workers=1,
         daily_waves=[WaveConfig(name="core", parallel=True, steps=["instruments"])],
         schedule_groups={
-            "capital": ScheduleGroup(at="16:30", steps=["fund_flow", "margin_trading"]),
+            "capital": ScheduleGroup(steps=["fund_flow", "margin_trading"]),
         },
     )
     assert validate_config(cfg) == []
-
-
-def test_northbound_reads_the_hsgt_report_not_an_index_fund_flow_kline():
-    """Regression: northbound must not be sourced from a fund-flow kline.
-
-    It used to read ``push2his /stock/fflow/kline/get?secid=1.000001`` and map
-    f52/f53 onto SH/SZ. Those fields are 上证指数's 主力净流入 and 小单净流入 —
-    two legs of a zero-sum decomposition, not two geographic channels — so the
-    column carried plausible-looking numbers that were never northbound at all.
-    """
-    from cnequity.adapters.eastmoney import capital
-
-    assert capital._NORTH_FLOW_REPORT == "RPT_MUTUAL_DEAL_HISTORY"
-    assert capital._NORTHBOUND_CHANNELS == {"001": "SH", "003": "SZ"}
-    assert not hasattr(capital, "_FFLOW_KLINE_URL")
-    assert not hasattr(capital, "_KAMT_URL")
 
 
 def test_backup_snapshot_failure_does_not_abort_the_ca_backfill(tmp_path, monkeypatch):
@@ -693,3 +581,23 @@ def test_a_carried_row_is_labelled_by_the_reading_it_repeats(cfg, monkeypatch):
     reference.step_trading_status(cfg, date(2024, 6, 28), "run-carried", {})
 
     assert _staged_status(cfg)["source"].to_list() == ["exchange_cached"]
+
+
+def test_a_retired_step_in_a_copied_config_is_dropped_not_an_error(tmp_path, caplog):
+    from cnequity.config import load_config
+
+    path = tmp_path / "cnequity.toml"
+    path.write_text(
+        '[data]\nroot = "data"\n'
+        "[job.daily.groups.capital]\n"
+        'steps = ["fund_flow", "northbound_flows", "compact"]\n'
+        "[job.daily.groups.derivatives]\n"
+        'steps = ["futures_bars", "futures_minute_bars", "compact"]\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(path)
+
+    assert cfg.schedule_groups["capital"].steps == ["fund_flow", "compact"]
+    assert cfg.schedule_groups["derivatives"].steps == ["futures_bars", "compact"]
+    assert not [e for e in validate_config(cfg) if "unknown step" in e]
+    assert "northbound_flows was removed" in caplog.text

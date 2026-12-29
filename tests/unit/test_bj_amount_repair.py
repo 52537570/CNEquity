@@ -12,6 +12,7 @@ from datetime import date
 
 import polars as pl
 import pytest
+from tests.catalog_seed import commit_tree
 
 from cnequity.config import Config
 from cnequity.steps import bars
@@ -48,7 +49,7 @@ def _tdx(monkeypatch, **over) -> None:
     }
     row.update(over)
     monkeypatch.setattr(
-        "cnequity.adapters.tdx_protocol.client.fetch_daily_bars",
+        "cnequity.datasets.daily_bars.tdx.fetch_daily_bars",
         lambda *a, **k: pl.DataFrame([row]),
     )
 
@@ -113,7 +114,7 @@ def test_a_key_tdx_never_served_is_counted_not_ignored(cfg, monkeypatch):
     """The board's retired 8xxxxx/430xxx codes are ~218,000 such rows. Counting
     them nowhere is how a repair reports success over rows it never touched."""
     monkeypatch.setattr(
-        "cnequity.adapters.tdx_protocol.client.fetch_daily_bars",
+        "cnequity.datasets.daily_bars.tdx.fetch_daily_bars",
         lambda *a, **k: pl.DataFrame(
             [
                 {
@@ -140,7 +141,7 @@ def test_a_source_that_raises_leaves_every_row_as_it_was(cfg, monkeypatch):
     def _boom(*a, **k):
         raise RuntimeError("TDX returned no bars")
 
-    monkeypatch.setattr("cnequity.adapters.tdx_protocol.client.fetch_daily_bars", _boom)
+    monkeypatch.setattr("cnequity.datasets.daily_bars.tdx.fetch_daily_bars", _boom)
     updated, findings = _run(cfg, _stored())
 
     assert updated["amount"][0] is None
@@ -194,7 +195,8 @@ def test_sina_history_repair_asks_tdx_only_for_null_sina_rows(tmp_path, monkeypa
         ],
         schema_overrides={"amount": pl.Float64},
     ).write_parquet(path)
-    RevisionStore(lake.meta_root, lake.curated_root).commit(
+    commit_tree(
+        RevisionStore(lake.meta_root, lake.curated_root),
         "daily_bars",
         run_id="seed",
         changed_files=[path],
@@ -220,7 +222,7 @@ def test_sina_history_repair_asks_tdx_only_for_null_sina_rows(tmp_path, monkeypa
             ]
         )
 
-    monkeypatch.setattr("cnequity.adapters.tdx_protocol.client.fetch_daily_bars", fetch)
+    monkeypatch.setattr("cnequity.datasets.daily_bars.tdx.fetch_daily_bars", fetch)
     result = bars.repair_sina_history_amounts_from_tdx(lake, day, day, "repair", None)
 
     assert asked == [["600005.SH", "920001.BJ"]]

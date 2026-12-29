@@ -1,40 +1,43 @@
-"""One dashboard operation, in a process that outlives ``cne serve``.
+"""One console job's worker, started by the lake's executor.
 
-The process holds the panel slot itself, so the lock disappears when the
-process does — including when it is killed. It then calls the same Click
-command a terminal would, with the argv the preview built. ``CNE_OPS_HANDLER``
-replaces that call in tests; the argv still comes from the record the serve
-process wrote, so the variable is not a way to run an arbitrary command.
+``python -m cnequity.ops.job --jobs DB --locks DIR JOB_ID`` holds the job's
+lock for as long as it lives, so the job counts as running exactly while this
+process does, however it ends. It calls the same Click command a terminal
+would, with the argv the preview built, and reports how that went; the
+executor closes the job once this process has exited. A cancel request, or
+the executor going away, arrives as Ctrl-C (:func:`job_session`).
+
+``CNE_OPS_HANDLER`` replaces the Click call in tests; the argv still comes
+from the job row the console wrote, so the variable is not a way to run an
+arbitrary command.
 """
 
 from __future__ import annotations
 
+import argparse
 import importlib
 import json
 import os
+import signal
 import sys
 import traceback
-from contextlib import ExitStack, closing
-from datetime import datetime, timezone
+from collections.abc import Mapping
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from cnequity.file_lock import LockUnavailable, exclusive_lock
 from cnequity.i18n import _
-from cnequity.ops.preflight import engine_blockers, mark_due_daily_session, scheduler_names
-from cnequity.ops.records import read_record, update_record
-from cnequity.orchestrator.scheduler_lock import SchedulerLockError, lock_directory, scheduler_lock
+from cnequity.ops.preflight import mark_due_daily_session
+from cnequity.orchestrator.run_table import RUNS
 from cnequity.sqlite_readonly import connect_readonly
-
-IS_WINDOWS = sys.platform == "win32"
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+from cnequity.terminal_log import configured_log_secrets, redact_log_text
+from equitylake_core.app.executor import job_session
+from equitylake_core.app.jobs import Job, Jobs, job_lock_path
+from equitylake_core.lock import LockUnavailable
 
 
-def _load_config(record: dict):
-    path = record.get("config_path")
+def _load_config(payload: Mapping[str, Any]):
+    path = payload.get("config_path")
     if not path:
         return None
     from cnequity.config import load_config
@@ -42,64 +45,14 @@ def _load_config(record: dict):
     return load_config(path)
 
 
-def _reject(path: Path, message: str) -> None:
-    update_record(
-        path,
-        state="rejected",
-        finished_at=_now(),
-        outcome={"kind": "rejected", "message": message},
-    )
+def _ending(state: str, message: str, exit_code: int | None, result: dict) -> dict[str, Any]:
+    return {"state": state, "message": message, "exit_code": exit_code, "result": result}
 
 
-def _finish(path: Path, *, state: str, message: str, exit_code: int | None, result: dict) -> None:
-    update_record(
-        path,
-        state=state,
-        finished_at=_now(),
-        exit_code=exit_code,
-        outcome={"kind": state, "message": message},
-        result=result,
-    )
-
-
-def command_line_of(pid: int) -> str:
-    if IS_WINDOWS:
-        return ""
-    proc_cmd = Path(f"/proc/{pid}/cmdline")
-    if proc_cmd.exists():
-        return proc_cmd.read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace")
-    import subprocess
-
-    completed = subprocess.run(
-        ["ps", "-p", str(pid), "-o", "command="],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return completed.stdout or ""
-
-
-def same_job(pid: int, job_id: str, process_created_at: str | None = None) -> bool:
-    """Whether *pid* is still the process started for *job_id*.
-
-    The record path is on the command line and contains the id. A recycled pid
-    must not receive the cancel signal meant for the old job. Windows matches
-    the exact process creation FILETIME saved by the child before it runs.
-    """
-    from cnequity.orchestrator.scheduler_lock import pid_alive
-
-    if not pid_alive(pid):
-        return False
-    if IS_WINDOWS:
-        from cnequity.windows_process import verified_process
-
-        with verified_process(pid, process_created_at) as matched:
-            return matched
-    try:
-        return job_id in command_line_of(pid)
-    except OSError:
-        # It may exit between the liveness check and reading /proc or ps.
-        return False
+def _rejected(message: str) -> dict[str, Any]:
+    message = redact_log_text(message, configured_log_secrets())
+    print(message, file=sys.stderr, flush=True)
+    return _ending("rejected", message, None, {})
 
 
 def _map_status(status: str) -> str:
@@ -170,7 +123,7 @@ def launch_runs(config, launch_id: str, target_run_id: str | None) -> list[dict]
 
     query = (
         "SELECT run_id, job_name, status, started_at, finished_at, rows_written, error_message "
-        "FROM ingestion_runs WHERE json_extract(metadata_json, '$.launch.id') = ?"
+        f"FROM {RUNS} WHERE json_extract(metadata_json, '$.launch.id') = ?"
     )
     try:
         with closing(connect_readonly(config.manifest_path)) as conn:
@@ -179,7 +132,7 @@ def launch_runs(config, launch_id: str, target_run_id: str | None) -> list[dict]
             if target_run_id and all(row["run_id"] != target_run_id for row in rows):
                 target = conn.execute(
                     "SELECT run_id, job_name, status, started_at, finished_at, "
-                    "rows_written, error_message FROM ingestion_runs WHERE run_id = ?",
+                    f"rows_written, error_message FROM {RUNS} WHERE run_id = ?",
                     (target_run_id,),
                 ).fetchone()
                 if target is not None:
@@ -208,7 +161,7 @@ def launch_stats(config, run_ids: list[str]) -> dict[str, dict]:
                 chunk = unique[start : start + 500]
                 marks = ",".join("?" * len(chunk))
                 for run_id, rows in conn.execute(
-                    f"SELECT run_id, rows_written FROM ingestion_runs WHERE run_id IN ({marks})",
+                    f"SELECT run_id, rows_written FROM run_results WHERE run_id IN ({marks})",
                     chunk,
                 ):
                     stats.setdefault(run_id, {"rows_written": 0, "failed": []})
@@ -326,7 +279,7 @@ def _result(
     }
 
 
-def _run(argv: list[str]) -> tuple[int | None, str | None, str]:
+def _run(argv: list[str], *, config=None) -> tuple[int | None, str | None, str]:
     """``(exit_code, forced_state, message)``. A forced state skips classification."""
     import click
 
@@ -335,8 +288,9 @@ def _run(argv: list[str]) -> tuple[int | None, str | None, str]:
     except (KeyboardInterrupt, click.Abort):
         return None, "interrupted", _("Cancelled.")
     except click.ClickException as exc:
-        exc.show()
-        return None, "error", exc.format_message()
+        message = redact_log_text(exc.format_message(), configured_log_secrets(config))
+        print(message, file=sys.stderr, flush=True)
+        return None, "error", message
     except SystemExit as exc:
         code = exc.code
         if code is None or code == 0:
@@ -345,146 +299,145 @@ def _run(argv: list[str]) -> tuple[int | None, str | None, str]:
             return code, None, ""
         return 1, "error", str(code)
     except Exception as exc:  # noqa: BLE001 — the record has to outlive the traceback
-        traceback.print_exc()
-        return None, "error", f"{type(exc).__name__}: {exc}"
+        secrets = configured_log_secrets(config)
+        print(redact_log_text(traceback.format_exc(), secrets), file=sys.stderr, end="", flush=True)
+        return None, "error", redact_log_text(f"{type(exc).__name__}: {exc}", secrets)
 
 
-def execute(path: Path) -> None:
-    record = read_record(path)
-    os.environ["CNE_LAUNCH_ID"] = str(record["job_id"])
-    slot = Path(record["slot_lock"])
-    if slot.name != "serve_ops.lock":
-        _reject(path, _("The lock path in the task record is invalid."))
-        return
+def execute(job: Job, *, result_path: Path, link_run=None) -> dict[str, Any]:
+    """Run *job*'s command and return the outcome to report.
+
+    Runs inside the job's session, so a cancel arrives as ``KeyboardInterrupt``.
+    """
+    payload = job.payload
+    effective_config = None
     try:
-        config = _load_config(record)
-    except Exception as exc:  # noqa: BLE001 — a bad config must become a record
-        _finish(
-            path,
-            state="error",
-            message=_("Could not load the config: {name}").format(name=type(exc).__name__),
-            exit_code=None,
-            result={},
+        config = _load_config(payload)
+        if config is not None:
+            from cnequity.config.provenance import run_configuration
+
+            effective_config = run_configuration(config)
+    except Exception as exc:  # noqa: BLE001 — a bad config must become an outcome
+        return _ending(
+            "error",
+            _("Could not load the config: {name}").format(name=type(exc).__name__),
+            None,
+            {},
         )
-        return
-    print(_("Running: {value}").format(value=record.get("command")), file=sys.stderr, flush=True)
-    with ExitStack() as stack:
+    outcome = _execute(job, config, result_path)
+    if link_run is not None:
+        for run_id in (outcome.get("result") or {}).get("run_ids") or []:
+            link_run(run_id)
+    if effective_config is not None:
+        outcome["effective_config"] = effective_config
+    return outcome
+
+
+def _execute(job: Job, config, result_path: Path) -> dict[str, Any]:
+    payload = job.payload
+    print(_("Running: {value}").format(value=payload.get("op")), file=sys.stderr, flush=True)
+    op = str(payload.get("op") or "")
+    params = dict(payload.get("params") or {})
+    if op.startswith("snapshot."):
+        from cnequity.ops.backups import check_manifest, create_root, restore_target
+
         try:
-            stack.enter_context(exclusive_lock(slot, blocking=False))
-        except LockUnavailable:
-            _reject(path, _("The dashboard is already running another task."))
-            return
-        process_created_at = None
-        if IS_WINDOWS:
-            from cnequity.windows_process import creation_time
+            check_manifest(config, params, payload.get("snapshot_digest"))
+            if op == "snapshot.create":
+                create_root(config, params.get("snapshot_root"))
+            if op == "snapshot.restore":
+                restore_target(config, params["target"], params.get("snapshot_root"))
+        except (OSError, ValueError, RuntimeError) as exc:
+            return _rejected(str(exc))
+    if payload.get("scheduled"):
+        from cnequity.ops.catalog import OpsError
+        from cnequity.ops.scheduled import claim_session
 
-            process_created_at = creation_time(os.getpid())
-            if process_created_at is None:
-                _reject(path, _("Could not verify the task process identity, so it did not start."))
-                return
-        update_record(
-            path,
-            state="running",
-            pid=os.getpid(),
-            process_created_at=process_created_at,
-            started_at=_now(),
+        try:
+            claim_session(config, dict(payload["scheduled"]))
+        except (OpsError, LockUnavailable, OSError, ValueError) as exc:
+            return _rejected(str(exc))
+    elif config is not None:
+        mark_due_daily_session(config, op, params)
+    result_path.unlink(missing_ok=True)
+    os.environ["CNE_RESULT_PATH"] = str(result_path)
+    exit_code, forced, message = _run(list(payload.get("argv") or []), config=config)
+    runs = launch_runs(config, job.job_id, payload.get("target_run_id"))
+    stdout = _read_log(job.log_out)
+    result = read_result(result_path)
+    # The outcome keeps the payload as its result summary; the file is spent.
+    result_path.unlink(missing_ok=True)
+    if forced is None:
+        assert exit_code is not None
+        state, message = classify(
+            str(payload.get("result_kind") or ""), exit_code, runs, stdout, result
         )
-        names = scheduler_names(record["lock_class"])
-        if names:
-            if config is None:
-                _reject(path, _("No config, so the schedule lock cannot be taken."))
-                return
-            try:
-                for name in names:
-                    stack.enter_context(scheduler_lock(lock_directory(config), name))
-            except SchedulerLockError as exc:
-                _reject(path, str(exc))
-                return
-        blocked = engine_blockers(config, record["lock_class"])
-        if blocked:
-            _reject(path, " ".join(blocked))
-            return
-        if path.with_name(f"{record['job_id']}.cancel").exists():
-            _finish(
-                path,
-                state="interrupted",
-                message=_("Cancelled."),
-                exit_code=None,
-                result={"status": "interrupted", "run_ids": [], "summary": None},
-            )
-            return
-        if record["op"].startswith("snapshot."):
-            from cnequity.ops.backups import check_manifest, create_root, restore_target
-
-            try:
-                check_manifest(config, record["params"], record.get("snapshot_digest"))
-                if record["op"] == "snapshot.create":
-                    create_root(config, record["params"].get("snapshot_root"))
-                if record["op"] == "snapshot.restore":
-                    restore_target(
-                        config, record["params"]["target"], record["params"].get("snapshot_root")
-                    )
-            except (OSError, ValueError, RuntimeError) as exc:
-                _reject(path, str(exc))
-                return
-        if record.get("scheduled"):
-            from cnequity.ops.catalog import OpsError
-            from cnequity.ops.scheduled import claim_session
-
-            try:
-                claim_session(config, record["scheduled"])
-            except (OpsError, LockUnavailable, OSError, ValueError) as exc:
-                _reject(path, str(exc))
-                return
-        elif config is not None:
-            mark_due_daily_session(config, record["op"], record.get("params") or {})
-        result_path = path.with_suffix(".result")
-        result_path.unlink(missing_ok=True)
-        os.environ["CNE_RESULT_PATH"] = str(result_path)
-        exit_code, forced, message = _run(record["argv"])
-        runs = launch_runs(config, record["job_id"], record.get("target_run_id"))
-        stdout = _read_log((record.get("logs") or {}).get("out"))
-        payload = read_result(result_path)
-        # The record keeps the payload as its result summary; the file is spent.
-        result_path.unlink(missing_ok=True)
-        if forced is None:
-            assert exit_code is not None
-            state, message = classify(record["result_kind"], exit_code, runs, stdout, payload)
-        else:
-            state = forced
-        # Write the ending before the locks drop. A reader that sees the lock
-        # gone and the record still "running" would report the job as killed.
-        _finish(
-            path,
-            state=state,
-            message=message,
-            exit_code=exit_code,
-            result=_result(state, runs, stdout, payload),
-        )
+    else:
+        state = forced
+    return _ending(state, message, exit_code, _result(state, runs, stdout, result))
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) != 1:
-        print("usage: python -m cnequity.ops.job RECORD", file=sys.stderr)
+    parser = argparse.ArgumentParser(prog="python -m cnequity.ops.job")
+    parser.add_argument("--jobs", type=Path, required=True, help="the job table's SQLite file")
+    parser.add_argument("--locks", type=Path, required=True, help="the lake's lock directory")
+    parser.add_argument("job_id")
+    args = parser.parse_args(argv)
+    # Cancelling arrives as SIGINT; a parent that ignored it must not pass that on.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    jobs = Jobs(args.jobs)
+    job = jobs.get(args.job_id)
+    if job is None:
+        print(f"no job {args.job_id}", file=sys.stderr)
         return 2
-    path = Path(args[0])
+    result_path = job_lock_path(args.locks, job.job_id).with_suffix(".result")
+    outcome: dict[str, Any] | None = None
     try:
-        execute(path)
-    except Exception:
-        traceback.print_exc()
-        try:
-            _finish(
-                path,
-                state="error",
-                message=_("The task process exited abnormally."),
-                exit_code=1,
-                result={},
-            )
-        except Exception:
-            pass
+        with job_session(jobs, args.locks, job.job_id):
+            try:
+                outcome = execute(
+                    job,
+                    result_path=result_path,
+                    link_run=lambda run_id: jobs.link_run(job.job_id, run_id),
+                )
+            except KeyboardInterrupt:
+                outcome = _ending("interrupted", _("Cancelled."), None, {})
+            except Exception:
+                print(
+                    redact_log_text(traceback.format_exc(), configured_log_secrets()),
+                    file=sys.stderr,
+                    end="",
+                    flush=True,
+                )
+                outcome = _ending("error", _("The task process exited abnormally."), 1, {})
+            if outcome.get("state") == "interrupted":
+                current = jobs.get(job.job_id)
+                if current is not None and not current.cancel_requested:
+                    # Ctrl-C that nobody asked for: the executor went away.
+                    outcome["message"] = _(
+                        "Stopped because the lake's job executor went away; run it again."
+                    )
+            # Reported while the job lock is held: the executor closes the job
+            # only once this process has exited.
+            jobs.report(job.job_id, outcome)
+    except LockUnavailable:
+        print(f"job {args.job_id} already has a worker", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        # The executor went away while the session was starting or stopping,
+        # before the command itself could report.
+        outcome = _ending(
+            "interrupted",
+            _("Stopped because the lake's job executor went away; run it again."),
+            None,
+            {},
+        )
+        jobs.report(job.job_id, outcome)
+    finally:
+        result_path.unlink(missing_ok=True)
+    if outcome is None:
         return 1
-    return 0
+    return 0 if outcome.get("state") not in {"error", "rejected"} else 1
 
 
 if __name__ == "__main__":

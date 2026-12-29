@@ -4,36 +4,49 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Iterable
 from datetime import date, timedelta
 
 import httpx
 import polars as pl
 
-from cnequity.adapters.eastmoney.datacenter import EastMoneyDatacenterError
-from cnequity.adapters.eastmoney.fundamentals import (
+from cnequity.config import Config
+from cnequity.datasets import eastmoney_reports
+from cnequity.datasets.eastmoney_windows import CHANGE_DATE, NOTICE_DATE
+from cnequity.datasets.financial_statement_items.eastmoney_legacy import (
     STATEMENT_TYPES,
     fetch_financial_statement_items,
     valid_backfill_unit,
 )
-from cnequity.adapters.eastmoney.shareholders import CHANGE_DATE, NOTICE_DATE
-from cnequity.adapters.eastmoney.valuation import fetch_valuation_metrics
-from cnequity.config import Config
 from cnequity.domain.canonical import dedupe_lazy_by_primary_key
-from cnequity.domain.http_policy import SourceCoolingDown
 from cnequity.domain.symbols import is_all_a_symbol, parse_symbol
 from cnequity.orchestrator.outcomes import SourcePayloadError, SourceUnavailableError
 from cnequity.orchestrator.registry import register_step
 from cnequity.orchestrator.source_gaps import record_source_gap
 from cnequity.progress import sweep_progress
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 from cnequity.run_scope import backfill_of, run_flags_of
-from cnequity.steps.common import instrument_metadata, load_bar_universe, load_symbols
+from cnequity.sources.eastmoney_errors import EastMoneyDatacenterError
+from cnequity.steps.common import (
+    add_findings,
+    instrument_metadata,
+    load_bar_universe,
+    load_symbols,
+    require_source,
+)
 from cnequity.steps.http_common import run_incremental_fetched, verify_raw_archive, write_fetched
 from cnequity.storage import StagingWriter
-from cnequity.storage.state import StateStore
+from equitylake_core.http_policy import SourceCoolingDown
 
 logger = logging.getLogger(__name__)
 
+fetch_share_structure = eastmoney_reports.reader("share_structure")
+fetch_shareholder_counts = eastmoney_reports.reader("shareholder_counts")
+fetch_valuation_metrics = eastmoney_reports.reader("valuation_metrics")
+
 # EastMoney's valuation clist is a live snapshot only; history comes from baostock.
+# Where a backfill starts when no --start is given; baostock itself goes back to
+# the 1990s, for delisted names too, and an earlier --start is honoured.
 _VALUATION_BACKFILL_START = date(2016, 1, 1)
 # Checkpoint every N symbols so a mid-sweep kill still keeps prior chunks in
 # curated (resume via ``_symbols_needing_backfill`` / float_mv fill ratio).
@@ -80,12 +93,103 @@ def _validate_valuation_history_batch(
     return normalized
 
 
+def _datacenter_valuation(config: Config, start: date, end: date | None = None) -> pl.DataFrame:
+    """The datacenter valuation report, with PB on the book value known that day."""
+    return _pb_on_announced_equity(config, fetch_valuation_metrics(start, end, config=config))
+
+
+def _pb_on_announced_equity(config: Config, df: pl.DataFrame) -> pl.DataFrame:
+    """Undo the look-ahead in the datacenter's PB for sessions read back later.
+
+    ``PB_MRQ`` of a past session divides by the newest report *period* that had
+    ended by then, filed or not: asked in December, 2026-07-16 stands on the
+    June equity published in August. PE and PS move on the filing day, and so
+    does baostock's PB. Scaling by the equity used over the equity announced
+    keeps the vendor's own definition; against baostock on five sessions
+    (2019-2026) it lifts the PBs within 1% from 18-34% to 92-98%. A name with
+    no report announced by that session gets no PB.
+    """
+    if df.is_empty() or not has_dataset(config, "financial_statement_items"):
+        return df
+    lf = scan_dataset(config, "financial_statement_items")
+    schema_names = set(lf.collect_schema().names())
+    cond = (
+        (pl.col("item_code") == "total_parent_equity")
+        & pl.col("announce_date").is_not_null()
+        & pl.col("item_value").is_not_null()
+        & pl.col("symbol").is_in(df.get_column("symbol").unique().to_list())
+    )
+    if "consolidation" in schema_names:
+        cond = cond & (
+            pl.col("consolidation").is_null() | (pl.col("consolidation") == "consolidated")
+        )
+    select_cols: list[str | pl.Expr] = [
+        "symbol",
+        pl.col("report_period").cast(pl.Utf8).alias("period"),
+        pl.col("announce_date").cast(pl.Date),
+        pl.col("item_value").alias("equity"),
+    ]
+    sort_by = ["announce_date"]
+    sort_desc = [False]
+    if "evidence" in schema_names:
+        select_cols.append(pl.col("evidence").fill_null(0).alias("_evidence"))
+        sort_by.append("_evidence")
+        sort_desc.append(True)
+    if "source" in schema_names:
+        select_cols.append(pl.col("source").fill_null("").alias("_source"))
+        sort_by.append("_source")
+        sort_desc.append(False)
+    equity = (
+        lf.filter(cond)
+        .select(select_cols)
+        .collect()
+        .sort(sort_by, descending=sort_desc)
+        # A restated report keeps the day it first became public.
+        .unique(["symbol", "period"], keep="first", maintain_order=True)
+        .select("symbol", "period", "announce_date", "equity")
+        .with_columns(
+            pl.date(
+                pl.col("period").str.slice(0, 4).cast(pl.Int32),
+                pl.col("period").str.slice(5, 1).cast(pl.Int32) * 3,
+                1,
+            )
+            .dt.month_end()
+            .alias("ended")
+        )
+    )
+    used = equity.sort("ended").select(
+        "symbol", "ended", pl.col("equity").alias("_used"), pl.col("announce_date").alias("_filed")
+    )
+    # An older period filed late must not displace a newer one already public.
+    known = (
+        equity.sort("announce_date", "ended")
+        .filter(pl.col("ended") == pl.col("ended").cum_max().over("symbol"))
+        .select("symbol", "announce_date", pl.col("equity").alias("_known"))
+    )
+    ahead = pl.col("_filed") > pl.col("trade_date")
+    ratio = pl.when(pl.col("_known") != 0).then(pl.col("_used") / pl.col("_known"))
+    return (
+        df.sort("trade_date")
+        .join_asof(
+            used, left_on="trade_date", right_on="ended", by="symbol", check_sortedness=False
+        )
+        .join_asof(
+            known,
+            left_on="trade_date",
+            right_on="announce_date",
+            by="symbol",
+            check_sortedness=False,
+        )
+        .with_columns(pl.when(ahead).then(pl.col("pb") * ratio).otherwise(pl.col("pb")).alias("pb"))
+        .select(df.columns)
+    )
+
+
 @register_step("valuation_metrics", group="capital", depends_on=["instruments"])
 def step_valuation_metrics(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
     if backfill_of(config).active:
         return _backfill_valuation_metrics(config, trade_date, run_id)
-    if not config.sources.get("eastmoney", True):
-        raise SourceUnavailableError("valuation_metrics: eastmoney source disabled in config")
+    require_source(config, "valuation_metrics", "eastmoney")
     # The EastMoney clist snapshot returns delisted / non-tradable names that
     # never have a price bar (audit: valuation_bars_orphan_symbol). Pin the daily
     # snapshot to the same universe daily_bars actually realises so PE/PB rows are
@@ -96,7 +200,7 @@ def step_valuation_metrics(config: Config, trade_date: date, run_id: str, contex
         trade_date,
         run_id,
         "valuation_metrics",
-        lambda d: fetch_valuation_metrics(d, config=config),
+        lambda d: _datacenter_valuation(config, d),
         source="eastmoney",
         allow_empty=False,
         universe=load_bar_universe(config),
@@ -137,8 +241,6 @@ def _fill_valuation_gaps(config: Config, trade_date: date, run_id: str) -> dict 
     only the (symbol, session) pairs that have a bar and no valuation row. A
     failure here never blocks the day's own fetch; it is reported instead.
     """
-    from datetime import timedelta
-
     from cnequity.quality.cross_checks import last_dense_valuation_date
     from cnequity.steps.common import list_trading_dates
 
@@ -189,6 +291,22 @@ def _fill_valuation_gaps(config: Config, trade_date: date, run_id: str) -> dict 
     }
 
 
+#: ``RPT_VALUEANALYSIS_DET`` begins here (asked 2026-12-26: 2017 holds no row).
+_DATACENTER_FROM = date(2018, 1, 2)
+#: A window up to this long is read by session; baostock asks every symbol
+#: however short the window is, about 14 hours for the whole market.
+_BY_SESSION_DAYS = 45
+
+
+def _read_by_session(config: Config, start: date, end: date) -> bool:
+    """Whether the datacenter report answers [*start*, *end*] better than baostock."""
+    return (
+        config.sources.get("eastmoney", True)
+        and start >= _DATACENTER_FROM
+        and (end - start).days <= _BY_SESSION_DAYS
+    )
+
+
 def _valuation_history_end(config: Config, trade_date: date) -> date:
     """Last date baostock history may write — never the live EastMoney tip.
 
@@ -198,17 +316,16 @@ def _valuation_history_end(config: Config, trade_date: date) -> date:
     day; if none exists yet, stay one day behind the run date so a first-time
     backfill still fills history without inventing today's tip.
     """
-    from datetime import timedelta
-
     from cnequity.quality.cross_checks import last_complete_em_valuation_tip
-    from cnequity.storage.state import StateStore
 
     em_tip = last_complete_em_valuation_tip(config)
     if em_tip is not None:
         return min(trade_date, em_tip)
     # No complete EM tip yet — stay behind the watermark (or behind trade_date)
     # so history cannot invent the live tip day that EastMoney still owns.
-    watermark = StateStore(config.meta_root).get_date("valuation_metrics")
+    from cnequity.quality.verify import covered_through
+
+    watermark = covered_through(config, "valuation_metrics")
     if watermark is not None:
         return min(trade_date, watermark - timedelta(days=1))
     return min(trade_date, trade_date - timedelta(days=1))
@@ -226,8 +343,6 @@ def _em_outage_window(
     baostock fill only what the outage lost: sessions after that last day and
     before the run day, which EastMoney still owns.
     """
-    from datetime import timedelta
-
     from cnequity.quality.cross_checks import last_complete_em_valuation_tip
 
     if requested_end is None:
@@ -244,24 +359,34 @@ def _em_outage_window(
 
 
 def _keys_in_window(
-    config: Config, dataset: str, universe: list[str], start: date, end: date
+    config: Config,
+    dataset: str,
+    universe: list[str],
+    start: date,
+    end: date,
+    *,
+    other_than: str | None = None,
+    drop_null_pe: bool = False,
 ) -> set[tuple[str, date]]:
-    """(symbol, trade_date) keys *dataset* holds for *universe* in the window."""
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+    """(symbol, trade_date) keys *dataset* holds for *universe* in the window.
 
-    root = config.curated_root / dataset
-    if not dataset_has_parquet(root):
+    *other_than* leaves out the rows of that source; *drop_null_pe* also leaves
+    out rows whose ``pe_ttm`` is missing so ``--redo all`` can repair incomplete
+    snapshots.
+    """
+    from cnequity.query.parquet_scan import has_dataset, scan_dataset
+
+    if not has_dataset(config, dataset):
         return set()
-    keys = (
-        scan_parquet_root(root, partition_col="trade_date")
-        .filter(
-            pl.col("trade_date").cast(pl.Date).is_between(start, end)
-            & pl.col("symbol").is_in(universe)
-        )
-        .select("symbol", pl.col("trade_date").cast(pl.Date))
-        .unique()
-        .collect()
+    lf = scan_dataset(config, dataset, partition_col="trade_date")
+    cond = (
+        pl.col("trade_date").cast(pl.Date).is_between(start, end)
+        & pl.col("symbol").is_in(universe)
+        & (pl.lit(True) if other_than is None else pl.col("source").ne_missing(other_than))
     )
+    if drop_null_pe and "pe_ttm" in lf.collect_schema().names():
+        cond = cond & pl.col("pe_ttm").is_not_null()
+    keys = lf.filter(cond).select("symbol", pl.col("trade_date").cast(pl.Date)).unique().collect()
     return set(keys.iter_rows())
 
 
@@ -285,18 +410,14 @@ def _fill_em_outage_from_datacenter(
     price bar in the window must come back with a valuation row, or the step
     fails and its staged rows are never compacted — a partial window is the
     sparse tip ``_valuation_history_end`` exists to prevent. Sessions the lake
-    already holds a valuation row for, from any source, are left alone.
+    already holds a valuation row for, from any source, are left alone; with
+    ``--redo all`` the rows this same report wrote are read again.
     """
-    from cnequity.adapters.eastmoney.valuation_datacenter import (
-        SOURCE,
-        fetch_valuation_datacenter,
-    )
-
     base = {
         "orphan_purge": purge_summary,
         "history_start": start.isoformat(),
         "history_end": end.isoformat(),
-        "source": SOURCE,
+        "source": eastmoney_reports.VALUATION_SOURCE,
     }
     if end < start:
         return {"rows_read": 0, "rows_written": 0, "note": "empty outage window", **base}
@@ -304,13 +425,22 @@ def _fill_em_outage_from_datacenter(
     # history (market-cap density since 2016) and so re-fetched ~1,050 names
     # whose window was already complete. The outage question is per session.
     expected = _keys_in_window(config, "daily_bars", universe, start, end)
-    held = _keys_in_window(config, "valuation_metrics", universe, start, end)
+    redo = backfill_of(config).redo == "all"
+    held = _keys_in_window(
+        config,
+        "valuation_metrics",
+        universe,
+        start,
+        end,
+        other_than=eastmoney_reports.VALUATION_SOURCE if redo else None,
+        drop_null_pe=redo,
+    )
     gaps = expected - held
     todo = sorted({symbol for symbol, _ in gaps})
     if not todo:
         return {"rows_read": 0, "rows_written": 0, "note": "all sessions already filled", **base}
 
-    df = fetch_valuation_datacenter(start, end, config=config)
+    df = _datacenter_valuation(config, start, end)
     wanted = pl.DataFrame(
         sorted(gaps), schema={"symbol": pl.Utf8, "trade_date": pl.Date}, orient="row"
     )
@@ -332,8 +462,8 @@ def _fill_em_outage_from_datacenter(
         config,
         run_id,
         "valuation_metrics",
-        df.with_columns(pl.lit(SOURCE).alias("source")),
-        source=SOURCE,
+        df,
+        source=eastmoney_reports.VALUATION_SOURCE,
         batch_id="datacenter-outage",
     )
     return {
@@ -356,7 +486,7 @@ def _backfill_valuation_metrics(config: Config, trade_date: date, run_id: str) -
     free-tier IP blacklist. History ``end`` is capped so this path cannot invent
     a sparse tip past the last complete EastMoney day.
     """
-    from cnequity.orchestrator.run_lock import RunLockError, run_lock
+    from equitylake_core.runs import RunLockError, run_lock
 
     try:
         with run_lock(config.meta_root, "baostock", blocking=False):
@@ -381,7 +511,7 @@ def _backfill_valuation_metrics(config: Config, trade_date: date, run_id: str) -
 
 
 def _backfill_valuation_metrics_locked(config: Config, trade_date: date, run_id: str) -> dict:
-    from cnequity.adapters.baostock.valuation import fetch_valuation_history
+    from cnequity.datasets.valuation_metrics.baostock import fetch_valuation_history
     from cnequity.storage.repairs.valuation_orphans import purge_valuation_orphan_symbols
 
     # Drop leftover PE/PB for names that never have bars (pre-filter backfills).
@@ -403,15 +533,17 @@ def _backfill_valuation_metrics_locked(config: Config, trade_date: date, run_id:
     if bar_universe:
         universe = [s for s in universe if s in bar_universe]
     history_end = _valuation_history_end(config, trade_date)
-    history_start = max(
-        backfill_of(config).start or _VALUATION_BACKFILL_START,
-        _VALUATION_BACKFILL_START,
-    )
+    history_start = backfill_of(config).start or _VALUATION_BACKFILL_START
     requested_end = backfill_of(config).end
     if run_flags_of(config).valuation_fill_em_outage:
         start, end = _em_outage_window(config, trade_date, history_start, requested_end)
         return _fill_em_outage_from_datacenter(config, run_id, universe, start, end, purge_summary)
     if requested_end is not None:
+        last = min(requested_end, trade_date - timedelta(days=1))
+        if history_start <= last and _read_by_session(config, history_start, last):
+            return _fill_em_outage_from_datacenter(
+                config, run_id, universe, history_start, last, purge_summary
+            )
         history_end = min(history_end, requested_end)
     # baostock carries no Beijing names: every BJ query fails after its retries
     # (347 of them cost ~2 h of the 2026-09-26 outage fill, then failed the
@@ -445,6 +577,21 @@ def _backfill_valuation_metrics_locked(config: Config, trade_date: date, run_id:
     # Year-end share counts miss intra-year changes; the lake's own share
     # history gives the count effective on each session where it has one.
     shares = load_share_counts(config)
+    spans = _spans_to_ask(config, todo, history_start, history_end)
+    shares_from = dict(
+        shares.filter(pl.col("total_shares") > 0)
+        .group_by("symbol")
+        .agg(pl.col("change_date").min())
+        .iter_rows()
+    )
+    # Those names get total_mv from the lake's share history; asking baostock
+    # for year-end counts as well would only double the requests.
+    shares_held = {
+        symbol
+        for symbol in todo
+        if (first := shares_from.get(symbol)) is not None
+        and first <= spans.get(symbol, (history_start, history_end))[0]
+    }
     rows_read = 0
     rows_written = 0
     all_failed: list[str] = []
@@ -453,7 +600,14 @@ def _backfill_valuation_metrics_locked(config: Config, trade_date: date, run_id:
     for offset in range(0, len(todo), _VALUATION_BACKFILL_CHUNK):
         batch = todo[offset : offset + _VALUATION_BACKFILL_CHUNK]
         try:
-            df, failed = fetch_valuation_history(batch, history_start, history_end, config=config)
+            df, failed = fetch_valuation_history(
+                batch,
+                history_start,
+                history_end,
+                config=config,
+                spans=spans,
+                shares_held=shares_held,
+            )
         except RuntimeError as exc:
             # Ban / login death mid-sweep: keep prior chunks, surface remainder.
             aborted_reason = str(exc)
@@ -511,6 +665,83 @@ def _backfill_valuation_metrics_locked(config: Config, trade_date: date, run_id:
 _MV_FILL_DONE_RATIO = 0.80
 
 
+def _valuation_gaps(
+    config: Config, universe: list[str], start: date, end: date
+) -> pl.DataFrame | None:
+    """Per symbol, the traded sessions in the window and those with no valuation row.
+
+    A row from any source counts as held. ``sparse`` says baostock's rows lack a
+    market cap on too many of those sessions; suspended days are not judged,
+    since without turnover baostock implies no float. ``None`` when the lake has
+    no bars to compare with; a symbol that did not trade in the window is absent.
+    """
+    if not has_dataset(config, "daily_bars"):
+        return None
+    window = pl.col("trade_date").is_between(start, end) & pl.col("symbol").is_in(universe)
+    key = ("symbol", pl.col("trade_date").cast(pl.Date))
+    traded = scan_dataset(
+        config, "daily_bars", partition_col="trade_date", start=start, end=end, traded_only=True
+    )
+    if not {"symbol", "trade_date"} <= set(traded.collect_schema().names()):
+        return None
+    sessions = traded.select(*key).filter(window).unique()
+    if has_dataset(config, "valuation_metrics"):
+        held = (
+            dedupe_lazy_by_primary_key(
+                scan_dataset(
+                    config, "valuation_metrics", partition_col="trade_date", start=start, end=end
+                ),
+                "valuation_metrics",
+            )
+            .select(
+                *key,
+                pl.col("source").eq_missing("baostock").alias("held"),
+                pl.any_horizontal(pl.col("float_mv", "total_mv").is_null()).alias("bare"),
+            )
+            .filter(window)
+        )
+        sessions = sessions.join(held, on=["symbol", "trade_date"], how="left")
+    else:
+        sessions = sessions.with_columns(
+            pl.lit(None, dtype=pl.Boolean).alias("held"),
+            pl.lit(None, dtype=pl.Boolean).alias("bare"),
+        )
+    # ``held`` is null without a row, else whether the row is baostock's own.
+    missing = pl.col("trade_date").filter(pl.col("held").is_null())
+    return (
+        sessions.group_by("symbol")
+        .agg(
+            pl.col("trade_date").min().alias("first"),
+            pl.col("trade_date").max().alias("last"),
+            missing.min().alias("missing_from"),
+            missing.max().alias("missing_to"),
+            (
+                (pl.col("held") & pl.col("bare")).sum()
+                > (1 - _MV_FILL_DONE_RATIO) * pl.col("held").sum()
+            ).alias("sparse"),
+        )
+        .collect()
+    )
+
+
+def _spans_to_ask(
+    config: Config, symbols: list[str], start: date, end: date
+) -> dict[str, tuple[date, date]]:
+    """The part of the window each symbol is asked for.
+
+    From its first to its last session without a valuation row, or its whole
+    traded span when only the market cap is sparse. A name that delisted in
+    2004 is then not asked for the years since, one request each.
+    """
+    gaps = _valuation_gaps(config, symbols, start, end)
+    if gaps is None:
+        return {}
+    return {
+        row["symbol"]: (row["missing_from"] or row["first"], row["missing_to"] or row["last"])
+        for row in gaps.iter_rows(named=True)
+    }
+
+
 def _symbols_needing_backfill(
     config: Config,
     universe: list[str],
@@ -520,16 +751,20 @@ def _symbols_needing_backfill(
 ) -> list[str]:
     """Symbols missing baostock history, or with sparse market-cap fill.
 
-    When ``end`` is supplied, a dense partial history is not considered done
-    until its latest stored day reaches the requested window. Known listing
-    spans shorten or eliminate the expected window for names that were not yet
-    listed or had already delisted.
+    When ``end`` is supplied, a symbol is done only if every session it traded
+    in the window has a valuation row. Judging by the newest stored day alone
+    passed 230 delisted names whose rows started in 2016 as complete back to
+    2001. A lake without bars falls back to that day and the listing span.
     """
     import polars as pl
 
+    window_start = start or _VALUATION_BACKFILL_START
+    gaps = _valuation_gaps(config, universe, window_start, end) if end is not None else None
+    if gaps is not None:
+        owed = set(gaps.filter(pl.col("missing_from").is_not_null() | pl.col("sparse"))["symbol"])
+        return [symbol for symbol in universe if symbol in owed]
     expected_end: dict[str, date | None] | None = None
     if end is not None:
-        window_start = start or _VALUATION_BACKFILL_START
         expected_end = {symbol: end for symbol in universe}
         metadata = instrument_metadata(config)
         if not metadata.is_empty() and "symbol" in metadata.columns:
@@ -546,9 +781,7 @@ def _symbols_needing_backfill(
                 elif delist_date is not None and delist_date < end:
                     expected_end[symbol] = delist_date
 
-    part = config.curated_root / "valuation_metrics"
-    files = list(part.glob("**/*.parquet")) if part.exists() else []
-    if not files:
+    if not has_dataset(config, "valuation_metrics"):
         return [
             symbol
             for symbol in universe
@@ -556,7 +789,7 @@ def _symbols_needing_backfill(
         ]
     stats = (
         dedupe_lazy_by_primary_key(
-            pl.scan_parquet(files).filter(pl.col("source") == "baostock"),
+            scan_dataset(config, "valuation_metrics").filter(pl.col("source") == "baostock"),
             "valuation_metrics",
         )
         .group_by("symbol")
@@ -617,7 +850,51 @@ def _reusable_units(config: Config, dataset: str, resume_scope: str) -> set[str]
     """Units a recent backfill already published; none under ``--refetch``."""
     if backfill_of(config).refetch:
         return set()
-    return StateStore(config.meta_root).published_units(dataset, resume_scope)
+    from cnequity.storage import resume_units
+
+    return resume_units.published(config, dataset, resume_scope)
+
+
+def _with_units(result: dict, marks: _StagedUnits) -> dict:
+    """*result*, naming the units its run staged for compact to record."""
+    named = marks.findings()
+    if named:
+        add_findings(result, *named)
+    return result
+
+
+def _fsi_unit_of(name: str, prefix: str) -> str | None:
+    """The ``period|report`` unit a staged ``part-fsi-<period>-<report>-<uuid>`` file holds."""
+    head = f"part-{prefix}"
+    if not (name.startswith(head) and name.endswith(".parquet")):
+        return None
+    body = name[len(head) : -len(".parquet")].rsplit("-", 1)[0]
+    period, _, report = body[:10], body[10:11], body[11:]
+    if len(period) != 10 or not report:
+        return None
+    return f"{period}|{report}"
+
+
+class _StagedUnits:
+    """Where a backfill step notes the units it validated into staging.
+
+    They are named in a finding, and compact records them in the lake once
+    their rows are published (``storage.resume_units``).
+    """
+
+    def __init__(self, config: Config, dataset: str, run_id: str, scope: str | None):
+        self.config, self.dataset, self.run_id, self.scope = config, dataset, run_id, scope
+        self.units: set[str] = set()
+
+    def mark(self, units: Iterable[str]) -> None:
+        self.units |= set(units)
+
+    def findings(self) -> list[dict]:
+        if not (self.units and self.scope is not None):
+            return []
+        from cnequity.storage import resume_units
+
+        return [resume_units.finding(self.dataset, self.units, self.scope)]
 
 
 def _quarter_of(period: str) -> str:
@@ -626,13 +903,11 @@ def _quarter_of(period: str) -> str:
 
 def _lake_statement_types(config: Config, quarters: set[str]) -> dict[str, set[str]]:
     """Statement types the lake already holds for *quarters*."""
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
-    root = config.curated_root / "financial_statement_items"
-    if not quarters or not dataset_has_parquet(root):
+    if not quarters or not has_dataset(config, "financial_statement_items"):
         return {}
     frame = (
-        scan_parquet_root(root, dataset="financial_statement_items", meta_root=config.meta_root)
+        scan_dataset(config, "financial_statement_items")
         .filter(pl.col("report_period").is_in(sorted(quarters)))
         .select("report_period", "statement_type")
         .unique()
@@ -646,7 +921,7 @@ def _lake_statement_types(config: Config, quarters: set[str]) -> dict[str, set[s
 
 
 def _expected_financial_periods(config: Config, trade_date: date) -> set[str]:
-    from cnequity.adapters.eastmoney.fundamentals import _report_period_dates
+    from cnequity.datasets.financial_statement_items.eastmoney_legacy import _report_period_dates
 
     return {
         f"{period[:4]}Q{(int(period[5:7]) - 1) // 3 + 1}"
@@ -667,17 +942,29 @@ _SHORT_READ_RETRIES = 2
 _SHORT_READ_BACKOFF_SECONDS = 30.0
 
 
+_SHORT_READS = (
+    # The old datacenter reader's wording, still used by other datasets.
+    "refusing truncated result",
+    "more than declared",
+    # The core's (sources/eastmoney_dc.following).
+    "rows (expected",
+    "more than the declared",
+)
+
+
 def _is_short_read(exc: EastMoneyDatacenterError) -> bool:
-    return "refusing truncated result" in str(exc) or "more than declared" in str(exc)
+    return any(token in str(exc) for token in _SHORT_READS)
 
 
-def _fetch_daily_financials(config: Config, trade_date: date, run_id: str) -> pl.DataFrame:
+def _fetch_daily_financials(
+    config: Config, trade_date: date, run_id: str, *, statements: bool = True
+) -> pl.DataFrame:
     import time
 
     for attempt in range(_SHORT_READ_RETRIES + 1):
         try:
             return fetch_financial_statement_items(
-                trade_date, backfill=False, config=config, run_id=run_id
+                trade_date, backfill=False, config=config, run_id=run_id, statements=statements
             )
         except EastMoneyDatacenterError as exc:
             if attempt == _SHORT_READ_RETRIES or not _is_short_read(exc):
@@ -692,9 +979,407 @@ def _fetch_daily_financials(config: Config, trade_date: date, run_id: str) -> pl
     raise AssertionError("unreachable")
 
 
+def _held_financials(config: Config, touched: pl.DataFrame) -> pl.DataFrame:
+    """The lake's rows for the (symbol, report_period) pairs in *touched*."""
+    from cnequity.query.parquet_scan import has_dataset, scan_dataset
+    from cnequity.storage.read_context import ReadContext
+
+    dataset = "financial_statement_items"
+    context = ReadContext.capture(config, (dataset,), {})
+    if touched.is_empty() or not has_dataset(config, dataset, context=context):
+        return pl.DataFrame()
+    periods = touched.get_column("report_period").unique().to_list()
+    return (
+        scan_dataset(config, dataset, context=context)
+        .filter(pl.col("report_period").is_in(periods))
+        .join(touched.lazy(), on=["symbol", "report_period"])
+        .select(
+            "symbol", "report_period", "statement_type", "item_code", "item_value", "announce_date"
+        )
+        .collect()
+    )
+
+
+def _listing_dates(config: Config) -> pl.DataFrame:
+    """``symbol, list_date`` from the instruments on disk: no fact is visible before listing."""
+    from cnequity.steps.common import instrument_metadata
+
+    return instrument_metadata(config).select("symbol", "list_date").drop_nulls()
+
+
+def _f10_backfill(config: Config, trade_date: date, run_id: str, *, authoritative: bool) -> dict:
+    """Fill each report period from the F10 statements, one resumable unit a period.
+
+    Only facts the lake lacks are written, all ``reconstructed`` (evidence 1)
+    and never dated before listing; a value that differs from the lake's is
+    counted and left to the daily runs. *authoritative* writes every item,
+    otherwise only those the old path never had. A period that fails stays
+    owed; a dead route or the shared cooldown stops the sweep.
+    """
+    from cnequity.datasets.eastmoney_windows import ShareholderCapture, ShareholderProgress
+    from cnequity.datasets.financial_statement_items import f10
+    from cnequity.domain.financial_items import LEGACY_KEYS
+    from cnequity.sources.eastmoney_dc import RouteDown
+    from cnequity.storage.raw_archive import begin_capture
+
+    dataset = "financial_statement_items"
+    symbols = list(backfill_of(config).symbol_list() or [])
+    scope = "symbols=" + ",".join(sorted(symbols)) if symbols else "market"
+    resume_scope = f"{f10.DATA_VERSION}:f10-{'all' if authoritative else 'new'}:{scope}"
+    published = (
+        set()
+        if backfill_of(config).redo == "all"
+        else _reusable_units(config, dataset, resume_scope)
+    )
+    marks = _StagedUnits(config, dataset, run_id, resume_scope)
+    staged = {
+        path.name for path in StagingWriter(config.staging_root).list_run_files(dataset, run_id)
+    }
+    from cnequity.datasets.financial_statement_items.eastmoney_legacy import _report_period_dates
+    from cnequity.sources.eastmoney_client import EastMoneyClient
+
+    periods = _report_period_dates(
+        trade_date, start=backfill_of(config).start, end=backfill_of(config).end
+    )
+    legacy = pl.DataFrame(sorted(LEGACY_KEYS), schema=["statement_type", "item_code"], orient="row")
+    listed = _listing_dates(config)
+    rows_read = rows_written = differing = reused = 0
+    failures: list[tuple[str, str]] = []
+    report = sweep_progress(
+        logger, "financial_statement_items F10 periods", len(periods), every=1, unit="periods"
+    )
+    client = EastMoneyClient(config=config)
+    try:
+        for index, period in enumerate(periods, start=1):
+            unit = f"f10:{period}"
+            prefix = f"part-fsi10-{period}-"
+            if unit in published or any(name.startswith(prefix) for name in staged):
+                reused += 1
+                report(index)
+                continue
+            capture = (
+                ShareholderCapture(
+                    dataset=dataset,
+                    run_id=run_id,
+                    source=f10.SOURCE,
+                    request_scope=f"backfill-f10:{period}",
+                    nonce=begin_capture(
+                        config,
+                        dataset,
+                        run_id,
+                        source=f10.SOURCE,
+                        request_scope=f"backfill-f10:{period}",
+                    ),
+                )
+                if config.should_archive_raw(dataset)
+                else None
+            )
+            progress = ShareholderProgress()
+            try:
+                facts = f10.read_period(
+                    date.fromisoformat(period),
+                    symbols or None,
+                    client=client,
+                    config=config,
+                    capture=capture,
+                    progress=progress,
+                )
+            except (RouteDown, SourceCoolingDown) as exc:
+                failures.append((unit, str(exc)))
+                logger.warning(
+                    "financial_statement_items F10 backfill stopped at %s: %s", period, exc
+                )
+                report(index)
+                break
+            except EastMoneyDatacenterError as exc:
+                failures.append((unit, str(exc)))
+                report(index)
+                continue
+            report(index)
+            if not authoritative:
+                facts = facts.join(legacy, on=["statement_type", "item_code"], how="anti")
+            touched = facts.select("symbol", "report_period").unique()
+            held = _held_financials(config, touched)
+            rows = f10.discover(
+                facts, held, observed_on=trade_date, fresh_from=None, listed=listed, changes=False
+            )
+            differing += f10.changed(facts, held)
+            rows_read += facts.height
+            incomplete = progress.failed_report is not None
+            if incomplete:
+                failures.append((unit, progress.failure or f"{progress.failed_report} incomplete"))
+            if not rows.is_empty():
+                chunk = write_fetched(
+                    config,
+                    run_id,
+                    dataset,
+                    rows,
+                    source=f10.SOURCE,
+                    batch_id=f"fsi10-{period}-{uuid.uuid4().hex}",
+                    data_version=f10.DATA_VERSION,
+                    raw_archive_evidence=(
+                        verify_raw_archive(
+                            config,
+                            dataset,
+                            run_id,
+                            source=f10.SOURCE,
+                            request_scope=capture.request_scope,
+                        )
+                        if capture is not None
+                        else None
+                    ),
+                )
+                rows_written += int(chunk.get("rows_written", 0))
+            if not incomplete:
+                marks.mark([unit])
+    finally:
+        client.close()
+    result: dict = {
+        "rows_read": rows_read,
+        "rows_written": rows_written,
+        "f10_periods": len(periods),
+        "f10_periods_reused": reused,
+    }
+    findings = marks.findings()
+    if failures:
+        result["status"] = "degraded"
+        result["batch_settled"] = True
+        findings.append(
+            {
+                "dataset": dataset,
+                "severity": "warning",
+                "check": "f10_backfill_periods_failed",
+                "message": (
+                    f"F10 backfill left {len(failures)} period(s) owed: "
+                    + "; ".join(f"{u}: {e[:120]}" for u, e in failures[:5])
+                ),
+                "units": [u for u, _ in failures],
+            }
+        )
+    if differing:
+        findings.append(
+            {
+                "dataset": dataset,
+                "severity": "info",
+                "check": "f10_backfill_left_differences",
+                "message": (
+                    f"{differing} F10 value(s) differ from the lake's and were left to the daily runs"
+                ),
+            }
+        )
+    if findings:
+        result["context_updates"] = {"audit_findings": findings}
+    return result
+
+
+def _f10_daily(
+    config: Config, trade_date: date, run_id: str, old_rows: pl.DataFrame, *, authoritative: bool
+) -> dict:
+    """Read the F10 statements updated in the daily window and write what they add.
+
+    *authoritative* (``statements = "f10"``): F10 writes every statement item.
+    Otherwise it writes only the items the old path never had, and reports how
+    its values agree with *old_rows* and the lake on the 30 it does have.
+    Raises what ended the read when nothing was read.
+    """
+    from cnequity.datasets.eastmoney_windows import ShareholderCapture, ShareholderProgress
+    from cnequity.datasets.financial_statement_items import f10
+    from cnequity.domain.datasets import DATASETS
+    from cnequity.domain.financial_items import LEGACY_KEYS
+    from cnequity.storage.raw_archive import begin_capture
+
+    dataset = "financial_statement_items"
+    lookback = int(DATASETS[dataset].reconcile.reconciliation_lookback_days or 1)
+    start = trade_date - timedelta(days=max(lookback - 1, 0))
+    scope = f"daily-f10:{trade_date.isoformat()}"
+    capture = (
+        ShareholderCapture(
+            dataset=dataset,
+            run_id=run_id,
+            source=f10.SOURCE,
+            request_scope=scope,
+            nonce=begin_capture(config, dataset, run_id, source=f10.SOURCE, request_scope=scope),
+        )
+        if config.should_archive_raw(dataset)
+        else None
+    )
+    progress = ShareholderProgress()
+    from cnequity.sources.eastmoney_client import EastMoneyClient
+
+    client = EastMoneyClient(config=config)
+    try:
+        facts = f10.read_updated(
+            start, trade_date, client=client, config=config, capture=capture, progress=progress
+        )
+    finally:
+        client.close()
+    findings: list[dict] = []
+    if progress.failed_report is not None:
+        findings.append(
+            {
+                "dataset": dataset,
+                "severity": "warning",
+                "check": "f10_statements_incomplete",
+                "message": (
+                    f"F10 statements stopped at {progress.failed_report}; the facts read "
+                    f"before it are kept and the window is read again tomorrow: "
+                    f"{progress.failure}"
+                ),
+            }
+        )
+    touched = facts.select("symbol", "report_period").unique()
+    held = _held_financials(config, touched)
+    legacy = pl.DataFrame(sorted(LEGACY_KEYS), schema=["statement_type", "item_code"], orient="row")
+    if not authoritative:
+        comparable = (
+            pl.concat([held, old_rows.select(held.columns)], how="vertical_relaxed")
+            if not held.is_empty() and not old_rows.is_empty()
+            else held
+            if not held.is_empty()
+            else old_rows
+        )
+        comparison = f10.compare_legacy(facts, comparable)
+        findings.append(
+            {
+                "dataset": dataset,
+                "severity": "info",
+                "check": "f10_legacy_comparison",
+                "message": (
+                    f"F10 against the old path on the 30 legacy items: {comparison['same']} "
+                    f"same, {comparison['different']} different, {comparison['f10_only']} "
+                    f"only in F10, of {comparison['facts']}"
+                ),
+                **comparison,
+            }
+        )
+        facts = facts.join(legacy, on=["statement_type", "item_code"], how="anti")
+    rows = f10.discover(
+        facts, held, observed_on=trade_date, fresh_from=start, listed=_listing_dates(config)
+    )
+    result: dict = {"rows_read": facts.height, "rows_written": 0}
+    if not rows.is_empty():
+        result = write_fetched(
+            config,
+            run_id,
+            dataset,
+            rows,
+            source=f10.SOURCE,
+            batch_id=f"f10-{uuid.uuid4().hex}",
+            data_version=f10.DATA_VERSION,
+            raw_archive_evidence=(
+                verify_raw_archive(config, dataset, run_id, source=f10.SOURCE, request_scope=scope)
+                if capture is not None
+                else None
+            ),
+        )
+    if rows.height:
+        kinds = rows.group_by("vintage_kind").len().iter_rows()
+        result["f10_vintages"] = {kind: int(n) for kind, n in kinds}
+    result["f10_findings"] = findings
+    return result
+
+
+def _daily_with_f10(
+    config: Config, trade_date: date, run_id: str, df: pl.DataFrame, *, authoritative: bool
+) -> dict:
+    """Write the old path's daily rows, then what the F10 statements add.
+
+    While the old path writes the statements (*authoritative* false), an F10
+    failure costs only F10's own rows: it is reported and the window is read
+    again tomorrow. Once F10 writes them, its failure falls back to 通达信 as
+    an EastMoney failure always has.
+    """
+    from cnequity.sources.eastmoney_dc import RouteDown
+
+    dataset = "financial_statement_items"
+    result: dict = {"rows_read": 0, "rows_written": 0}
+    if not df.is_empty():
+        result = write_fetched(
+            config,
+            run_id,
+            dataset,
+            df,
+            source="eastmoney",
+            raw_archive_evidence=(
+                verify_raw_archive(
+                    config,
+                    dataset,
+                    run_id,
+                    source="eastmoney",
+                    request_scope=f"daily:{trade_date.isoformat()}",
+                )
+                if config.should_archive_raw(dataset)
+                else None
+            ),
+        )
+    try:
+        added = _f10_daily(config, trade_date, run_id, df, authoritative=authoritative)
+    except (EastMoneyDatacenterError, SourceCoolingDown, RouteDown, httpx.HTTPError) as exc:
+        if authoritative:
+            fallback = _financials_from_tdx_fin(config, run_id, trade_date, exc)
+            fallback["rows_read"] = int(fallback.get("rows_read", 0)) + int(result["rows_read"])
+            fallback["rows_written"] = int(fallback.get("rows_written", 0)) + int(
+                result["rows_written"]
+            )
+            return fallback
+        logger.warning("financial_statement_items: F10 statements unavailable: %s", exc)
+        finding = {
+            "dataset": dataset,
+            "severity": "warning",
+            "check": "f10_statements_unavailable",
+            "message": f"F10 statements unavailable; read again tomorrow: {str(exc)[:300]}",
+        }
+        add_findings(result, finding)
+        return result
+    findings = added.pop("f10_findings")
+    result["rows_read"] = int(result.get("rows_read", 0)) + int(added.get("rows_read", 0))
+    result["rows_written"] = int(result.get("rows_written", 0)) + int(added.get("rows_written", 0))
+    if "f10_vintages" in added:
+        result["f10_vintages"] = added["f10_vintages"]
+    if findings:
+        add_findings(result, *findings)
+    return result
+
+
+def _merged(first: dict, second: dict) -> dict:
+    """Two step results as one: rows summed, the worse status, every finding."""
+    out = {**second, **first}
+    for key in ("rows_read", "rows_written"):
+        out[key] = int(first.get(key, 0)) + int(second.get(key, 0))
+    rank = {None: 0, "warning": 1, "degraded": 2}
+    status = max(first.get("status"), second.get("status"), key=lambda s: rank.get(s, 0))
+    if status is None:
+        out.pop("status", None)
+    else:
+        out["status"] = status
+    if first.get("batch_settled") or second.get("batch_settled"):
+        out["batch_settled"] = True
+    findings = [
+        *first.get("context_updates", {}).get("audit_findings", []),
+        *second.get("context_updates", {}).get("audit_findings", []),
+    ]
+    updates = {**second.get("context_updates", {}), **first.get("context_updates", {})}
+    if findings:
+        updates["audit_findings"] = findings
+    if updates:
+        out["context_updates"] = updates
+    return out
+
+
 @register_step("financial_statement_items", group="fundamentals", depends_on=["instruments"])
 def step_financial_statement_items(
     config: Config, trade_date: date, run_id: str, context: dict
+) -> dict:
+    """The old path (daily with F10 alongside), and in a backfill the F10 periods after it."""
+    f10_statements = config.financial_statements_source == "f10"
+    result = _financial_statement_items(config, trade_date, run_id, statements=not f10_statements)
+    if not backfill_of(config).active:
+        return result
+    return _merged(result, _f10_backfill(config, trade_date, run_id, authoritative=f10_statements))
+
+
+def _financial_statement_items(
+    config: Config, trade_date: date, run_id: str, *, statements: bool = True
 ) -> dict:
     # Quarterly data: daily runs pick up same-day announcements; backfill walks
     # every report period from 2001 (CLI --start/--end clips the walk;
@@ -709,17 +1394,13 @@ def step_financial_statement_items(
         return _financials_from_tdx_fin(config, run_id, trade_date, disabled)
     archive_source = "eastmoney_backfill" if backfill else "eastmoney"
     archive_scope = f"{'backfill' if backfill else 'daily'}:{trade_date.isoformat()}"
-    state = StateStore(config.meta_root)
     unit_prefix = "fsi-"
     staged_files = StagingWriter(config.staging_root).list_run_files(
         "financial_statement_items", run_id
     )
-    staged_units = set(
-        state.get_payload("financial_statement_items").get("staged_units", {}).get(run_id, [])
-    )
-    # A state entry alone is not enough after a staging file was removed or
-    # corrupted. Only the report-period units still backed by a readable file
-    # can be skipped on retry.
+    staged_units = {_fsi_unit_of(path.name, unit_prefix) for path in staged_files} - {None}
+    # A unit this run staged is named by its file. Only the units still backed
+    # by a readable, valid file can be skipped on retry.
     recoverable_units: set[str] = set()
     for unit in staged_units:
         if "|" not in unit:
@@ -745,10 +1426,16 @@ def step_financial_statement_items(
     # Units a recent run already published (an interrupted backfill's staging
     # is compacted by the next one) are skipped too; their rows are in the lake.
     resume_scope = _resume_scope("financial_statement_items", backfill_of(config).symbol_list())
+    marks = _StagedUnits(config, "financial_statement_items", run_id, resume_scope)
+    redo = backfill_of(config).redo
     published_units = (
-        _reusable_units(config, "financial_statement_items", resume_scope) - recoverable_units
-        if backfill
-        else set()
+        set()
+        if redo == "all"
+        else (
+            _reusable_units(config, "financial_statement_items", resume_scope) - recoverable_units
+            if backfill
+            else set()
+        )
     )
 
     def _stage_unit(unit: str, scope: str, rows: list[dict]) -> None:
@@ -783,9 +1470,7 @@ def step_financial_statement_items(
             batch_id=f"{unit_prefix}{period}-{report}-{uuid.uuid4().hex}",
             raw_archive_evidence=evidence,
         )
-        state.mark_staged_units(
-            "financial_statement_items", run_id, [unit], resume_scope=resume_scope
-        )
+        marks.mark([unit])
 
     if backfill:
         df = fetch_financial_statement_items(
@@ -796,9 +1481,8 @@ def step_financial_statement_items(
             on_unit=_stage_unit,
             skip_units=recoverable_units | published_units,
             failures=failures,
+            **({} if statements else {"statements": False}),
         )
-        if failures:
-            state.record_missing_units("financial_statement_items", failures)
         if unit_stage_used:
             frames = [
                 pl.read_parquet(path)
@@ -808,10 +1492,13 @@ def step_financial_statement_items(
             ]
             df = pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
     else:
+        from cnequity.sources.eastmoney_dc import RouteDown
+
         try:
-            df = _fetch_daily_financials(config, trade_date, run_id)
-        except (EastMoneyDatacenterError, SourceCoolingDown, httpx.HTTPError) as exc:
+            df = _fetch_daily_financials(config, trade_date, run_id, statements=statements)
+        except (EastMoneyDatacenterError, SourceCoolingDown, RouteDown, httpx.HTTPError) as exc:
             return _financials_from_tdx_fin(config, run_id, trade_date, exc)
+        return _daily_with_f10(config, trade_date, run_id, df, authoritative=not statements)
     missing_periods: set[str] = set()
     missing_statement_types: dict[str, list[str]] = {}
     # Completeness is a whole-market claim: "every period the market reported
@@ -852,7 +1539,7 @@ def step_financial_statement_items(
                 # Every statement type the adapter's reports produce; checking
                 # only a subset let a missing income statement pass as a
                 # complete period.
-                missing = sorted(STATEMENT_TYPES - present)
+                missing = sorted((STATEMENT_TYPES if statements else {"indicator"}) - present)
                 if missing:
                     missing_statement_types[str(period)] = missing
 
@@ -919,17 +1606,17 @@ def step_financial_statement_items(
             result["missing_periods"] = len(missing_periods)
         if missing_statement_types:
             result["missing_statement_periods"] = len(missing_statement_types)
-        result["context_updates"] = {"audit_findings": findings}
+        result["context_updates"] = {"audit_findings": [*findings, *marks.findings()]}
         return result
     if df.is_empty():
-        return {"rows_read": 0, "rows_written": 0}
+        return _with_units({"rows_read": 0, "rows_written": 0}, marks)
     if unit_stage_used:
         result = {"rows_read": df.height, "rows_written": df.height}
         if failures:
             result["status"] = "degraded"
             result["batch_settled"] = True
-        return result
-    return write_fetched(
+        return _with_units(result, marks)
+    written = write_fetched(
         config,
         run_id,
         "financial_statement_items",
@@ -947,6 +1634,7 @@ def step_financial_statement_items(
             else None
         ),
     )
+    return _with_units(written, marks)
 
 
 # --- shareholder structure ---------------------------------------------------
@@ -966,11 +1654,6 @@ HISTORY_START = date(2001, 1, 1)
 # pages, and the failure it prevents — a disclosure landing while the daily job
 # was broken for a week — is silent.
 DAILY_LOOKBACK_DAYS = 30
-
-# top_holders windows on the record date instead (its total-scope report has no
-# NOTICE_DATE), so its daily window has to be wide enough to still cover the
-# last period end when that period's filings arrive months later.
-TOP_HOLDERS_DAILY_LOOKBACK_DAYS = 240
 
 
 def _quarter_windows(start: date, end: date) -> list[tuple[date, date]]:
@@ -1007,10 +1690,7 @@ def _run_shareholder_step(
     daily_lookback_days: int,
 ) -> dict:
     """Persist complete date windows as they arrive and keep later failures scoped."""
-    from datetime import timedelta
-
-    if not config.sources.get("eastmoney", True):
-        raise SourceUnavailableError(f"{dataset}: eastmoney source disabled in config")
+    require_source(config, dataset, "eastmoney")
 
     symbols = backfill_of(config).symbol_list() if dataset == "share_structure" else None
     if backfill_of(config).active:
@@ -1035,15 +1715,20 @@ def _run_shareholder_step(
     empty_windows: list[tuple[date, date]] = []
     failures: list[tuple[str, str]] = []
     stopped = False
-    state = StateStore(config.meta_root)
+    # One failed window is owed and the sweep goes on; two in a row, or the
+    # shared cooldown, mean the source is off and the rest are not asked.
+    failed_in_row = 0
     report = sweep_progress(logger, f"{dataset} windows", len(windows), every=1, unit="windows")
     staged = StagingWriter(config.staging_root).list_run_files(dataset, run_id)
     # Windows a recent backfill already published are in the lake: an
     # interrupted sweep resumes after them instead of starting over.
     resume_scope = _resume_scope(dataset, symbols) if backfill_of(config).active else None
     published_units = (
-        _reusable_units(config, dataset, resume_scope) if resume_scope is not None else set()
+        set()
+        if backfill_of(config).redo == "all"
+        else (_reusable_units(config, dataset, resume_scope) if resume_scope is not None else set())
     )
+    marks = _StagedUnits(config, dataset, run_id, resume_scope)
     windows_reused = 0
     for index, (win_start, win_end) in enumerate(windows, start=1):
         unit = f"{by}:{win_start.isoformat()}:{win_end.isoformat()}"
@@ -1086,7 +1771,7 @@ def _run_shareholder_step(
                 ):
                     rows_read += recovered.height
                     rows_written += recovered.height
-                    state.mark_staged_units(dataset, run_id, [unit], resume_scope=resume_scope)
+                    marks.mark([unit])
                     report(index)
                     continue
             except (OSError, pl.exceptions.PolarsError):
@@ -1094,7 +1779,7 @@ def _run_shareholder_step(
         source = "eastmoney_backfill" if backfill_of(config).active else "eastmoney"
         capture = None
         if config.should_archive_raw(dataset):
-            from cnequity.adapters.eastmoney.shareholders import ShareholderCapture
+            from cnequity.datasets.eastmoney_windows import ShareholderCapture
             from cnequity.storage.raw_archive import begin_capture
 
             capture = ShareholderCapture(
@@ -1104,18 +1789,23 @@ def _run_shareholder_step(
                 request_scope=unit,
                 nonce=begin_capture(config, dataset, run_id, source=source, request_scope=unit),
             )
-        from cnequity.adapters.eastmoney.shareholders import ShareholderProgress
+        from cnequity.datasets.eastmoney_windows import ShareholderProgress
 
         progress = ShareholderProgress()
         kwargs = {"archive_context": capture} if capture is not None else {}
         kwargs["progress"] = progress
         if symbols:
             kwargs["symbols"] = symbols
+        from cnequity.sources.eastmoney_dc import RouteDown
+
         try:
             part = fetch_fn(win_start, win_end, by=by, config=config, **kwargs)
-        except (EastMoneyDatacenterError, SourceCoolingDown) as exc:
+        except (EastMoneyDatacenterError, SourceCoolingDown, RouteDown) as exc:
+            if isinstance(exc, RouteDown) and len(windows) == 1:
+                raise  # the daily window: a dead route is the step's outcome
             failures.append((unit, str(exc)))
-            stopped = True
+            failed_in_row += 1
+            stopped = isinstance(exc, SourceCoolingDown) or failed_in_row >= 2
             logger.warning(
                 "%s window %s failed; completed windows remain staged: %s", dataset, unit, exc
             )
@@ -1125,10 +1815,11 @@ def _run_shareholder_step(
         incomplete = progress.failed_report is not None
         if incomplete:
             failures.append((unit, progress.failure or f"{progress.failed_report} incomplete"))
-            stopped = True
+            failed_in_row += 1
+            stopped = progress.cooling or failed_in_row >= 2
+        else:
+            failed_in_row = 0
         if part.is_empty():
-            if not incomplete:
-                state.clear_missing_units(dataset, [unit])
             if not incomplete and backfill_of(config).active:
                 empty_windows.append((win_start, win_end))
             continue
@@ -1157,16 +1848,15 @@ def _run_shareholder_step(
             ),
         )
         if not incomplete:
-            state.mark_staged_units(dataset, run_id, [unit], resume_scope=resume_scope)
+            marks.mark([unit])
         rows_read += int(chunk.get("rows_read", 0))
         rows_written += int(chunk.get("rows_written", 0))
 
-    if failures:
-        state.record_missing_units(dataset, failures)
+    # No unit debt is kept: a failed window is asked again by the next run.
     result: dict = {"rows_read": rows_read, "rows_written": rows_written, "windows": len(windows)}
     if windows_reused:
         result["windows_reused"] = windows_reused
-    findings: list[dict] = []
+    findings: list[dict] = marks.findings()
     if failures:
         result["status"] = "degraded"
         result["missing_units"] = len(failures)
@@ -1211,8 +1901,6 @@ def _run_shareholder_step(
 
 @register_step("share_structure", group="core", depends_on=["instruments"])
 def step_share_structure(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
-    from cnequity.adapters.eastmoney.shareholders import fetch_share_structure
-
     return _run_shareholder_step(
         config,
         trade_date,
@@ -1226,8 +1914,6 @@ def step_share_structure(config: Config, trade_date: date, run_id: str, context:
 
 @register_step("shareholder_counts", group="fundamentals", depends_on=["instruments"])
 def step_shareholder_counts(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
-    from cnequity.adapters.eastmoney.shareholders import fetch_shareholder_counts
-
     return _run_shareholder_step(
         config,
         trade_date,
@@ -1241,18 +1927,27 @@ def step_shareholder_counts(config: Config, trade_date: date, run_id: str, conte
 
 @register_step("top_holders", group="fundamentals", depends_on=["instruments"])
 def step_top_holders(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
-    from cnequity.adapters.eastmoney.shareholders import fetch_top_holders
+    from cnequity.datasets.top_holders.source import (
+        fetch_noticed_top_holders,
+        fetch_top_holders,
+    )
 
+    # Backfill walks record dates, one quarter at a time: that is how history
+    # is filled. A daily run asks which filings were announced in the last 30
+    # days and reads the total report only for those record dates. The total
+    # report has no announcement date, so it cannot be windowed on one itself.
+    if backfill_of(config).active:
+        fetch, by = fetch_top_holders, CHANGE_DATE
+    else:
+        fetch, by = fetch_noticed_top_holders, NOTICE_DATE
     return _run_shareholder_step(
         config,
         trade_date,
         run_id,
         "top_holders",
-        fetch_top_holders,
-        # Its total-scope report has no NOTICE_DATE, so the daily path windows
-        # on the record date like the backfill does — just a narrower window.
-        daily_by=CHANGE_DATE,
-        daily_lookback_days=TOP_HOLDERS_DAILY_LOOKBACK_DAYS,
+        fetch,
+        daily_by=by,
+        daily_lookback_days=DAILY_LOOKBACK_DAYS,
     )
 
 
@@ -1266,16 +1961,15 @@ def _borrowable_announce_dates(
     single date. ``income`` is preferred because it is the statement with full
     coverage over the gap years; ``indicator`` fills in behind it.
     """
-    from cnequity.domain.canonical import dedupe_lazy_by_primary_key
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
-    root = config.curated_root / "financial_statement_items"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "financial_statement_items"):
         return {}
     frame = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(root, partition_col="report_period"),
+        scan_dataset(
+            config,
             "financial_statement_items",
+            partition_col="report_period",
+            canonical="financial_statement_items",
         )
         .filter(
             pl.col("statement_type").is_in(["income", "indicator"])
@@ -1312,15 +2006,15 @@ def backfill_statement_gap_ths_official(
 ) -> dict:
     """Fill the 2016-2024 balance-sheet and cash-flow hole from the licensed peer.
 
-    Routing, not switching (ADR-0005): those primary keys hold no rows today, so
+    Routing, not switching: those primary keys hold no rows today, so
     nothing canonical is overwritten and no repair flag is needed. It still
     requires ``[sources.ths_official].backfill`` because it changes what the lake
     holds, and a lake with no key keeps its existing sources untouched.
     """
-    from cnequity.adapters.ths_official import SOURCE as THS_SOURCE
-    from cnequity.adapters.ths_official import ThsOfficialClient
-    from cnequity.adapters.ths_official.financials import fetch_statements
-    from cnequity.storage.raw_archive import RawPayloadArchive, begin_capture
+    from cnequity.datasets.financial_statement_items.ths_official import fetch_statements
+    from cnequity.sources.ths_official import SOURCE as THS_SOURCE
+    from cnequity.sources.ths_official import ThsOfficialClient
+    from cnequity.storage.raw_archive import RawPayloadArchive, run_archive
 
     dataset = "financial_statement_items"
     if not getattr(config, "ths_official_backfill_enabled", False):
@@ -1341,19 +2035,7 @@ def backfill_statement_gap_ths_official(
         scope = f"ths_gap:{start.isoformat()}:{end.isoformat()}:{offset:06d}"
         if not archives_raw:
             return scope, None
-        nonce = begin_capture(config, dataset, run_id, source=THS_SOURCE, request_scope=scope)
-        return scope, RawPayloadArchive(
-            config.meta_root,
-            enabled=True,
-            datasets=[dataset],
-            compression=getattr(config, "raw_archive_compression", "gzip"),
-            max_payload_bytes=getattr(config, "raw_archive_max_payload_bytes", None),
-            capture_owner=config,
-            capture_run_id=run_id,
-            capture_source=THS_SOURCE,
-            capture_scope=scope,
-            capture_nonce=nonce,
-        )
+        return scope, run_archive(config, dataset, run_id, source=THS_SOURCE, request_scope=scope)
 
     # The announce-date scan below needs no archive; the per-chunk clients do.
     client = ThsOfficialClient(api_key, config=config, archive=None, run_id=run_id)
@@ -1438,37 +2120,23 @@ def backfill_statement_gap_ths_official(
 
 def _tdx_fin_archive(config: Config, run_id: str, scope: str):
     """A raw archive bound to one package capture, or None when not archived."""
-    from cnequity.adapters.tdx_fin import SOURCE as TDX_FIN
-    from cnequity.storage.raw_archive import RawPayloadArchive, begin_capture
+    from cnequity.datasets.financial_statement_items.tdx_fin import SOURCE as TDX_FIN
+    from cnequity.storage.raw_archive import run_archive
 
     dataset = "financial_statement_items"
     if not config.should_archive_raw(dataset):
         return None
-    nonce = begin_capture(config, dataset, run_id, source=TDX_FIN, request_scope=scope)
-    return RawPayloadArchive(
-        config.meta_root,
-        enabled=True,
-        datasets=[dataset],
-        compression=getattr(config, "raw_archive_compression", "gzip"),
-        max_payload_bytes=getattr(config, "raw_archive_max_payload_bytes", None),
-        capture_owner=config,
-        capture_run_id=run_id,
-        capture_source=TDX_FIN,
-        capture_scope=scope,
-        capture_nonce=nonce,
-    )
+    return run_archive(config, dataset, run_id, source=TDX_FIN, request_scope=scope)
 
 
 def _without_held_keys(config: Config, frame: pl.DataFrame, period: str) -> pl.DataFrame:
     """Drop rows whose item the lake already holds for *period*, in any vintage."""
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
-    root = config.curated_root / "financial_statement_items"
-    if frame.is_empty() or not dataset_has_parquet(root):
+    if frame.is_empty() or not has_dataset(config, "financial_statement_items"):
         return frame
     keys = ["symbol", "report_period", "statement_type", "item_code"]
     held = (
-        scan_parquet_root(root, partition_col="report_period")
+        scan_dataset(config, "financial_statement_items", partition_col="report_period")
         .filter(pl.col("report_period") == period)
         .select(keys)
         .unique()
@@ -1494,8 +2162,12 @@ def stage_financials_tdx_fin(
     age gives it. Neither overwrites a key the lake already has from
     EastMoney: the backup routes around a failure, it does not switch sources.
     """
-    from cnequity.adapters.tdx_fin import SOURCE as TDX_FIN
-    from cnequity.adapters.tdx_fin import fetch_index, fetch_package, package_rows
+    from cnequity.datasets.financial_statement_items.tdx_fin import SOURCE as TDX_FIN
+    from cnequity.datasets.financial_statement_items.tdx_fin import (
+        fetch_index,
+        fetch_package,
+        package_rows,
+    )
 
     dataset = "financial_statement_items"
     index = fetch_index(client=client, config=config)
@@ -1556,24 +2228,26 @@ def _tdx_fin_revenue_rows(
     gets a row only when its previous period's 营业收入 matched the lake's
     revenue; everyone else is left without one rather than understated.
     """
-    from cnequity.adapters.tdx_fin.packages import operating_income, previous_period
-    from cnequity.domain.canonical import dedupe_lazy_by_primary_key
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+    from cnequity.datasets.financial_statement_items.tdx_fin import (
+        operating_income,
+        previous_period,
+    )
     from cnequity.steps.fsi_peer import _cached_package
 
     empty = frame.clear()
-    root = config.curated_root / "financial_statement_items"
     prior = previous_period(period)
-    if frame.is_empty() or not dataset_has_parquet(root):
+    if frame.is_empty() or not has_dataset(config, "financial_statement_items"):
         return empty
     prior_content = _cached_package(config, prior, index)
     if prior_content is None:
         return empty
     prior_income = operating_income(prior, prior_content)
     stored = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(root, partition_col="report_period"),
+        scan_dataset(
+            config,
             "financial_statement_items",
+            partition_col="report_period",
+            canonical="financial_statement_items",
         )
         .filter(
             (pl.col("report_period") == prior)
@@ -1607,9 +2281,11 @@ def _financials_from_tdx_fin(
     config: Config, run_id: str, trade_date: date, primary_error: Exception
 ) -> dict:
     """EastMoney's daily route failed; stage recent disclosures from 通达信."""
-    from cnequity.adapters.tdx_fin import SOURCE as TDX_FIN
-    from cnequity.adapters.tdx_fin import TdxFinPayloadError
-    from cnequity.adapters.tdx_fin.packages import latest_periods
+    from cnequity.datasets.financial_statement_items.tdx_fin import SOURCE as TDX_FIN
+    from cnequity.datasets.financial_statement_items.tdx_fin import (
+        TdxFinPayloadError,
+        latest_periods,
+    )
 
     if not config.sources.get(TDX_FIN, True):
         raise primary_error
@@ -1642,10 +2318,10 @@ def snapshot_corporate_actions_ths_official(config: Config, run_id: str) -> dict
     flag. One download replaces the 5,500 per-symbol requests the REST event
     stream would cost, and it is the only route that carries 配股 at all.
     """
-    from cnequity.adapters.ths_official import SOURCE as THS_SOURCE
-    from cnequity.adapters.ths_official import client_from_config
-    from cnequity.adapters.ths_official.corporate_actions import fetch_corporate_actions_dump
+    from cnequity.datasets.corporate_actions.ths_official import fetch_corporate_actions_dump
     from cnequity.domain.schemas import data_version_for, with_provenance
+    from cnequity.sources.ths_official import SOURCE as THS_SOURCE
+    from cnequity.sources.ths_official import client_from_config
     from cnequity.storage.source_snapshots import SnapshotStore
 
     if not getattr(config, "ths_official_verify_enabled", True):
@@ -1698,10 +2374,10 @@ def snapshot_financials_ths_official(
     Sampled, because the point is a standing second opinion rather than a mirror
     of a four-million-row dataset.
     """
-    from cnequity.adapters.ths_official import SOURCE as THS_SOURCE
-    from cnequity.adapters.ths_official import client_from_config
-    from cnequity.adapters.ths_official.financials import fetch_statements
+    from cnequity.datasets.financial_statement_items.ths_official import fetch_statements
     from cnequity.domain.schemas import data_version_for, with_provenance
+    from cnequity.sources.ths_official import SOURCE as THS_SOURCE
+    from cnequity.sources.ths_official import client_from_config
     from cnequity.storage.source_snapshots import SnapshotStore
 
     dataset = "financial_statement_items"

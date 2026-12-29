@@ -12,15 +12,16 @@ import logging
 import secrets
 from datetime import date, datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from cnequity.config import Config
-from cnequity.i18n import _, normalize_language, use_language
+from cnequity.i18n import _, current_language, normalize_language, use_language
 from cnequity.serve.guard import LOOPBACK_HOSTS, client_host
 from cnequity.serve.lake import RUN_STATUSES, LakeView
 
@@ -103,6 +104,21 @@ class Health(BaseModel):
     stats_stale: bool
     stats_reason: str | None
     stats_generated_at: datetime | None
+
+
+class BarCoverage(BaseModel):
+    dataset: str
+    counts: dict[str, int] | None = Field(description="Planner counts, or null without owed cells.")
+    gap_days: int
+    first_gap: date | None
+    last_gap: date | None
+
+
+class RecentBarCoverage(BaseModel):
+    status: Literal["planned", "unavailable", "sample"]
+    start: date
+    end: date
+    datasets: list[BarCoverage]
 
 
 class ReadReceiptPage(BaseModel):
@@ -204,6 +220,9 @@ class ResampleBacklog(BaseModel):
 
 
 class DatasetDetail(Dataset):
+    anchor: date | None = Field(
+        default=None, description="The last trading day freshness is judged against."
+    )
     partition_col: str | None
     max_staleness_days: int
     backfill_chunk_days: int | None
@@ -386,7 +405,7 @@ class Quality(BaseModel):
     findings_runs: list[FindingsRun]
     diff_runs: list[DiffRun]
     quarantine: list[QuarantineEntry] = Field(
-        description="Pulled out of curated and kept as evidence, not a wastebasket."
+        description="Held back from publishing and kept as evidence, not a wastebasket."
     )
     on_demand: list[OnDemandEntry] = Field(
         description="Per-symbol caches; empty means nobody has queried one yet."
@@ -442,6 +461,65 @@ class Heatmap(BaseModel):
     rows: list[HeatmapRow]
 
 
+# Answers that depend only on the lake's version (see `lake_version`): the
+# browser may keep them and ask again with If-None-Match.
+_VERSIONED_PATHS = (
+    "/api/health",
+    "/api/tiers",
+    "/api/datasets",
+    "/api/heatmap",
+    "/api/coverage/recent",
+)
+
+
+def _new_view(config: Config, watch: bool) -> LakeView:
+    view = LakeView(config, persist=watch)
+    if watch:
+        view.start_watcher()
+    return view
+
+
+async def _versioned(request: Request, call_next):
+    """Answer 304 when the lake has not moved since the browser's copy.
+
+    A summary answered from an older build (the lake moved and the rebuild is
+    still running) carries ``X-CNE-Refreshing`` and no ETag, so the page knows
+    to ask again shortly and never keeps it as current.
+    """
+    import hashlib
+
+    from starlette.concurrency import run_in_threadpool
+    from starlette.responses import Response
+
+    from cnequity.serve.lake import STALE_KEYS
+
+    version = await run_in_threadpool(request.app.state.view.version)
+    digest = hashlib.sha1(
+        repr((version, current_language(), request.url.query)).encode()
+    ).hexdigest()[:20]
+    tag = f'W/"{digest}"'
+    if tag in request.headers.get("if-none-match", ""):
+        return Response(
+            status_code=304,
+            headers={"ETag": tag, "Cache-Control": "no-cache", "Vary": "X-CNE-Lang"},
+        )
+    stale: list = []
+    token = STALE_KEYS.set(stale)
+    try:
+        response = await call_next(request)
+    finally:
+        STALE_KEYS.reset(token)
+    # The answer is in the language the page asked for.
+    response.headers["Vary"] = "X-CNE-Lang"
+    if stale:
+        response.headers["X-CNE-Refreshing"] = "1"
+        response.headers["Cache-Control"] = "no-store"
+    elif response.status_code == 200:
+        response.headers["ETag"] = tag
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 def get_view(request: Request) -> LakeView:
     view = request.app.state.view
     if view is None:
@@ -457,9 +535,19 @@ def activate_lake(app: FastAPI, config: Config) -> None:
     """
     from cnequity.serve.storage import StorageMaintenance
 
-    view = LakeView(config)
-    maintenance = StorageMaintenance(config, invalidate=view.invalidate, csrf=app.state.csrf)
+    previous = getattr(app.state, "view", None)
+    if previous is not None:
+        previous.stop_watcher()
+    view = _new_view(config, getattr(app.state, "watch", False))
+    maintenance = StorageMaintenance(
+        config,
+        invalidate=view.invalidate,
+        csrf=app.state.csrf,
+        persist=getattr(app.state, "watch", False),
+    )
     view.maintenance_gate = maintenance.gate
+    if getattr(app.state, "watch", False):
+        maintenance.warm()
     app.state.config = config
     app.state.view = view
     app.state.storage_maintenance = maintenance
@@ -487,7 +575,7 @@ def reload_lake_config(app: FastAPI) -> Config:
     if app.state.view is not None:
         app.state.view.config = config
         # A source switch changes which datasets count as stale.
-        app.state.view.invalidate()
+        app.state.view.mark_changed()
     if app.state.storage_maintenance is not None:
         app.state.storage_maintenance.config = config
     if config.config_path is not None:
@@ -528,6 +616,7 @@ def create_app(
     allow_remote_ops: bool = False,
     setup: bool = False,
     config_path: Path | None = None,
+    watch: bool = False,
 ) -> FastAPI:
     """Build the dashboard app for *config*.
 
@@ -539,6 +628,10 @@ def create_app(
     does not exist yet. ``read_only`` registers none of the write routes.
     Remote ingestion stays off unless ``allow_remote_ops`` is set; storage
     cleanup keeps its existing token rule.
+
+    ``watch`` (what ``cne serve`` passes) keeps the lake summaries built in a
+    background thread, and on disk across restarts, so pages answer from
+    memory instead of walking the lake while the reader waits.
     """
     if config is not None:
         setup = False
@@ -550,7 +643,7 @@ def create_app(
             "and written back to the config file. Storage cleanup still requires "
             "explicit web confirmation."
         ),
-        docs_url="/api/docs",
+        docs_url=None,
         openapi_url="/api/openapi.json",
     )
     app.state.token = token
@@ -559,7 +652,8 @@ def create_app(
     app.state.setup = setup
     app.state.csrf = secrets.token_urlsafe(32)
     app.state.config = None if setup else config
-    app.state.view = None if setup or config is None else LakeView(config)
+    app.state.watch = watch
+    app.state.view = None if setup or config is None else _new_view(config, watch)
     if config is not None and config.config_path is not None:
         app.state.config_path = Path(config.config_path).resolve()
     elif config_path is not None:
@@ -575,10 +669,15 @@ def create_app(
         app.state.storage_maintenance = None
     else:
         maintenance = StorageMaintenance(
-            config, invalidate=app.state.view.invalidate, csrf=app.state.csrf
+            config,
+            invalidate=app.state.view.invalidate,
+            csrf=app.state.csrf,
+            persist=watch,
         )
         app.state.storage_maintenance = maintenance
         app.state.view.maintenance_gate = maintenance.gate
+        if watch:
+            maintenance.warm()
     install_storage_routes(app, mutations=not read_only)
     app.state.ops = OpsService(
         None if setup else config,
@@ -587,6 +686,9 @@ def create_app(
         ),
     )
     install_ops_routes(app, mutations=not read_only)
+    from cnequity.serve.realtime_routes import install_realtime_routes
+
+    install_realtime_routes(app)
 
     @app.middleware("http")
     async def _authenticate(request: Request, call_next):
@@ -651,6 +753,8 @@ def create_app(
                 status_code=503,
             )
         try:
+            if request.method == "GET" and path.startswith(_VERSIONED_PATHS):
+                return await _versioned(request, call_next)
             return await call_next(request)
         finally:
             maintenance.gate.leave()
@@ -674,6 +778,17 @@ def create_app(
     # from a CDN. `html=False` so a missing asset 404s rather than silently
     # serving index.html as JavaScript.
     app.mount("/static", StaticFiles(directory=STATIC_DIR, html=False), name="static")
+
+    @app.get("/api/docs", include_in_schema=False)
+    def swagger_docs() -> HTMLResponse:
+        """Swagger UI from files packaged with the dashboard, not a CDN."""
+        return get_swagger_ui_html(
+            openapi_url="/api/openapi.json",
+            title="cnequity dashboard",
+            swagger_js_url="/static/swagger/swagger-ui-bundle.js",
+            swagger_css_url="/static/swagger/swagger-ui.css",
+            swagger_favicon_url="/static/swagger/favicon-32x32.png",
+        )
 
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     def index() -> HTMLResponse:
@@ -730,11 +845,13 @@ def create_app(
 
     @app.get("/api/health", response_model=Health)
     def health(view: View) -> Health:
-        # The overview page loads this first, so it is where the cache gets its
-        # chance to notice the lake moved. A partial refresh usually finishes
-        # within the wait; a long one carries on and the page says so.
-        view.refresh_stats_in_background(wait=3.0)
+        # Show the last available statistics while a rebuild is in flight.
+        view.refresh_stats_in_background()
         return Health(**view.health())
+
+    @app.get("/api/coverage/recent", response_model=RecentBarCoverage)
+    def recent_bar_coverage(view: View) -> RecentBarCoverage:
+        return RecentBarCoverage(**view.recent_bar_coverage())
 
     @app.get("/api/tiers", response_model=list[Tier])
     def tiers(view: View) -> list[Tier]:

@@ -8,15 +8,16 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from tests.catalog_seed import compact_into_lake
+from tests.coverage_fakes import covered
 
-from cnequity.adapters.futures_exchange.cffex import parse_daily_csv
-from cnequity.adapters.futures_exchange.common import ExchangeDay, FuturesDayUnavailable
 from cnequity.config import Config
+from cnequity.datasets.derivatives.cffex import parse_daily_csv
 from cnequity.derive.derivative_contracts import build_futures_contracts, build_option_contracts
 from cnequity.domain.datasets import is_dataset_enabled
 from cnequity.run_scope import set_backfill, set_run_flags
+from cnequity.sources.futures_exchange import ExchangeDay, FuturesDayUnavailable
 from cnequity.steps import derivatives
-from cnequity.storage.parquet import compact_dataset
 
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "futures" / "cffex_20260924.csv"
 
@@ -73,11 +74,13 @@ def test_the_family_is_off_until_configured(tmp_path):
     assert not is_dataset_enabled("option_bars", config)
 
 
-def test_daily_run_writes_the_reconciliation_tail(cfg, reader):
+def test_daily_run_writes_the_reconciliation_tail(cfg, reader, monkeypatch):
     calls, _missing = reader
+    # A lake already covered through the run day: the planner owes nothing older.
+    covered(monkeypatch, "futures_bars", date(2026, 9, 24))
     result = derivatives.step_futures_bars(cfg, date(2026, 9, 24), "run", {})
     staged = _staged(cfg, "futures_bars")
-    # Three sessions: the lookback includes the run day.
+    # Three sessions: the lookback includes the watermark, here the run day.
     assert sorted(set(calls)) == [date(2026, 9, 22), date(2026, 9, 23), date(2026, 9, 24)]
     assert result["rows_written"] == staged.height == 7 * 3
     assert set(staged["source"]) == {"futures_exchange"}
@@ -105,7 +108,7 @@ def test_one_exchange_missing_leaves_the_others_written(cfg, monkeypatch, reader
         dataclasses.replace(derivatives.READERS["CFE"], exchange="XXX", fetch_day=never),
     )
     monkeypatch.setattr(
-        "cnequity.adapters.futures_exchange.registry.SUPPORTED_EXCHANGES", ("CFE", "XXX")
+        "cnequity.datasets.derivatives.registry.SUPPORTED_EXCHANGES", ("CFE", "XXX")
     )
     cfg.futures_exchanges = []
     findings: list[dict] = []
@@ -120,9 +123,8 @@ def test_backfill_walks_sessions_and_resumes_by_exchange(cfg, reader):
     set_backfill(cfg, active=True, start=date(2026, 9, 21), end=date(2026, 9, 24))
     result = derivatives.step_option_bars(cfg, date(2026, 9, 24), "bf", {})
     assert result["rows_written"] == 5 * 4
-    compact_dataset(
-        cfg.staging_root,
-        cfg.curated_root,
+    compact_into_lake(
+        cfg,
         "option_bars",
         "bf",
         partition_col="trade_date",
@@ -268,6 +270,40 @@ def test_a_listed_exchange_anomaly_is_quarantined_without_owing_the_session(
     receipt = read_json(receipt_path(cfg, "futures_bars", day, "CFE"))
     assert receipt["rejected_rows"] == 1
     assert receipt["state"] == ("captured" if listed else "owed")
+
+
+def test_a_session_owed_before_its_row_was_listed_is_settled_once_listed(cfg, monkeypatch):
+    """A receipt written before an exchange anomaly joined the list stays
+    "rows quarantined"; it is judged again against today's list, not refetched."""
+    import cnequity.domain.derivatives as domain
+    from cnequity.storage.derivative_evidence import owed_sessions
+
+    day = date(2026, 9, 24)
+
+    def fetch_day(d, *, config=None):
+        base = _day(d)
+        broken = base.futures.with_columns(
+            pl.when(pl.col("symbol") == "IF2610.CFE")
+            .then(pl.col("high") + 100)
+            .otherwise(pl.col("close"))
+            .alias("close")
+        )
+        return ExchangeDay("CFE", d, broken, base.options)
+
+    monkeypatch.setitem(
+        derivatives.READERS,
+        "CFE",
+        dataclasses.replace(derivatives.READERS["CFE"], fetch_day=fetch_day),
+    )
+    monkeypatch.setattr(derivatives, "PUBLISHED_FUTURES_ANOMALIES", {})
+    monkeypatch.setattr(domain, "PUBLISHED_FUTURES_ANOMALIES", {})
+    derivatives.fetch_session(cfg, day, "futures", findings=[])
+    assert owed_sessions(cfg, "futures_bars", day) == [day]
+    # Another row of the session listed: still owed for the one that is not.
+    monkeypatch.setattr(domain, "PUBLISHED_FUTURES_ANOMALIES", {day: frozenset({"IH2610.CFE"})})
+    assert owed_sessions(cfg, "futures_bars", day) == [day]
+    monkeypatch.setattr(domain, "PUBLISHED_FUTURES_ANOMALIES", {day: frozenset({"IF2610.CFE"})})
+    assert owed_sessions(cfg, "futures_bars", day) == []
 
 
 def test_real_file_shapes_pass_the_invariants():
@@ -428,7 +464,6 @@ def test_quarantined_ine_row_remains_owed_after_accepted_rows_publish(cfg):
 
 def test_pre_ine_route_receipt_requires_refresh_only_for_2018_shf_futures(cfg):
     from cnequity.domain.schemas import with_provenance
-    from cnequity.storage.atomic import write_json_atomic
     from cnequity.storage.derivative_evidence import (
         PRE_2004_ARCHIVE_PARSER,
         PRE_INE_2018_ROUTE_PARSER,
@@ -437,6 +472,7 @@ def test_pre_ine_route_receipt_requires_refresh_only_for_2018_shf_futures(cfg):
         record_session,
         session_matches,
     )
+    from equitylake_core.files import write_json_atomic
 
     for day, exchange, valid in [
         (date(2018, 3, 26), "SHF", False),
@@ -455,10 +491,12 @@ def test_pre_ine_route_receipt_requires_refresh_only_for_2018_shf_futures(cfg):
             assert not session_matches(cfg, "futures_bars", day, exchange, frame)
 
 
-def test_failed_session_remains_retryable_outside_reconciliation_tail(cfg, reader):
+def test_failed_session_remains_retryable_outside_reconciliation_tail(cfg, reader, monkeypatch):
     from cnequity.storage.derivative_evidence import owed_sessions
 
     calls, missing = reader
+    # Only the exchange receipt keeps the old session owed, not a planner gap.
+    covered(monkeypatch, "futures_bars", date(2026, 9, 23))
     old = date(2026, 9, 1)
     missing.add(old)
     derivatives.fetch_session(cfg, old, "futures", findings=[], raise_when_empty=False)
@@ -468,9 +506,8 @@ def test_failed_session_remains_retryable_outside_reconciliation_tail(cfg, reade
     assert calls.count(old) == 2
     assert old in _staged(cfg, "futures_bars")["trade_date"]
     assert old in owed_sessions(cfg, "futures_bars", date(2026, 9, 24))
-    compact_dataset(
-        cfg.staging_root,
-        cfg.curated_root,
+    compact_into_lake(
+        cfg,
         "futures_bars",
         "repair",
         partition_col="trade_date",
@@ -497,13 +534,12 @@ def test_new_partial_reference_does_not_erase_historical_exact_dates():
 def test_cli_backfill_publishes_contracts_and_derivatives_even_on_weekend(cfg, reader, monkeypatch):
     from click.testing import CliRunner
 
-    import cnequity.orchestrator.engine as engine
     from cnequity.cli import backfill_cmds
     from cnequity.cli.main import cli
-    from cnequity.storage.read_context import read_root
+    from cnequity.query.parquet_scan import dataset_files
 
     monkeypatch.setattr(backfill_cmds, "_cfg", lambda _: cfg)
-    monkeypatch.setattr(engine, "shanghai_today", lambda: date(2026, 9, 27))
+    monkeypatch.setattr("cnequity.query.calendar.shanghai_today", lambda: date(2026, 9, 27))
     result = CliRunner().invoke(
         cli,
         [
@@ -519,8 +555,8 @@ def test_cli_backfill_publishes_contracts_and_derivatives_even_on_weekend(cfg, r
     )
     assert result.exit_code == 0, result.output
     assert '"followup"' in result.output
-    assert list(read_root(cfg, "futures_contracts").glob("**/*.parquet"))
-    assert list(read_root(cfg, "futures_continuous").glob("**/*.parquet"))
+    assert dataset_files(cfg, "futures_contracts")
+    assert dataset_files(cfg, "futures_continuous")
 
 
 def test_exchange_scope_also_limits_reference_requests(cfg, reader, monkeypatch):
@@ -571,7 +607,7 @@ def test_reference_backfill_replays_requested_observed_dates(cfg, monkeypatch):
 
 
 def test_reference_replay_stops_source_after_refusal(cfg, monkeypatch):
-    from cnequity.adapters.futures_exchange.common import FuturesSourceBlocked
+    from cnequity.sources.futures_exchange import FuturesSourceBlocked
 
     calls = []
 
@@ -660,3 +696,74 @@ def test_an_ine_receipt_after_its_own_route_ended_is_not_owed(cfg):
     record_session(cfg, "futures_bars", date(2021, 7, 28), "INE", None, error="x")
 
     assert owed_sessions(cfg, "futures_bars", date(2021, 12, 31)) == [date(2018, 12, 28)]
+
+
+def test_an_older_sina_dce_quarantine_is_a_source_limit_not_debt(cfg):
+    """Sina's DCE history serves the same impossible rows on every ask; past
+    the days a session can still change, they stay quarantined but not owed."""
+    from cnequity.storage.derivative_evidence import owed_sessions, record_session
+
+    day = date(2019, 2, 15)
+    rows = _bars([("Y1909.DCE", "Y1909", day)]).collect()
+    record_session(cfg, "futures_bars", day, "DCE", rows, error="rows quarantined", original_rows=2)
+    # Recent: the session may still change, so it is still asked.
+    assert owed_sessions(cfg, "futures_bars", date(2019, 2, 20)) == [day]
+    assert owed_sessions(cfg, "futures_bars", date(2019, 3, 1)) == []
+    # An official file's quarantine keeps the day owed, however old.
+    record_session(cfg, "futures_bars", day, "SHF", rows, error="rows quarantined", original_rows=2)
+    assert owed_sessions(cfg, "futures_bars", date(2019, 3, 1)) == [day]
+
+
+def test_a_row_a_later_full_read_no_longer_lists_is_dropped_and_the_session_settles(
+    cfg, monkeypatch
+):
+    """Publishing replaces rows by key, so a row the source stopped giving stays
+    and the session never matches its receipt again."""
+    from cnequity.storage.derivative_evidence import (
+        confirm_receipts,
+        owed_sessions,
+        read_json,
+        receipt_path,
+    )
+    from cnequity.storage.repairs.publish import scan_published
+    from cnequity.storage.repairs.session_rows import drop_unlisted_session_rows
+
+    day = date(2026, 9, 24)
+    gone = "IF2610.CFE"
+    first_read = {"done": False}
+
+    def fetch_day(d, *, config=None):
+        base = _day(d)
+        if first_read["done"]:
+            return ExchangeDay(
+                "CFE", d, base.futures.filter(pl.col("symbol") != gone), base.options
+            )
+        first_read["done"] = True
+        return base
+
+    monkeypatch.setitem(
+        derivatives.READERS,
+        "CFE",
+        dataclasses.replace(derivatives.READERS["CFE"], fetch_day=fetch_day, fetch_reference=None),
+    )
+    for run in ("bf1", "bf2"):
+        set_backfill(cfg, active=True, start=day, end=day)
+        set_run_flags(cfg, derivatives_refresh=True)
+        derivatives.step_futures_bars(cfg, day, run, {})
+        compact_into_lake(cfg, "futures_bars", run, partition_col="trade_date", granularity="month")
+        confirm_receipts(cfg, "futures_bars")
+    assert owed_sessions(cfg, "futures_bars", day) == [day]
+
+    preview = drop_unlisted_session_rows(cfg, "futures_bars", apply=False)
+    assert preview["sessions"] == [
+        {"date": "2026-09-24", "exchange": "CFE", "rows": 1, "symbols": [gone]}
+    ]
+    assert owed_sessions(cfg, "futures_bars", day) == [day]
+
+    done = drop_unlisted_session_rows(cfg, "futures_bars", apply=True)
+    assert done["removed_rows"] == 1
+    symbols = set(scan_published(cfg, "futures_bars").collect()["symbol"])
+    assert gone not in symbols and len(symbols) == 6
+    assert read_json(receipt_path(cfg, "futures_bars", day, "CFE"))["state"] == "committed"
+    assert owed_sessions(cfg, "futures_bars", day) == []
+    assert drop_unlisted_session_rows(cfg, "futures_bars", apply=False)["sessions"] == []

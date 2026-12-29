@@ -9,9 +9,8 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from cnequity.config import Config
-from cnequity.file_lock import exclusive_lock, lake_mutation_lock
+from cnequity.meta_layout import lake_dir
 from cnequity.orchestrator.manifest import Manifest
-from cnequity.storage.atomic import replace_with_retry, write_json_atomic
 from cnequity.storage.lifecycle import (
     LifecycleError,
     LifecycleStore,
@@ -24,10 +23,11 @@ from cnequity.storage.lifecycle.resources import resource_holds
 from cnequity.storage.revisions import _reject_symlink_path, sha256_file
 from cnequity.storage.staging_cleanup import (
     preview_staging_cleanup,
-    prune_stale_staged_ledgers,
     run_ready_for_staging_cleanup,
     staging_run_paths,
 )
+from equitylake_core.files import replace_with_retry, write_json_atomic
+from equitylake_core.lock import LockLevel, exclusive_lock, lake_maintenance, lake_mutation_lock
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +73,7 @@ class StagingRetirement:
     def plan(self, *, phase="purge", selected_ids=None, require_registry: bool = True) -> dict:
         if phase != "purge":
             raise LifecycleError("Staging supports deletion review only")
-        with lake_mutation_lock(self.store.meta, blocking=False):
+        with lake_mutation_lock(lake_dir(self.store.meta), blocking=False):
             registry = self.store.registry(required=require_registry)
             if registry is None:
                 from cnequity.storage.lifecycle.snapshot import read_dependencies
@@ -166,7 +166,11 @@ class StagingRetirement:
         plan = self.read_plan(plan_id)
         event_path = self.store.root / "staging-purges" / f"{plan_id}.json"
         _reject_symlink_path(event_path)
-        with lake_mutation_lock(self.store.meta, blocking=False), ExitStack() as locks:
+        with (
+            lake_maintenance(lake_dir(self.store.meta)),
+            lake_mutation_lock(lake_dir(self.store.meta), blocking=False),
+            ExitStack() as locks,
+        ):
             check_idle(self.config.manifest_path)
             registry = self.store.registry()
             planned_lake = plan.get("lake_id")
@@ -214,7 +218,11 @@ class StagingRetirement:
                 for obj in plan["objects"]:
                     run_id = obj["object_id"].split("/", 1)[1]
                     locks.enter_context(
-                        exclusive_lock(self.store.meta / "locks" / f"{run_id}.lock", blocking=False)
+                        exclusive_lock(
+                            self.store.meta / "locks" / f"{run_id}.lock",
+                            blocking=False,
+                            level=LockLevel.JOB,
+                        )
                     )
                     if obj["object_id"] in holds or not run_ready_for_staging_cleanup(
                         manifest, run_id
@@ -276,11 +284,4 @@ class StagingRetirement:
                     journal["status"] = "error"
                     write_json_atomic(event_path, journal)
                     raise
-                # The purged runs' staged-ledger entries can no longer be
-                # published. Housekeeping only: the purge itself is complete
-                # and journalled, so a failure here must not report it failed.
-                try:
-                    prune_stale_staged_ledgers(self.config)
-                except Exception:  # noqa: BLE001
-                    logger.exception("staging purge %s: could not prune staged ledgers", plan_id)
                 return journal

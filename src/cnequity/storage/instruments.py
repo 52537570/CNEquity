@@ -12,8 +12,9 @@ import polars as pl
 from cnequity.domain.canonical import dedupe_by_primary_key
 from cnequity.domain.schemas import INSTRUMENTS_SCHEMA, validate_dataframe
 from cnequity.domain.symbols import is_subscription_placeholder
-from cnequity.storage.atomic import replace_with_retry, write_parquet_atomic
-from cnequity.storage.parquet import StagingWriter, resolve_merge_base
+from cnequity.storage.parquet import StagingWriter
+from cnequity.storage.revisions import refuse_lake_folder_write
+from equitylake_core.files import replace_with_retry, write_parquet_atomic
 
 # Refuse delist inference when too many symbols vanish from a snapshot — usually
 # a partial TDX fetch, not a mass delisting event.
@@ -24,7 +25,92 @@ ABSENT_DELIST_THRESHOLD = 0.05
 ABSENT_DELIST_CONFIRMATIONS = 2
 
 
-def _symbols_without_bars(curated_root: Path, symbols: list[str]) -> set[str]:
+def beijing_trade_evidence() -> pl.Expr:
+    """Canonical bars that can disprove a Beijing delisting inference."""
+    return (
+        (pl.col("volume") > 0)
+        & pl.col("volume").is_finite()
+        & (pl.col("close") > 0)
+        & pl.col("close").is_finite()
+        & pl.col("source").is_in(["bse", "sina", "tdx_protocol"])
+    )
+
+
+def reconcile_beijing_delistings(
+    config,
+    instruments: pl.DataFrame,
+    *,
+    through: date | None = None,
+    findings: list[dict] | None = None,
+) -> pl.DataFrame:
+    """Correct an absence inferred for a live-board stock that subsequently traded.
+
+    The BSE board adapter never supplies a delisting date. Only its own rows
+    can be repaired here. A cached status, a carried price or another source's
+    explicit retirement is insufficient. Use published bars, never staging.
+    """
+    if not {"source", "symbol", "asset_type", "delist_date"} <= set(instruments.columns):
+        return instruments
+    candidates = instruments.filter(
+        (pl.col("source") == "bse")
+        & pl.col("symbol").str.ends_with(".BJ")
+        & (pl.col("asset_type") == "stock")
+        & pl.col("delist_date").is_not_null()
+    ).select("symbol", "delist_date")
+    if candidates.is_empty():
+        return instruments
+
+    from cnequity.query.parquet_scan import has_dataset, scan_dataset
+
+    first = candidates["delist_date"].min()
+    if not isinstance(first, date):
+        return instruments
+    if (through is not None and first >= through) or not has_dataset(config, "daily_bars"):
+        return instruments
+    bars = scan_dataset(
+        config,
+        "daily_bars",
+        partition_col="trade_date",
+        start=first,
+        end=through,
+        symbols=candidates["symbol"].to_list(),
+        canonical="daily_bars",
+    )
+    if not {"volume", "close", "source"} <= set(bars.collect_schema().names()):
+        return instruments
+    proof = (
+        bars.filter(beijing_trade_evidence())
+        .join(candidates.lazy(), on="symbol")
+        .filter(pl.col("trade_date") > pl.col("delist_date"))
+        .group_by("symbol", "delist_date")
+        .agg(pl.col("trade_date").min())
+        .sort("symbol")
+        .collect()
+    )
+    if proof.is_empty():
+        return instruments
+    if findings is not None:
+        findings.append(
+            {
+                "dataset": "instruments",
+                "severity": "info",
+                "check": "beijing_delisting_contradicted",
+                "message": f"Cleared {proof.height} inferred Beijing delisting(s) contradicted by later trades",
+                "evidence": [
+                    {"symbol": symbol, "delist_date": str(retired), "trade_date": str(traded)}
+                    for symbol, retired, traded in proof.iter_rows()
+                ],
+            }
+        )
+    return instruments.with_columns(
+        pl.when(pl.col("symbol").is_in(proof["symbol"].to_list()))
+        .then(None)
+        .otherwise(pl.col("delist_date"))
+        .alias("delist_date")
+    )
+
+
+def _symbols_without_bars(config, symbols: list[str]) -> set[str]:
     """Of *symbols*, those the lake holds no evidence of actual trading for.
 
     Scoped to the handful of codes absent from one snapshot, so this is a
@@ -32,14 +118,13 @@ def _symbols_without_bars(curated_root: Path, symbols: list[str]) -> set[str]:
     """
     if not symbols:
         return set()
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+    from cnequity.query.parquet_scan import has_dataset, scan_dataset
 
-    root = curated_root / "daily_bars"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "daily_bars"):
         # No bars at all (a fresh lake, or a fixture): absence proves nothing
         # either way, so fall back to the caller's existing streak logic.
         return set()
-    bars = scan_parquet_root(root, partition_col="trade_date", symbols=sorted(symbols))
+    bars = scan_dataset(config, "daily_bars", partition_col="trade_date", symbols=sorted(symbols))
     # TDX can publish a fixed-price, zero-volume quote during an IPO's
     # subscription period. That is not evidence that trading has started.
     # Retain compatibility with older bar files without a volume column.
@@ -49,7 +134,7 @@ def _symbols_without_bars(curated_root: Path, symbols: list[str]) -> set[str]:
     return set(symbols) - set(seen)
 
 
-def _last_bar_before(curated_root: Path, symbol: str, first_missing: date) -> date | None:
+def _last_bar_before(config, symbol: str, first_missing: date) -> date | None:
     """The last session *symbol* was still listed, judged from its own bars.
 
     ``delist_date`` is the last listed day: the date of the final bar, halt
@@ -58,13 +143,12 @@ def _last_bar_before(curated_root: Path, symbol: str, first_missing: date) -> da
     601059.SH, 摘牌 on 2026-10-19 after a halt from 10-15, got 10-20 rather
     than 10-16, and 43 of 232 stock delistings since 2020 were 1-4 days late.
     """
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+    from cnequity.query.parquet_scan import has_dataset, scan_dataset
 
-    root = curated_root / "daily_bars"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "daily_bars"):
         return None
     last = (
-        scan_parquet_root(root, partition_col="trade_date", symbols=[symbol])
+        scan_dataset(config, "daily_bars", partition_col="trade_date", symbols=[symbol])
         .filter(pl.col("trade_date") < first_missing)
         .select(pl.col("trade_date").max())
         .collect()
@@ -73,8 +157,8 @@ def _last_bar_before(curated_root: Path, symbol: str, first_missing: date) -> da
     return last
 
 
-def _absence_state_path(curated_root: Path) -> Path:
-    return curated_root.parent / "meta" / "instruments_absence_streak.json"
+def _absence_state_path(config) -> Path:
+    return config.meta_root / "instruments_absence_streak.json"
 
 
 def _load_absence_state(path: Path) -> dict[str, dict[str, object]]:
@@ -100,7 +184,8 @@ def _save_absence_state(path: Path, state: dict[str, dict[str, object]]) -> None
     replace_with_retry(tmp, path)
 
 
-def _strip_subscription_placeholders(df: pl.DataFrame) -> pl.DataFrame:
+def without_subscription_placeholders(df: pl.DataFrame) -> pl.DataFrame:
+    """Keep transport-level subscription stubs out of the universe."""
     if df.is_empty():
         return df
     names = df["name"].to_list() if "name" in df.columns else [None] * df.height
@@ -110,6 +195,21 @@ def _strip_subscription_placeholders(df: pl.DataFrame) -> pl.DataFrame:
         for name, symbol in zip(names, symbols, strict=True)
     ]
     return df.filter(pl.Series(keep))
+
+
+def _older_than_held(incoming: pl.DataFrame, existing: pl.DataFrame) -> set[str]:
+    """Symbols whose incoming row was fetched before the row already held."""
+    if existing.is_empty() or "fetched_at" not in incoming.columns:
+        return set()
+    if "fetched_at" not in existing.columns:
+        return set()
+    held = existing.select("symbol", pl.col("fetched_at").alias("_held_at"))
+    return set(
+        incoming.join(held, on="symbol")
+        .filter(pl.col("fetched_at") < pl.col("_held_at"))
+        .get_column("symbol")
+        .to_list()
+    )
 
 
 def _business_digest(df: pl.DataFrame) -> str:
@@ -126,18 +226,23 @@ def _business_digest(df: pl.DataFrame) -> str:
 
 
 def compact_instruments(
-    staging_root: Path,
-    curated_root: Path,
+    config,
     run_id: str,
     trade_date: date,
     changed_files: list[Path] | None = None,
     base_root: Path | None = None,
     staging_files: list[Path] | None = None,
     allow_delist_inference: bool = True,
-    out_root: Path | None = None,
+    *,
+    out_root: Path,
 ) -> tuple[int, list[dict]]:
-    """Merge staging instruments into curated, retaining symbols missing from TDX."""
-    staging = StagingWriter(staging_root)
+    """Merge staging instruments into a checkout, retaining symbols missing from TDX.
+
+    *config*'s lake is read for context (bars, the absence record); the merged file is written below *out_root*, a run's checkout
+    (``Checkout.layer_root``).
+    """
+    refuse_lake_folder_write(out_root)
+    staging = StagingWriter(config.staging_root)
     files = (
         staging.list_run_files("instruments", run_id) if staging_files is None else staging_files
     )
@@ -148,19 +253,15 @@ def compact_instruments(
         [validate_dataframe(pl.read_parquet(f), "instruments") for f in files],
         how="diagonal_relaxed",
     )
-    incoming = _strip_subscription_placeholders(incoming)
+    incoming = without_subscription_placeholders(incoming)
     incoming = dedupe_by_primary_key(incoming, "instruments")
 
-    out_path = (
-        (out_root if out_root is not None else curated_root) / "instruments" / "part-merged.parquet"
-    )
-    base_root = resolve_merge_base(base_root, "instruments")
+    out_path = Path(out_root) / "instruments" / "part-merged.parquet"
     read_dir = Path(base_root) if base_root is not None else out_path.parent
     curated_files = sorted(read_dir.rglob("*.parquet")) if read_dir.exists() else []
-    # ``base_root`` is an immutable revision generation used as the merge
-    # input.  Its canonical parquet path is necessarily different from the
-    # mutable output path, but that does not make the generation a stale
-    # fragment.  Treat only files discovered directly in the mutable curated
+    # ``base_root`` is the checkout's copy of what is published, used as the
+    # merge input. Its parquet path is necessarily different from the output
+    # path, but that does not make it a stale fragment.  Treat only files discovered directly in the mutable curated
     # directory as fragments; otherwise a provenance-only refresh rewrites the
     # mutable parquet on every compact.
     had_fragments = base_root is None and any(path != out_path for path in curated_files)
@@ -172,7 +273,7 @@ def compact_instruments(
             how="diagonal_relaxed",
         )
         raw_existing_height = existing.height
-        existing = _strip_subscription_placeholders(existing)
+        existing = without_subscription_placeholders(existing)
         had_removed_rows = existing.height != raw_existing_height
         had_duplicate_rows = existing.height != existing.select("symbol").n_unique()
         existing = dedupe_by_primary_key(existing, "instruments")
@@ -180,8 +281,18 @@ def compact_instruments(
         existing = pl.DataFrame(schema=INSTRUMENTS_SCHEMA)
 
     incoming_symbols = incoming["symbol"].to_list()
+    # A staged snapshot older than what is published for a symbol is a replay,
+    # not news: `cne run compact` on 2026-12-19 published leftover staging of
+    # the 08-26, 08-27 and 10-30 daily runs, and the 10-30 names replaced the
+    # current ones (17 ST changes undone). The newer row stays; a snapshot
+    # older than every published row does not infer delistings either.
+    stale = _older_than_held(incoming, existing)
+    if stale and len(stale) == incoming.height:
+        allow_delist_inference = False
     findings: list[dict] = []
-    absence_path = _absence_state_path(curated_root)
+    before_business_digest = _business_digest(existing) if curated_files else None
+    existing = reconcile_beijing_delistings(config, existing, through=trade_date, findings=findings)
+    absence_path = _absence_state_path(config)
     absence_state = _load_absence_state(absence_path)
     if not existing.is_empty():
         preserved = existing.filter(~pl.col("symbol").is_in(incoming_symbols))
@@ -218,7 +329,7 @@ def compact_instruments(
             inferred: dict[str, date] = {}
             pending = 0
             never_traded = _symbols_without_bars(
-                curated_root,
+                config,
                 [
                     row["symbol"]
                     for row in absent_live.select("symbol", "delist_date").iter_rows(named=True)
@@ -226,7 +337,9 @@ def compact_instruments(
                 ],
             )
             skipped_never_traded = 0
-            for row in absent_live.select("symbol", "delist_date").iter_rows(named=True):
+            for row in absent_live.select("symbol", "delist_date", "asset_type").iter_rows(
+                named=True
+            ):
                 symbol = row["symbol"]
                 if row["delist_date"] is not None:
                     absence_state.pop(symbol, None)
@@ -257,9 +370,15 @@ def compact_instruments(
                 }
                 if count >= ABSENT_DELIST_CONFIRMATIONS:
                     first_missing = date.fromisoformat(absence_state[symbol]["first_missing"])
-                    inferred[symbol] = (
-                        _last_bar_before(curated_root, symbol, first_missing) or trade_date
-                    )
+                    # The fund universe excludes delist_date itself. Thin
+                    # funds can stay listed through many sessions without
+                    # printing, so the last bar cannot date their withdrawal.
+                    if row["asset_type"] in {"etf", "lof"}:
+                        inferred[symbol] = first_missing
+                    else:
+                        inferred[symbol] = (
+                            _last_bar_before(config, symbol, first_missing) or trade_date
+                        )
                     absence_state.pop(symbol, None)
                 else:
                     pending += 1
@@ -322,6 +441,11 @@ def compact_instruments(
     else:
         preserved = pl.DataFrame(schema=INSTRUMENTS_SCHEMA)
 
+    if stale:
+        preserved = pl.concat(
+            [preserved, existing.filter(pl.col("symbol").is_in(stale))], how="diagonal_relaxed"
+        )
+        incoming = incoming.filter(~pl.col("symbol").is_in(stale))
     merged = pl.concat([incoming, preserved], how="diagonal_relaxed")
     merged = dedupe_by_primary_key(merged, "instruments")
     # A delist_date that predates the listing is a self-contradiction, and the
@@ -349,7 +473,6 @@ def compact_instruments(
         .alias("delist_date")
     )
 
-    before_business_digest = _business_digest(existing) if curated_files else None
     after_business_digest = _business_digest(merged)
     business_changed = before_business_digest != after_business_digest
     # A same-business-content refresh (for example only a new fetched_at or

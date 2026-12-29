@@ -21,10 +21,9 @@ def test_trading_status_waits_for_instruments():
     assert levels[1] == ["trading_status"]
 
 
-def test_corp_actions_before_daily_bars_in_sequential_wave():
+def test_daily_bars_does_not_wait_for_corporate_actions():
     levels = step_execution_levels(["corporate_actions", "daily_bars"])
-    assert levels[0] == ["corporate_actions"]
-    assert levels[1] == ["daily_bars"]
+    assert levels == [["corporate_actions", "daily_bars"]]
 
 
 def test_unknown_step_raises():
@@ -88,7 +87,6 @@ def test_capital_group_runs_compact_last():
     steps = [
         "fund_flow",
         "northbound_holdings",
-        "northbound_flows",
         "margin_trading",
         "valuation_metrics",
         "sector_members",
@@ -120,3 +118,23 @@ def test_core_snapshot_can_depend_on_compact_in_finalize_wave():
     levels = step_execution_levels(["daily_bars", "compact", "ths_official_snapshot", "audit"])
     flat = [name for level in levels for name in level]
     assert flat == ["daily_bars", "compact", "ths_official_snapshot", "audit"]
+
+
+def test_undeclared_reads_name_what_a_step_read_beyond_its_declarations():
+    from cnequity.orchestrator.deps import undeclared_reads
+
+    reads = {
+        # Its own output, the outputs of the steps it depends on, its optional
+        # inputs and the planning inputs are declared; news is not.
+        "corporate_actions": [
+            "corporate_actions",
+            "instruments",
+            "trading_calendar",
+            "daily_bars",
+            "news_headlines",
+        ],
+        "derive_industry_index": ["trading_status", "announcement_index", "industry_index"],
+        # Compact publishes every dataset: nothing it reads is undeclared.
+        "compact": ["daily_bars", "news_headlines"],
+    }
+    assert undeclared_reads(reads) == {"corporate_actions": ["news_headlines"]}

@@ -34,18 +34,18 @@ def test_manifest_run(config):
 
 
 def test_daily_job_mock(config, monkeypatch, caplog):
-    from cnequity.adapters.tdx_protocol import client as tdx
+    from cnequity.sources.tdx_protocol import client as tdx
 
     # TDX's mock gate covers its own data only. Beijing's current-session
     # snapshot and adjustment factors use separate upstream adapters, so they
     # need deterministic inputs too; a failed run is not a successful smoke test.
     config.sources["exchange"] = False
     monkeypatch.setattr(
-        "cnequity.adapters.bse.instruments.fetch_bse_instruments",
+        "cnequity.datasets.instruments.bse.fetch_bse_instruments",
         lambda trade_date, *, config: tdx._mock_instruments().filter(pl.col("exchange") == "BJ"),
     )
     monkeypatch.setattr(
-        "cnequity.adapters.bse.daily_quotes.fetch_daily_quotes",
+        "cnequity.datasets.daily_bars.bse.fetch_daily_quotes",
         lambda trade_date, *, symbols, config: tdx._mock_bars(
             sorted(symbols), trade_date, trade_date
         ),
@@ -61,16 +61,19 @@ def test_daily_job_mock(config, monkeypatch, caplog):
     result = engine.run_job("daily", date(2024, 6, 28))
     assert result["run_id"]
     assert result["execution_status"] == "completed", result
-    # Mock provenance remains an explicit quality warning after successful
-    # execution, rather than being made to look like real market evidence.
-    assert result["status"] == "degraded", result
+    # The day arrived, so the run is fine. What the mock could not prove stays on
+    # the record as partial coverage, not as real market evidence.
+    assert (result["status"], result["run_state"]) == ("success", "ok"), result
+    assert result["coverage_status"] == "partial"
     assert all(row["status"] != "failed" for row in result["results"])
 
     from cnequity.query import load
 
     symbols = {"600519.SH", "000001.SZ", "300750.SZ", "920000.BJ"}
-    bars = load("daily_bars", config=config)
-    factors = load("adj_factors", config=config)
+    # The run also fills the bars a fresh lake owes for earlier sessions.
+    day = date(2024, 6, 28)
+    bars = load("daily_bars", config=config, start=day, end=day)
+    factors = load("adj_factors", config=config, start=day, end=day)
     assert set(bars["symbol"]) == symbols
     assert bars.height == len(symbols)
     assert set(factors["symbol"]) == symbols
@@ -81,7 +84,7 @@ def test_daily_job_mock(config, monkeypatch, caplog):
 
 def test_daily_job_source_outage_finishes_without_fabricated_data(config, monkeypatch):
     """An unreachable TDX source completes with explicit gaps and fallback."""
-    from cnequity.adapters.tdx_protocol import client as tdx
+    from cnequity.sources.tdx_protocol import client as tdx
 
     def _boom(_config=None):
         raise RuntimeError("simulated TDX outage")
@@ -98,7 +101,7 @@ def test_daily_job_source_outage_finishes_without_fabricated_data(config, monkey
     assert result["coverage_status"] == "partial"
     assert result["fallback"]
     fetch_results = {r["step"]: r for r in result["results"] if r["step"] == "instruments"}
-    assert fetch_results["instruments"]["status"] == "warning"
+    assert fetch_results["instruments"]["status"] == "degraded"
     # Nothing fabricated may reach staging.
     staged = list(config.staging_root.glob("instruments/**/*.parquet"))
     assert staged == []

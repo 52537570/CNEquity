@@ -3,37 +3,33 @@
 import json
 from contextlib import nullcontext
 from datetime import date, datetime, timezone
-from pathlib import Path
-from tempfile import TemporaryDirectory
+from functools import partial
 from uuid import uuid4
 
 import httpx
 import polars as pl
 
-from cnequity.adapters.cninfo.listings import IPO_CALENDAR_URL, parse_listing_calendar
-from cnequity.adapters.eastmoney.instruments import _fill_list_dates
-from cnequity.domain.contracts import contract_fingerprint, dataset_contract
-from cnequity.domain.http_policy import record_http_response
-from cnequity.domain.rate_limit import source_request
-from cnequity.file_lock import lake_mutation_lock
-from cnequity.quality.publication import check_repair_publication
-from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
-from cnequity.storage.atomic import write_json_atomic
-from cnequity.storage.parquet import StagingWriter, compact_dataset
+from cnequity.datasets.instruments.cninfo_listings import IPO_CALENDAR_URL, parse_listing_calendar
+from cnequity.datasets.instruments.list_dates import _fill_list_dates
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
+from cnequity.sources import leased
+from cnequity.storage.lake_write import planned_on
 from cnequity.storage.raw_archive import RawPayloadArchive
 from cnequity.storage.read_context import ReadContext
+from cnequity.storage.repairs.publish import publish_staged
 from cnequity.storage.revisions import RevisionStore
+from equitylake_core.files import write_json_atomic
 
 
-def _unknown_traded(context):
-    catalog = scan_parquet_root(context.roots["instruments"], committed=False).collect()
+def _unknown_traded(config, context):
+    catalog = scan_dataset(config, "instruments", context=context).collect()
     missing = catalog.filter(
         pl.col("asset_type").is_in(["stock", "cdr"]) & pl.col("list_date").is_null()
     )
-    if not dataset_has_parquet(context.roots["daily_bars"], committed=False):
+    if not has_dataset(config, "daily_bars", context=context):
         return missing, {}
     traded = (
-        scan_parquet_root(context.roots["daily_bars"], committed=False)
+        scan_dataset(config, "daily_bars", context=context)
         .filter(pl.col("symbol").is_in(missing["symbol"].to_list()) & (pl.col("volume") > 0))
         .group_by("symbol")
         .agg(pl.col("trade_date").min())
@@ -55,9 +51,9 @@ def repair_stock_listing_dates(
     if refresh_sources and not config.sources.get("cninfo", False):
         raise ValueError("cninfo source disabled")
     context = ReadContext.capture(config, ("instruments", "daily_bars"), {})
-    if not dataset_has_parquet(context.roots["instruments"], committed=False):
+    if not has_dataset(config, "instruments", context=context):
         return {"applied": False, "rows": 0, "failures": []}
-    _, first = _unknown_traded(context)
+    _, first = _unknown_traded(config, context)
     days = (
         sorted(requested) + sorted(set(first.values()) - requested)[: max_sessions - len(requested)]
     )
@@ -71,9 +67,8 @@ def repair_stock_listing_dates(
             path = cache / f"{day}.json"
             try:
                 if refresh_sources:
-                    with source_request(config, "cninfo"):
-                        response = client.get(IPO_CALENDAR_URL, params=params)
-                        record_http_response(config, "cninfo", response)
+                    get = partial(client.get, IPO_CALENDAR_URL, params=params)
+                    response = leased.ask(config, "cninfo", get)
                     response.raise_for_status()
                     confirmed = parse_listing_calendar(response.content, day)
                     record = archive.archive(
@@ -103,9 +98,9 @@ def repair_stock_listing_dates(
     # Re-read inside the lock: do not overwrite dates or contradict new bars
     # from a concurrent writer. The first bar only selects the request day;
     # the independently dated 'listed' event supplies the fact.
-    with lake_mutation_lock(config.meta_root) if apply else nullcontext():
+    with planned_on(config) if apply else nullcontext():
         context = ReadContext.capture(config, ("instruments", "daily_bars"), {})
-        missing, first = _unknown_traded(context)
+        missing, first = _unknown_traded(config, context)
         missing_symbols = set(missing["symbol"].to_list())
         fills = {
             symbol: day
@@ -142,35 +137,18 @@ def repair_stock_listing_dates(
             pl.lit(datetime.now(timezone.utc)).alias("fetched_at"),
         )
         store = RevisionStore(config.meta_root, config.curated_root, config.derived_root)
-        store.ensure_current("instruments")
-        store.materialize_current("instruments")
-        changed = []
-        with TemporaryDirectory(prefix="cne-stock-listings-") as directory:
-            staging = Path(directory)
-            StagingWriter(staging).write_batch("instruments", run_id, "repair-0", rows)
-            compact_dataset(
-                staging,
-                config.curated_root,
-                "instruments",
-                run_id,
-                changed_files=changed,
-                base_root=context.roots["instruments"],
-            )
-        publication = check_repair_publication(config, "instruments", run_id, changed)
-        contract = dataset_contract("instruments")
-        revision = store.commit(
+        published = publish_staged(
+            config,
+            store,
             "instruments",
+            rows,
             run_id=run_id,
-            changed_files=changed,
-            schema_version=int(contract["schema_version"]),
-            contract_fingerprint=contract_fingerprint(contract),
             metadata={
                 "reason": "confirmed_ipo_listing_dates",
                 **report,
-                "publication_audit": publication["report_path"],
             },
         )
-        if revision is None:
+        if published is None:
             raise RuntimeError("stock listing repair produced no revision")
-        report.update(applied=True, revision=revision.revision)
+        report.update(applied=True, revision=published["revision"])
         return report

@@ -5,12 +5,72 @@ import os
 import sqlite3
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from cnequity.orchestrator.outcomes import step_outcome
+from cnequity.orchestrator.outcomes import (
+    LEGACY_STATUSES,
+    RESULT_SCHEMA_VERSION,
+    STEP_STATUSES,
+    ExecutionStatus,
+    RunStatus,
+    run_status,
+    status_word,
+    step_outcome,
+    summarize_coverage,
+    summarize_publication,
+)
+from cnequity.orchestrator.run_table import RUN_RESULTS, RUN_ROW
+from cnequity.orchestrator.verdict import CORE_FAILED, RunState, Verdict, catches_up, run_verdict
+from equitylake_core.app import journal
+from equitylake_core.runs import UNLOCKED_RUN_GRACE_SECONDS
+
+
+def code_versions() -> dict[str, str]:
+    """The code a run is done by: each package's version and commit."""
+    from equitylake_core.app.install import installed
+
+    return {name: installed(name) for name in ("cnequity", "equitylake-core")}
+
+
+def _move_ingestion_runs(conn: sqlite3.Connection) -> None:
+    """Move rows of the pre-0.29 ``ingestion_runs`` table into ``runs`` + ``run_results``.
+
+    Runs a newer release already recorded keep their row. The old table goes
+    in the same transaction, so a reader sees either it or the moved rows; a
+    second process opening the manifest meanwhile waits, then finds nothing to move.
+    """
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ingestion_runs'"
+    ).fetchone():
+        conn.commit()
+        return
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(ingestion_runs)")}
+
+    def column(name: str, default: str) -> str:
+        return name if name in columns else default
+
+    conn.execute(
+        "INSERT OR IGNORE INTO runs (run_id, job, status, reason, started_at, finished_at,"
+        " code_json, metadata_json, error) SELECT run_id, job_name, status, "
+        f"{column('reason_code', 'NULL')}, started_at, finished_at, '{{}}', "
+        "COALESCE(metadata_json, '{}'), error_message FROM ingestion_runs"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO run_results (run_id, rows_read, rows_written, execution_status,"
+        " coverage_status, publication_status, result_schema_version) SELECT run_id,"
+        " COALESCE(rows_read, 0), COALESCE(rows_written, 0), "
+        f"{column('execution_status', 'NULL')}, "
+        f"COALESCE({column('coverage_status', 'NULL')}, 'unknown'), "
+        f"COALESCE({column('publication_status', 'NULL')}, 'none'), "
+        f"COALESCE({column('result_schema_version', 'NULL')}, 1) FROM ingestion_runs"
+    )
+    conn.execute("DROP TABLE ingestion_runs")
+    conn.commit()
 
 
 def _utcnow() -> str:
@@ -32,13 +92,6 @@ def _encode_run_metadata(metadata: dict[str, Any]) -> str:
     return json.dumps(metadata, default=encode_date)
 
 
-# How long an unlocked `running` row is given before it is treated as a corpse.
-# It only has to cover the gap between `start_run` and the run taking its lock,
-# which is one SQLite insert — a minute is generous. Liveness itself is the
-# lock, not this number.
-UNLOCKED_RUN_GRACE_SECONDS = 60.0
-
-
 # ``ingestion_batches`` is the retry ledger.  ``dataset_results`` is the
 # smaller, user-facing receipt ledger: one row per logical dataset and stage.
 # Keep these values here (rather than sprinkling string literals through the
@@ -47,9 +100,7 @@ UNLOCKED_RUN_GRACE_SECONDS = 60.0
 DATASET_RESULT_STAGES = frozenset(
     {"fetch", "stage", "compact", "derive", "audit", "publish_revision"}
 )
-DATASET_RESULT_STATUSES = frozenset(
-    {"success", "warning", "failed", "skipped", "blocked", "degraded"}
-)
+DATASET_RESULT_STATUSES = frozenset(status.value for status in STEP_STATUSES)
 DATASET_RESULT_CRITICALITIES = frozenset({"core", "research", "advisory"})
 
 # A batch that a step has planned but no worker has picked up yet.
@@ -72,7 +123,37 @@ ACTIVE_BATCH_STATUSES = ("running", "stale", QUEUED_BATCH_STATUS)
 # Statuses a retry may pick a batch up from. ``queued`` belongs here because
 # such a row carries its full symbol list and window: it is work this run
 # planned and can still perform, not a failure needing diagnosis.
-RETRYABLE_BATCH_STATUSES = ("failed", "warning", QUEUED_BATCH_STATUS)
+RETRYABLE_BATCH_STATUSES = ("failed", "degraded", QUEUED_BATCH_STATUS)
+
+
+#: Bump whenever ``Manifest._ensure_schema`` changes, so existing databases
+#: run it once more; a current database skips it on open. 2: runs moved to the
+#: core journal's ``runs`` plus ``run_results``.
+SCHEMA_VERSION = 2
+
+
+def _rewrite_legacy_statuses(conn: sqlite3.Connection) -> None:
+    """Rewrite statuses stored before :class:`RunStatus` into it, once per word.
+
+    ``warning`` and ``partial`` become ``degraded``; ``skipped_<why>`` becomes
+    ``skipped`` with ``<why>`` as the reason. Idempotent: nothing matches the
+    second time.
+    """
+    for word, (status, reason) in LEGACY_STATUSES.items():
+        conn.execute(
+            "UPDATE runs SET status = ?, reason = COALESCE(reason, ?) WHERE status = ?",
+            (status.value, reason, word),
+        )
+        conn.execute(
+            "UPDATE ingestion_batches SET status = ?, reason_code = COALESCE(reason_code, ?) "
+            "WHERE status = ?",
+            (status.value, reason, word),
+        )
+        conn.execute(
+            "UPDATE dataset_results SET status = ?, reason_code = COALESCE(reason_code, ?) "
+            "WHERE status = ?",
+            (status.value, reason, word),
+        )
 
 
 def _sql_tuple(values: tuple[str, ...]) -> str:
@@ -81,70 +162,6 @@ def _sql_tuple(values: tuple[str, ...]) -> str:
     Only ever called with the frozen tuples above — never with caller input.
     """
     return "(" + ", ".join(f"'{value}'" for value in values) + ")"
-
-
-@dataclass
-class RunRecord:
-    run_id: str
-    job_name: str
-    status: str
-    started_at: str
-    finished_at: str | None = None
-    rows_read: int = 0
-    rows_written: int = 0
-    error_message: str | None = None
-    metadata_json: str = "{}"
-
-
-@dataclass
-class BatchRecord:
-    run_id: str
-    batch_id: str
-    task_id: str
-    dataset: str
-    status: str
-    symbols_json: str = "[]"
-    window_start: str | None = None
-    window_end: str | None = None
-    rows_read: int = 0
-    rows_written: int = 0
-    retry_count: int = 0
-    # ``retry_count`` is orchestrator-owned: a durable retry budget for worker
-    # batches and a one-attempt lineage marker for non-worker retry batches.
-    # Request retries are adapter-local observations and must not be mixed into
-    # it, or a transient HTTP retry could consume a worker retry slot.
-    request_retry_count: int = 0
-    started_at: str | None = None
-    finished_at: str | None = None
-    error_message: str | None = None
-    blocks_compaction: bool = True
-
-
-@dataclass
-class DatasetResult:
-    """One logical dataset/stage receipt in the run manifest.
-
-    This intentionally mirrors the public ``dataset_results`` table rather
-    than the more detailed batch ledger.  A row is upserted by
-    ``(run_id, dataset, stage)`` as a stage moves from an attempt to its final
-    outcome, which keeps status queries deterministic after retries.
-    """
-
-    run_id: str
-    dataset: str
-    stage: str
-    status: str
-    criticality: str = "core"
-    revision_id: str | None = None
-    rows_written: int = 0
-    error_code: str | None = None
-    error_message: str | None = None
-    execution_status: str | None = None
-    coverage_status: str = "unknown"
-    publication_status: str = "none"
-    reason_code: str | None = None
-    result_schema_version: int = 2
-    usable_result: bool = False
 
 
 class _ClosingConnection(sqlite3.Connection):
@@ -164,36 +181,33 @@ class _ClosingConnection(sqlite3.Connection):
 
 
 class Manifest:
-    def __init__(self, db_path: Path | str):
+    def __init__(self, db_path: Path | str, *, config=None):
+        self._config = config
         # Worker-pool children pass a str path across process boundaries.
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._ensure_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), factory=_ClosingConnection)
+        conn = sqlite3.connect(str(self.db_path), timeout=30, factory=_ClosingConnection)
         conn.row_factory = sqlite3.Row
         # Concurrent writers (worker processes + engine) need WAL and a
         # bounded wait instead of immediate "database is locked" errors.
+        # busy_timeout has to be set before journal_mode: switching to WAL
+        # takes a lock, and Windows is slower to release one.
+        conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=5000")
         return conn
 
     def _ensure_schema(self) -> None:
         with self._connect() as conn:
+            # Every reader opens a Manifest; the DDL and the legacy status
+            # rewrite below are full-table writes that would take the write
+            # lock on each open. Once a database is current, skip them.
+            if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+                return
             conn.executescript(
                 """
-                CREATE TABLE IF NOT EXISTS ingestion_runs (
-                    run_id TEXT PRIMARY KEY,
-                    job_name TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    started_at TEXT NOT NULL,
-                    finished_at TEXT,
-                    rows_read INTEGER DEFAULT 0,
-                    rows_written INTEGER DEFAULT 0,
-                    error_message TEXT,
-                    metadata_json TEXT DEFAULT '{}'
-                );
                 CREATE TABLE IF NOT EXISTS ingestion_batches (
                     run_id TEXT NOT NULL,
                     batch_id TEXT NOT NULL,
@@ -212,6 +226,7 @@ class Manifest:
                     error_message TEXT,
                     heartbeat_at TEXT,
                     blocks_compaction INTEGER DEFAULT 1,
+                    source_routes_json TEXT,
                     PRIMARY KEY (run_id, batch_id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_batches_run_status
@@ -251,15 +266,10 @@ class Manifest:
                 conn.execute("ALTER TABLE ingestion_batches ADD COLUMN execution_status TEXT")
             if "reason_code" not in cols:
                 conn.execute("ALTER TABLE ingestion_batches ADD COLUMN reason_code TEXT")
-            run_cols = {row[1] for row in conn.execute("PRAGMA table_info(ingestion_runs)")}
-            for name, definition in (
-                ("execution_status", "TEXT"),
-                ("coverage_status", "TEXT NOT NULL DEFAULT 'unknown'"),
-                ("publication_status", "TEXT NOT NULL DEFAULT 'none'"),
-                ("result_schema_version", "INTEGER NOT NULL DEFAULT 1"),
-            ):
-                if name not in run_cols:
-                    conn.execute(f"ALTER TABLE ingestion_runs ADD COLUMN {name} {definition}")
+            if "source_routes_json" not in cols:
+                conn.execute("ALTER TABLE ingestion_batches ADD COLUMN source_routes_json TEXT")
+            journal.ensure(conn)
+            conn.execute(RUN_RESULTS)
 
             # ``dataset_results`` was added after the original two-table
             # manifest.  Keep the migration deliberately additive: operators
@@ -311,6 +321,9 @@ class Manifest:
                 "CREATE INDEX IF NOT EXISTS idx_dataset_results_dataset "
                 "ON dataset_results(dataset, stage, status)"
             )
+            _move_ingestion_runs(conn)
+            _rewrite_legacy_statuses(conn)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @staticmethod
     def _batch_activity_at(row: sqlite3.Row) -> datetime | None:
@@ -340,35 +353,40 @@ class Manifest:
         """
         run_id = run_id or str(uuid.uuid4())
         metadata = dict(metadata or {})
+        if self._config is not None:
+            from cnequity.config.provenance import run_configuration
+
+            metadata["effective_config"] = run_configuration(self._config)
         # A dashboard job sets this in its own process, and in every child that
         # process starts (retry --failed-groups inherits the environment). A
         # run tagged this way is not "the day's scheduled pipeline".
         launch_id = os.environ.get("CNE_LAUNCH_ID")
         if launch_id and "launch" not in metadata:
-            metadata["launch"] = {"id": launch_id, "source": "serve"}
+            source = os.environ.get("CNE_LAUNCH_SOURCE") or "serve"
+            metadata["launch"] = {"id": launch_id, "source": source}
+        code = code_versions()
         with self._connect() as conn:
+            journal.insert_run(
+                conn,
+                run_id,
+                job_name,
+                started_at=_utcnow(),
+                code=code,
+                metadata=_encode_run_metadata(metadata),
+            )
             conn.execute(
-                """
-                INSERT INTO ingestion_runs (
-                    run_id, job_name, status, started_at, metadata_json,
-                    execution_status, result_schema_version
-                ) VALUES (?, ?, 'running', ?, ?, 'running', 2)
-                """,
-                (run_id, job_name, _utcnow(), _encode_run_metadata(metadata)),
+                "INSERT INTO run_results (run_id, execution_status, result_schema_version)"
+                " VALUES (?, 'running', 2)",
+                (run_id,),
             )
         return run_id
 
     def resume_run(self, run_id: str) -> None:
         """Reopen a locked run while keeping its identity and published totals."""
         with self._connect() as conn:
+            journal.reopen_run(conn, run_id)
             conn.execute(
-                """
-                UPDATE ingestion_runs
-                SET status = 'running', execution_status = 'running',
-                    finished_at = NULL, error_message = NULL
-                WHERE run_id = ?
-                """,
-                (run_id,),
+                "UPDATE run_results SET execution_status = 'running' WHERE run_id = ?", (run_id,)
             )
 
     def finish_run(
@@ -378,35 +396,57 @@ class Manifest:
         rows_read: int = 0,
         rows_written: int = 0,
         error_message: str | None = None,
+        *,
+        reason_code: str | None = None,
     ) -> None:
-        # A caller may still pass the legacy ``warning`` spelling or may
-        # finalize a run without first asking for its aggregate.  Once logical
-        # receipts exist, make the persisted run status obey the same
-        # execution/coverage policy as ``aggregate_run_status``. Runs from before
-        # this table was introduced retain their original status.
+        # A caller may finalize a run without first asking for its aggregate.
+        # Once logical receipts exist, make the persisted run status obey the
+        # same execution/coverage policy as ``aggregate_run_status``. Runs from
+        # before this table was introduced retain their original status.
+        status, reason_code = run_status(status, reason_code)
+        status = status.value
         aggregate = self.aggregate_run_status(run_id)
-        if status in {"success", "warning", "degraded", "failed"}:
+        if status in {"success", "degraded", "failed"}:
             if aggregate["results"]:
                 if aggregate["status"] == "failed" or status == "failed":
                     status = "failed"
-                elif aggregate["status"] == "degraded" or status in {"warning", "degraded"}:
+                elif aggregate["status"] == "degraded" or (
+                    status == "degraded" and not aggregate["caught_up"]
+                ):
                     status = "degraded"
                 else:
                     status = "success"
+        if status in {"degraded", "failed"}:
+            # A run that is not plainly done always says why.
+            verdict = self.run_verdict(
+                run_id, status=status, reason=reason_code, error=error_message
+            )
+            if verdict.causes:
+                first = verdict.causes[0]
+                reason_code = reason_code or (
+                    "offline" if verdict.state is RunState.OFFLINE else first.reason
+                )
+                if not error_message or (error_message == CORE_FAILED != first.message):
+                    error_message = verdict.summary()
         with self._connect() as conn:
+            journal.close_run(
+                conn,
+                run_id,
+                status,
+                reason=reason_code,
+                error=error_message,
+                finished_at=_utcnow(),
+            )
             conn.execute(
                 """
-                UPDATE ingestion_runs
-                SET status = ?, finished_at = ?, rows_read = ?, rows_written = ?, error_message = ?,
-                    execution_status = ?, coverage_status = ?, publication_status = ?
+                UPDATE run_results
+                SET rows_read = ?, rows_written = ?, execution_status = ?,
+                    coverage_status = ?, publication_status = ?
                 WHERE run_id = ?
                 """,
                 (
-                    status,
-                    _utcnow(),
                     rows_read,
                     rows_written,
-                    error_message,
                     "failed" if status == "failed" else aggregate["execution_status"],
                     aggregate["coverage_status"],
                     aggregate["publication_status"],
@@ -565,6 +605,7 @@ class Manifest:
         request_retry_count: int | None = None,
         execution_status: str | None = None,
         reason_code: str | None = None,
+        source_routes: dict[str, list[str]] | None = None,
     ) -> None:
         if request_retry_count is not None:
             try:
@@ -573,6 +614,7 @@ class Manifest:
                 raise ValueError("request_retry_count must be an integer") from exc
             if request_retry_count < 0:
                 raise ValueError("request_retry_count must be non-negative")
+        status = status_word(status)
         with self._connect() as conn:
             conn.execute(
                 """
@@ -585,8 +627,9 @@ class Manifest:
                     END,
                     execution_status = ?,
                     reason_code = ?,
+                    source_routes_json = ?,
                     blocks_compaction = CASE
-                        WHEN ? IN ('warning', 'failed', 'stale') THEN 1
+                        WHEN ? IN ('degraded', 'failed', 'stale') THEN 1
                         ELSE blocks_compaction
                     END
                 WHERE run_id = ? AND batch_id = ? AND status = 'running'
@@ -602,6 +645,7 @@ class Manifest:
                     request_retry_count,
                     execution_status or step_outcome(status).execution_status,
                     reason_code,
+                    json.dumps(source_routes, sort_keys=True) if source_routes else None,
                     status,
                     run_id,
                     batch_id,
@@ -630,14 +674,13 @@ class Manifest:
                 """,
                 (now, error_message, run_id),
             )
-            conn.execute(
-                """
-                UPDATE ingestion_runs
-                SET status = 'failed', execution_status = 'interrupted', finished_at = ?, error_message = ?
-                WHERE run_id = ? AND status = 'running'
-                """,
-                (now, error_message, run_id),
-            )
+            if journal.close_run(
+                conn, run_id, "failed", error=error_message, only_running=True, finished_at=now
+            ):
+                conn.execute(
+                    "UPDATE run_results SET execution_status = 'interrupted' WHERE run_id = ?",
+                    (run_id,),
+                )
             return int(batches.rowcount)
 
     def record_batch_telemetry(
@@ -772,7 +815,7 @@ class Manifest:
                 UPDATE ingestion_batches
                 SET status = 'superseded', error_message = ?
                 WHERE run_id = ? AND batch_id IN ({placeholders})
-                  AND status IN ('failed', 'warning', 'stale')
+                  AND status IN ('failed', 'degraded', 'stale')
                 """,
                 (message, run_id, *ids),
             )
@@ -790,7 +833,7 @@ class Manifest:
                 UPDATE ingestion_batches
                 SET retry_count = retry_count + 1
                 WHERE run_id = ? AND batch_id IN ({placeholders})
-                  AND status IN ('failed', 'warning')
+                  AND status IN ('failed', 'degraded')
                 """,
                 (run_id, *ids),
             )
@@ -968,28 +1011,13 @@ class Manifest:
                 activity = batch_activity
         return activity
 
-    @staticmethod
-    def _orphan_deadlines(
-        stale_after_seconds: float, unlocked_grace_seconds: float
-    ) -> tuple[datetime, datetime]:
-        """(locked-unknown deadline, unlocked deadline) for orphan detection.
-
-        A run with activity newer than its deadline is alive. The unlocked one
-        takes whichever is stricter: a caller that configured a shorter stale
-        window meant it, and the grace period is a ceiling on how long an
-        unlocked corpse may linger, never a reason to wait longer than asked.
-        """
-        now = datetime.now(timezone.utc)
-        cutoff = now - timedelta(seconds=stale_after_seconds)
-        return cutoff, max(cutoff, now - timedelta(seconds=max(0.0, unlocked_grace_seconds)))
-
     @classmethod
     def orphaned_running_runs(
         cls,
         conn: sqlite3.Connection,
         *,
         stale_after_seconds: float,
-        locks_root: Path | None = None,
+        locks_root: Path,
         unlocked_grace_seconds: float = UNLOCKED_RUN_GRACE_SECONDS,
     ) -> tuple[list[str], int]:
         """``(orphaned run ids, runs skipped because their lock is held)``.
@@ -998,51 +1026,43 @@ class Manifest:
         closes these, `cne status` counts them, and `cne serve` shows them as
         interrupted. Takes a connection so a read-only caller can pass its own.
         """
-        from cnequity.orchestrator.run_lock import is_run_locked
+        from equitylake_core.runs import run_state
 
-        cutoff, unlocked_cutoff = cls._orphan_deadlines(stale_after_seconds, unlocked_grace_seconds)
+        # Unlocked, a run gets the shorter of the two windows: a caller that
+        # configured a shorter stale window meant it.
+        grace = min(stale_after_seconds, max(0.0, unlocked_grace_seconds))
         orphans: list[str] = []
         skipped_locked = 0
-        rows = list(
-            conn.execute("SELECT run_id, started_at FROM ingestion_runs WHERE status = 'running'")
-        )
+        rows = list(conn.execute("SELECT run_id, started_at FROM runs WHERE status = 'running'"))
         for row in rows:
             run_id = row["run_id"]
-            deadline = cutoff
-            if locks_root is not None:
-                if is_run_locked(locks_root, run_id):
-                    skipped_locked += 1
-                    continue
-                deadline = unlocked_cutoff
-            if cls._run_activity_at(conn, run_id, row["started_at"]) <= deadline:
+            activity = cls._run_activity_at(conn, run_id, row["started_at"])
+            state = run_state(locks_root, run_id, last_activity=activity, grace=grace)
+            if state == "running":
+                skipped_locked += 1
+            elif state == "interrupted":
                 orphans.append(run_id)
         return orphans, skipped_locked
 
     def reconcile_orphaned_runs(
         self,
         *,
+        locks_root: Path,
         stale_after_seconds: float = 300,
         error_message: str = "reconciled: worker exited without finish_run",
-        locks_root: Path | None = None,
         unlocked_grace_seconds: float = UNLOCKED_RUN_GRACE_SECONDS,
     ) -> dict[str, int]:
         """Close runs/batches whose owner is gone.
 
-        Two ways to be sure of that, and the cheap one comes first: a live run
-        holds ``meta/locks/{run_id}.lock``, which the kernel releases the
-        moment its process dies. An unlocked run therefore only has to outlive
-        a short grace window — enough to cover the gap between `start_run` and
-        the lock — rather than the full ``stale_after_seconds``. That timeout
-        remains the answer for a run whose owner never took a lock at all (a
-        older binary, or a caller that recorded a run without executing it),
-        where heartbeat age is the only evidence available.
+        A live run holds ``meta/locks/{run_id}.lock`` (under *locks_root*),
+        which the kernel releases the moment its process dies. An unlocked run
+        only has to outlive a short grace window — enough to cover the gap
+        between `start_run` and the lock; ``stale_after_seconds`` caps it.
 
         Activity is ``max(run.started_at, max batch heartbeat/started)`` so a
         long-lived job that still heartbeats is not mistaken for a crash.
         Updates are idempotent (``WHERE status=…``).
         """
-        runs_closed = 0
-        batches_closed = 0
         with self._connect() as conn:
             orphan_run_ids, skipped_locked = self.orphaned_running_runs(
                 conn,
@@ -1050,48 +1070,96 @@ class Manifest:
                 locks_root=locks_root,
                 unlocked_grace_seconds=unlocked_grace_seconds,
             )
-            now = _utcnow()
-            for run_id in orphan_run_ids:
-                run_cur = conn.execute(
-                    """
-                    UPDATE ingestion_runs
-                    SET status = 'failed', finished_at = ?, error_message = ?
-                    WHERE run_id = ? AND status = 'running'
-                    """,
-                    (now, error_message, run_id),
-                )
-                if run_cur.rowcount == 0:
-                    continue
-                runs_closed += 1
-                batch_cur = conn.execute(
-                    f"""
-                    SELECT batch_id FROM ingestion_batches
-                    WHERE run_id = ? AND status IN {_sql_tuple(ACTIVE_BATCH_STATUSES)}
-                    """,
-                    (run_id,),
-                )
-                for batch_row in batch_cur:
-                    bcur = conn.execute(
-                        f"""
-                        UPDATE ingestion_batches
-                        SET status = 'failed', finished_at = ?, error_message = ?
-                        WHERE run_id = ? AND batch_id = ?
-                          AND status IN {_sql_tuple(ACTIVE_BATCH_STATUSES)}
-                        """,
-                        (now, error_message, run_id, batch_row["batch_id"]),
-                    )
-                    batches_closed += bcur.rowcount
+            runs_closed, batches_closed = self._close_orphans(conn, orphan_run_ids, error_message)
         return {
             "runs_closed": runs_closed,
             "batches_closed": batches_closed,
             "skipped_locked": skipped_locked,
         }
 
+    def launch_started_a_run(self, launch_id: str) -> bool:
+        """Whether the job *launch_id* got as far as recording a run."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM runs WHERE json_extract(metadata_json, '$.launch.id') = ? LIMIT 1",
+                (launch_id,),
+            ).fetchone()
+        return row is not None
+
+    def close_launch_runs(
+        self,
+        launch_id: str,
+        *,
+        locks_root: Path,
+        error_message: str = "interrupted: its job worker exited",
+    ) -> dict[str, int]:
+        """Close the ``running`` runs a job launched, once its worker is known dead.
+
+        The executor calls this as it closes the job, so no grace applies: the
+        worker's job lock is already free. A run whose own lock is still held
+        (a child the worker left behind) is skipped and left to the usual
+        reconcile.
+        """
+        from equitylake_core.runs import is_run_locked
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT run_id FROM runs WHERE status = 'running' "
+                "AND json_extract(metadata_json, '$.launch.id') = ?",
+                (launch_id,),
+            ).fetchall()
+            ids = [row["run_id"] for row in rows]
+            dead = [run_id for run_id in ids if not is_run_locked(locks_root, run_id)]
+            runs_closed, batches_closed = self._close_orphans(conn, dead, error_message)
+        return {
+            "runs_closed": runs_closed,
+            "batches_closed": batches_closed,
+            "skipped_locked": len(ids) - len(dead),
+        }
+
+    @staticmethod
+    def _close_orphans(
+        conn: sqlite3.Connection, run_ids: list[str], error_message: str
+    ) -> tuple[int, int]:
+        """Fail *run_ids* and their active batches; ``(runs closed, batches closed)``."""
+        runs_closed = 0
+        batches_closed = 0
+        now = _utcnow()
+        for run_id in run_ids:
+            if not journal.close_run(
+                conn, run_id, "failed", error=error_message, only_running=True, finished_at=now
+            ):
+                continue
+            conn.execute(
+                "UPDATE run_results SET execution_status = 'interrupted' WHERE run_id = ?",
+                (run_id,),
+            )
+            runs_closed += 1
+            batch_cur = conn.execute(
+                f"""
+                SELECT batch_id FROM ingestion_batches
+                WHERE run_id = ? AND status IN {_sql_tuple(ACTIVE_BATCH_STATUSES)}
+                """,
+                (run_id,),
+            )
+            for batch_row in batch_cur:
+                bcur = conn.execute(
+                    f"""
+                    UPDATE ingestion_batches
+                    SET status = 'failed', finished_at = ?, error_message = ?
+                    WHERE run_id = ? AND batch_id = ?
+                      AND status IN {_sql_tuple(ACTIVE_BATCH_STATUSES)}
+                    """,
+                    (now, error_message, run_id, batch_row["batch_id"]),
+                )
+                batches_closed += bcur.rowcount
+        return runs_closed, batches_closed
+
     def count_stale_running_runs(
         self,
         *,
         stale_after_seconds: float,
-        locks_root: Path | None = None,
+        locks_root: Path,
         unlocked_grace_seconds: float = UNLOCKED_RUN_GRACE_SECONDS,
     ) -> int:
         """How many ``running`` runs look orphaned (same rules as reconcile).
@@ -1188,6 +1256,7 @@ class Manifest:
         """Upsert a versioned result, preserving detailed retry attempts."""
         if stage not in DATASET_RESULT_STAGES:
             raise ValueError(f"invalid dataset result stage: {stage!r}")
+        status = status_word(status)
         if status not in DATASET_RESULT_STATUSES:
             raise ValueError(f"invalid dataset result status: {status!r}")
         if criticality not in DATASET_RESULT_CRITICALITIES:
@@ -1322,48 +1391,43 @@ class Manifest:
             ) or (criticality == "core" and status in {"failed", "blocked"}):
                 core_failures.append(item)
             elif (
-                status in {"warning", "degraded", "failed", "blocked"}
+                status in {"degraded", "failed", "blocked"}
                 or row["reason_code"] == "input_unavailable"
             ):
                 degraded_results.append(item)
         usable = any(
-            row["status"] in {"success", "warning", "degraded"}
+            row["status"] in {"success", "degraded"}
             and row["stage"] not in {"audit", "compact"}
             and (row["usable_result"] or row["rows_written"] > 0)
             for row in rows
         )
+        run = self.get_run(run_id)
+        job_name = None if run is None else run["job_name"]
+        # A scheduled run is asked for a day. Older gaps are on the lake's
+        # ledger, not a mark against the run that delivered its own rows.
+        caught_up = (
+            catches_up(job_name)
+            and run_verdict(map(dict, rows), run_id=run_id, job_name=job_name).ok
+        )
         if core_failures:
             status = "failed"
-        elif degraded_results:
+        elif degraded_results and not caught_up:
             status = "degraded"
         else:
             status = "success"
-        coverage = {row["coverage_status"] for row in rows} - {"not_applicable"}
-        publications = {
-            row["publication_status"] for row in rows if row["stage"] == "publish_revision"
-        }
+        execution = (
+            ExecutionStatus.FAILED if status == RunStatus.FAILED else ExecutionStatus.COMPLETED
+        )
         return {
             "status": status,
-            "result_schema_version": 2,
-            "execution_status": "failed" if status == "failed" else "completed",
-            "coverage_status": "partial"
-            if "partial" in coverage
-            else "unknown"
-            if "unknown" in coverage
-            else "complete"
-            if coverage
-            else "not_applicable",
-            "publication_status": "partial"
-            if "partial" in publications
-            or ("published" in publications and "rejected" in publications)
-            else "published"
-            if "published" in publications
-            else "rejected"
-            if "rejected" in publications
-            else "unchanged"
-            if "unchanged" in publications
-            else "none",
+            "result_schema_version": RESULT_SCHEMA_VERSION,
+            "execution_status": execution.value,
+            "coverage_status": summarize_coverage(row["coverage_status"] for row in rows).value,
+            "publication_status": summarize_publication(
+                row["publication_status"] for row in rows if row["stage"] == "publish_revision"
+            ).value,
             "usable_result": usable,
+            "caught_up": caught_up,
             "counts": counts,
             "core_failures": core_failures,
             "degraded_results": degraded_results,
@@ -1371,28 +1435,43 @@ class Manifest:
             "results": [dict(row) for row in rows],
         }
 
+    def run_verdict(self, run_id: str, **ending: Any) -> Verdict:
+        """Whether the run got what was due, and why not (``orchestrator.verdict``).
+
+        *ending* (``status``, ``reason``, ``error``) stands in for the run row
+        while the run is being closed.
+        """
+        run = self.get_run(run_id)
+        stored = {} if run is None else dict(run)
+        given = {
+            "status": stored.get("status"),
+            "reason": stored.get("reason_code"),
+            "error": stored.get("error_message"),
+            **ending,
+        }
+        return run_verdict(
+            map(dict, self.get_dataset_results(run_id)),
+            run_id=run_id,
+            job_name=stored.get("job_name"),
+            **given,
+        )
+
     # ``dataset_status`` reads naturally at call sites that need only the
     # aggregate and is kept as an alias for compatibility with status UIs.
     dataset_status = aggregate_run_status
 
     def get_run(self, run_id: str) -> sqlite3.Row | None:
         with self._connect() as conn:
-            return conn.execute(
-                "SELECT * FROM ingestion_runs WHERE run_id = ?", (run_id,)
-            ).fetchone()
+            return conn.execute(f"{RUN_ROW} WHERE r.run_id = ?", (run_id,)).fetchone()
 
     def list_runs(self, job_name: str | None = None) -> list[sqlite3.Row]:
         with self._connect() as conn:
             if job_name:
                 cur = conn.execute(
-                    """
-                    SELECT * FROM ingestion_runs WHERE job_name = ?
-                    ORDER BY started_at DESC
-                    """,
-                    (job_name,),
+                    f"{RUN_ROW} WHERE r.job = ? ORDER BY r.started_at DESC", (job_name,)
                 )
             else:
-                cur = conn.execute("SELECT * FROM ingestion_runs ORDER BY started_at DESC")
+                cur = conn.execute(f"{RUN_ROW} ORDER BY r.started_at DESC")
             return cur.fetchall()
 
     def latest_incomplete_init_run(
@@ -1439,7 +1518,7 @@ class Manifest:
             row = conn.execute(
                 """
                 SELECT 1 FROM ingestion_batches b
-                JOIN ingestion_runs r ON r.run_id = b.run_id
+                JOIN runs r ON r.run_id = b.run_id
                 WHERE b.dataset = ? AND b.status = 'success' AND r.started_at > ?
                 LIMIT 1
                 """,
@@ -1451,27 +1530,26 @@ class Manifest:
         with self._connect() as conn:
             if job_name:
                 cur = conn.execute(
-                    """
-                    SELECT * FROM ingestion_runs WHERE job_name = ?
-                    ORDER BY started_at DESC LIMIT 1
-                    """,
-                    (job_name,),
+                    f"{RUN_ROW} WHERE r.job = ? ORDER BY r.started_at DESC LIMIT 1", (job_name,)
                 )
             else:
-                cur = conn.execute("SELECT * FROM ingestion_runs ORDER BY started_at DESC LIMIT 1")
+                cur = conn.execute(f"{RUN_ROW} ORDER BY r.started_at DESC LIMIT 1")
             return cur.fetchone()
 
     def run_summary(self, run_id: str) -> dict[str, Any]:
         with self._connect() as conn:
-            run = conn.execute(
-                "SELECT * FROM ingestion_runs WHERE run_id = ?", (run_id,)
-            ).fetchone()
+            run = conn.execute(f"{RUN_ROW} WHERE r.run_id = ?", (run_id,)).fetchone()
             batches = conn.execute(
                 "SELECT status, COUNT(*) as cnt FROM ingestion_batches WHERE run_id = ? GROUP BY status",
                 (run_id,),
             ).fetchall()
         dataset_status = self.aggregate_run_status(run_id)
         run_payload = dict(run) if run else None
+        try:
+            metrics = json.loads((run_payload or {}).get("metadata_json") or "{}").get("metrics")
+        except (TypeError, ValueError, AttributeError):
+            metrics = None
+        peak_memory = int((metrics or {}).get("peak_memory_bytes", 0) or 0)
         public_dataset_status = (
             dataset_status["status"]
             if dataset_status["results"]
@@ -1493,10 +1571,13 @@ class Manifest:
             "job_name": run_payload.get("job_name") if run_payload else None,
             "status": run_payload.get("status") if run_payload else None,
             "batch_counts": {row["status"]: row["cnt"] for row in batches},
+            **self.run_verdict(run_id).to_dict(),
             "dataset_results": dataset_status["results"],
             "dataset_status": public_dataset_status,
             "dataset_result_counts": dataset_status["counts"],
             "retry_telemetry": self.get_retry_telemetry(run_id),
+            # The run's peak resident memory; 0 when the platform cannot say.
+            "peak_memory_bytes": peak_memory,
         }
 
     def _mutate_run_metadata(
@@ -1519,21 +1600,16 @@ class Manifest:
         """
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT metadata_json FROM ingestion_runs WHERE run_id = ?", (run_id,)
-            ).fetchone()
-            raw = json.loads(row["metadata_json"] or "{}") if row else {}
-            metadata = raw if isinstance(raw, dict) else {}
+            found = journal.read_metadata(conn, run_id)
+            metadata = found if found is not None else {}
             mutated = mutation(conn, metadata)
             if mutated is not None:
                 if not isinstance(mutated, dict):
                     raise TypeError("run metadata mutation must return a dict or None")
                 metadata = mutated
-            if row:
-                conn.execute(
-                    "UPDATE ingestion_runs SET metadata_json = ? WHERE run_id = ?",
-                    (_encode_run_metadata(metadata), run_id),
-                )
+            if found is not None:
+                # Encoded here: dates become ISO text the way every run's metadata is stored.
+                journal.write_metadata(conn, run_id, json.loads(_encode_run_metadata(metadata)))
             return metadata
 
     def mutate_run_metadata(
@@ -1583,12 +1659,7 @@ class Manifest:
     def get_run_metadata(self, run_id: str) -> dict[str, Any]:
         """Read JSON metadata; persisted dates remain ISO strings."""
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT metadata_json FROM ingestion_runs WHERE run_id = ?", (run_id,)
-            ).fetchone()
-        if not row:
-            return {}
-        return json.loads(row["metadata_json"] or "{}")
+            return journal.read_metadata(conn, run_id) or {}
 
     def record_run_progress(self, run_id: str, rows_read: int, rows_written: int) -> None:
         """Publish a running run's row counts so far.
@@ -1605,9 +1676,10 @@ class Manifest:
         with self._connect() as conn:
             conn.execute(
                 """
-                UPDATE ingestion_runs
+                UPDATE run_results
                 SET rows_read = ?, rows_written = ?
-                WHERE run_id = ? AND status = 'running'
+                WHERE run_id = ?
+                  AND run_id IN (SELECT run_id FROM runs WHERE status = 'running')
                 """,
                 (int(rows_read), int(rows_written), run_id),
             )

@@ -7,10 +7,14 @@ from datetime import date
 import polars as pl
 
 from cnequity.config import Config
+from cnequity.domain.security_identifiers import daily_listing_series
 from cnequity.domain.symbols import filter_ingest_universe, is_subscription_placeholder
 from cnequity.domain.trading_status import independent_suspension_keys
 from cnequity.query.calendar import list_trading_dates
-from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+from cnequity.query.parquet_scan import (
+    has_dataset,
+    scan_dataset,
+)
 from cnequity.storage.instrument_catalog import (
     load_curated_instruments,
     load_curated_trading_status,
@@ -27,7 +31,7 @@ def missing_bar_keys(
     *,
     no_print_keys: set[tuple[str, date]] | None = None,
 ) -> pl.DataFrame:
-    """Find absent keys without suspension or verified fund no-print evidence.
+    """Find absent keys without suspension or verified no-print evidence.
 
     Source-empty negative caches only suppress retries; they do not establish
     that a security did not trade. They deliberately cannot certify coverage.
@@ -36,7 +40,8 @@ def missing_bar_keys(
     if not sessions or instruments.is_empty():
         return pl.DataFrame(schema=KEYS)
     expected = (
-        instruments.select("symbol", "list_date", "delist_date")
+        daily_listing_series(instruments)
+        .select("symbol", "list_date", "delist_date")
         .join(pl.DataFrame({"trade_date": sessions}, schema={"trade_date": pl.Date}), how="cross")
         .filter(
             pl.col("list_date").is_not_null()
@@ -87,18 +92,24 @@ def daily_bar_coverage(config: Config, start: date, end: date) -> dict:
         from cnequity.storage.instrument_catalog import listed_fund_symbols
 
         scope = sorted(set(scope) | set(listed_fund_symbols(instruments, end, start=start)))
-    instruments = instruments.filter(pl.col("symbol").is_in(scope))
+    instruments = daily_listing_series(instruments.filter(pl.col("symbol").is_in(scope)))
+    scope = instruments["symbol"].unique().sort().to_list()
     unknown = instruments.filter(pl.col("list_date").is_null())["symbol"].unique().sort().to_list()
+    instruments = instruments.select("symbol", "list_date", "delist_date")
     sessions = list_trading_dates(config, start, end)
-    root = config.curated_root / "daily_bars"
-    has_bars = dataset_has_parquet(root)
+    has_bars = has_dataset(config, "daily_bars")
     summaries: dict[str, dict] = {}
     total = 0
     for offset in range(0, len(sessions), 64):
         chunk = sessions[offset : offset + 64]
         bars = (
-            scan_parquet_root(
-                root, partition_col="trade_date", start=chunk[0], end=chunk[-1], traded_only=True
+            scan_dataset(
+                config,
+                "daily_bars",
+                partition_col="trade_date",
+                start=chunk[0],
+                end=chunk[-1],
+                traded_only=True,
             )
             .select(*KEYS)
             .collect(engine="streaming")
@@ -108,9 +119,13 @@ def daily_bar_coverage(config: Config, start: date, end: date) -> dict:
         status = load_curated_trading_status(config, start=chunk[0], end=chunk[-1], symbols=scope)
         if status is None:
             status = pl.DataFrame(schema={**KEYS, "is_trading": pl.Boolean})
-        from cnequity.storage.fund_no_print import approved_no_print_keys
+        from cnequity.storage.cell_decisions import decided_no_print_keys
+        from cnequity.storage.fund_no_print import approved_no_print_keys, quiet_fund_keys
 
-        no_print = approved_no_print_keys(config, start=chunk[0], end=chunk[-1])
+        no_print = approved_no_print_keys(config, start=chunk[0], end=chunk[-1]) | quiet_fund_keys(
+            config, start=chunk[0], end=chunk[-1]
+        )
+        no_print |= decided_no_print_keys(config, start=chunk[0], end=chunk[-1])
         missing = missing_bar_keys(instruments, bars, status, chunk, no_print_keys=no_print)
         total += missing.height
         for symbol, day in missing.iter_rows():

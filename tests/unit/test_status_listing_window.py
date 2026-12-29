@@ -6,13 +6,11 @@ from datetime import date, datetime, timezone
 
 import polars as pl
 import pytest
+from tests.catalog_seed import commit_tree
 
 from cnequity.config import Config
 from cnequity.domain.schemas import DATASET_SCHEMAS
 from cnequity.domain.trading_status import impossible_delistings, split_before_listing
-from cnequity.query import load
-from cnequity.storage.repairs.status_listing_window import repair_status_listing_window
-from cnequity.storage.repairs.status_outages import plan_status_outages
 from cnequity.storage.revisions import RevisionStore
 
 D1, D2, D3 = date(2026, 9, 23), date(2026, 9, 24), date(2026, 9, 28)
@@ -33,7 +31,8 @@ def _status(symbol, day, source, status="normal"):
 
 
 def _commit(cfg: Config, dataset: str) -> None:
-    RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root).commit(
+    commit_tree(
+        RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root),
         dataset,
         run_id="seed",
         changed_files=sorted((cfg.curated_root / dataset).rglob("*.parquet")),
@@ -43,7 +42,7 @@ def _commit(cfg: Config, dataset: str) -> None:
 
 
 @pytest.fixture
-def lake(tmp_path) -> Config:
+def lake(tmp_path, settle) -> Config:
     cfg = Config(data_root=tmp_path / "data")
     instruments = cfg.curated_root / "instruments"
     instruments.mkdir(parents=True)
@@ -90,43 +89,19 @@ def lake(tmp_path) -> Config:
         part / "part-0.parquet"
     )
     _commit(cfg, "trading_status")
-    return cfg
+    return settle(cfg)
 
 
-def test_plan_names_rows_outside_the_listed_life(lake):
-    plan = repair_status_listing_window(lake)
-
-    assert plan["applied"] is False
-    assert plan["rows"] == 4
-    assert plan["by_reason"] == {"before_listing": 1, "delisting_not_on_record": 3}
-    assert load("trading_status", config=lake).height == 8
-
-
-def test_apply_keeps_session_records_and_real_delistings(lake):
-    report = repair_status_listing_window(lake, apply=True)
-
-    assert report["applied"] is True
-    rows = (
-        load("trading_status", config=lake)
-        .sort("symbol", "trade_date")
-        .select("symbol", "trade_date", "source")
-        .rows()
-    )
-    assert rows == [
-        ("000010.SZ", D2, "baostock"),
-        ("000010.SZ", D3, "eastmoney"),
-        ("000020.SZ", D1, "eastmoney"),
-        ("000020.SZ", D2, "derived_delisted"),
-        ("000020.SZ", D3, "derived_delisted"),
-        ("000030.SZ", D1, "eastmoney"),
-    ]
-    assert repair_status_listing_window(lake)["rows"] == 0
-
-
-def test_a_successful_old_staging_batch_cannot_resurrect_deleted_statuses(lake):
+def test_a_successful_old_staging_batch_cannot_resurrect_deleted_statuses(lake, settle):
     from cnequity.storage.parquet import StagingWriter, compact_dataset
+    from cnequity.storage.staged_rows import staged_rows_for
 
-    repair_status_listing_window(lake, apply=True)
+    settle.on_working_tree()
+    # The lake already holds only the rows inside each code's listed life.
+    stored = lake.curated_root / "trading_status" / "trade_date=2026-09" / "part-0.parquet"
+    pl.read_parquet(stored).filter(
+        (pl.col("symbol").is_in(["000020.SZ", "000030.SZ"])) | (pl.col("source") == "baostock")
+    ).write_parquet(stored)
     rows = pl.DataFrame(
         [
             _status("000010.SZ", D1, "eastmoney"),
@@ -139,10 +114,14 @@ def test_a_successful_old_staging_batch_cannot_resurrect_deleted_statuses(lake):
         schema=DATASET_SCHEMAS["trading_status"],
     )
     StagingWriter(lake.staging_root).write_batch("trading_status", "old-run", "old-0", rows)
-    store = RevisionStore(lake.meta_root, lake.curated_root, lake.derived_root)
-    base = store.current_root("trading_status")
+    base = None
     compact_dataset(
-        lake.staging_root, lake.curated_root, "trading_status", "old-run", base_root=base
+        lake.staging_root,
+        lake.curated_root,
+        "trading_status",
+        "old-run",
+        base_root=base,
+        staged_rows=staged_rows_for("trading_status"),
     )
     current = pl.concat(
         [pl.read_parquet(p) for p in (lake.curated_root / "trading_status").rglob("*.parquet")]
@@ -157,10 +136,11 @@ def test_a_successful_old_staging_batch_cannot_resurrect_deleted_statuses(lake):
 
 @pytest.mark.parametrize("traded_after_retirement", [False, True])
 def test_staged_normal_status_after_retirement_requires_a_contradicting_quote(
-    lake, traded_after_retirement
+    lake, traded_after_retirement, settle
 ):
-    from cnequity.storage.parquet import _guard_staged_status
+    from cnequity.storage.staged_rows import _guard_staged_status
 
+    settle.on_working_tree()
     if traded_after_retirement:
         part = lake.curated_root / "daily_bars" / f"trade_date={D3}"
         part.mkdir(parents=True)
@@ -220,22 +200,3 @@ def test_split_before_listing_trusts_a_bar_over_the_listing_date():
     kept, dropped = split_before_listing(rows, listings)
     assert dropped.rows() == [("000010.SZ", D1)]
     assert kept.height == 2
-
-
-def test_an_outage_does_not_carry_a_status_onto_a_session_before_listing():
-    sessions = [date(2026, 9, 21), date(2026, 9, 22), D1]
-    history = pl.DataFrame(
-        [
-            _status("000010.SZ", sessions[0], "eastmoney"),
-            _status("000001.SZ", sessions[0], "eastmoney"),
-            _status("000010.SZ", sessions[1], "eastmoney"),
-            _status("000001.SZ", sessions[1], "eastmoney"),
-        ],
-        schema=DATASET_SCHEMAS["trading_status"],
-    )
-    listings = pl.DataFrame(
-        {"symbol": ["000010.SZ"], "list_date": [D2], "first_traded": [None]},
-        schema_overrides={"first_traded": pl.Date},
-    )
-    _, carried = plan_status_outages(history, sessions, D1, D1, {}, listings)
-    assert carried["symbol"].to_list() == ["000001.SZ"]
